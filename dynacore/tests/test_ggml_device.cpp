@@ -268,13 +268,17 @@ void test_rope(Env& e) {
   for (float& f : factors) f = uni(1.0f, 4.0f);
   // attn: LongRoPE's attention factor (Phi-3/4) scales the rotated dims only.
   struct Case { RopeStyle style; int32_t dim; RopeScaling sc; bool freq; float attn; };
+  // YaRN (DeepSeek: interleaved, partial dims): ggml's rope_yarn on both sides.
+  const float yarn_mscale = 1.0f + 0.1f * std::log(4.0f);
   for (const Case cs : {Case{RopeStyle::kHalfSplit, 64, RopeScaling::kNone, false, 1.0f},
                         Case{RopeStyle::kInterleaved, 64, RopeScaling::kNone, false, 1.0f},
                         Case{RopeStyle::kHalfSplit, 32, RopeScaling::kNone, true, 1.0f},
                         Case{RopeStyle::kHalfSplit, 64, RopeScaling::kLinear, false, 1.0f},
                         Case{RopeStyle::kHalfSplit, 48, RopeScaling::kNone, true, 1.0f},
                         Case{RopeStyle::kHalfSplit, 64, RopeScaling::kNone, false, 1.19f},
-                        Case{RopeStyle::kHalfSplit, 48, RopeScaling::kNone, true, 1.19f}}) {
+                        Case{RopeStyle::kHalfSplit, 48, RopeScaling::kNone, true, 1.19f},
+                        Case{RopeStyle::kInterleaved, 32, RopeScaling::kYarn, false, 1.0f / yarn_mscale},
+                        Case{RopeStyle::kHalfSplit, 64, RopeScaling::kYarn, false, 1.0f}}) {
     RopeConfig rc;
     rc.style = cs.style;
     rc.dim = cs.dim;
@@ -282,6 +286,7 @@ void test_rope(Env& e) {
     rc.scaling = cs.sc;
     rc.scaling_factor = 4.0f;
     rc.attn_factor = cs.attn;
+    rc.original_context = 4096;
     auto x = randv(static_cast<size_t>(m * heads * hd));
     auto [xc, xg] = e.act(m, heads * hd, &x);
     e.cpu.rope(xc, heads, hd, pos, rc, cs.freq ? factors.data() : nullptr);
@@ -292,11 +297,12 @@ void test_rope(Env& e) {
     for (int32_t h = 0; h < heads; ++h) {
       for (int32_t d = 0; d < hd; ++d) {
         const size_t i = static_cast<size_t>(h * hd + d);
-        CHECK(std::fabs(yc[i] - x[i] * (d < cs.dim ? cs.attn : 1.0f)) <= 1e-6f * (1.0f + std::fabs(x[i])));
+        const float sc = cs.attn * (cs.sc == RopeScaling::kYarn ? yarn_mscale : 1.0f);
+        CHECK(std::fabs(yc[i] - x[i] * (d < cs.dim ? sc : 1.0f)) <= 1e-6f * (1.0f + std::fabs(x[i])));
       }
     }
   }
-  std::printf("  rope: half-split, interleaved, partial dims + frequency factors, linear scaling, attention factor\n");
+  std::printf("  rope: half-split, interleaved, partial dims + frequency factors, linear scaling, YaRN, attention factor\n");
 }
 
 void test_embedding_gather(Env& e) {

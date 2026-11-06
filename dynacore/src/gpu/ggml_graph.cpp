@@ -373,11 +373,14 @@ class GraphBuilder {
 
   Status rope(const DeviceCall& c) {
     if (c.rope.style == RopeStyle::kNone) return Status::Ok();
-    float freq_scale = 1.0f;
+    float freq_scale = 1.0f, ext_factor = 0.0f;
     if (c.rope.scaling == RopeScaling::kLinear) {
       freq_scale = 1.0f / c.rope.scaling_factor;
+    } else if (c.rope.scaling == RopeScaling::kYarn) {
+      freq_scale = 1.0f / c.rope.scaling_factor;
+      ext_factor = 1.0f;
     } else if (c.rope.scaling != RopeScaling::kNone) {
-      return Unsupported("RoPE scaling other than none/linear (YaRN, Llama 3) on the GPU");
+      return Unsupported("RoPE scaling other than none/linear/YaRN (Llama 3) on the GPU");
     }
     ENGINE_ASSIGN_OR_RETURN(ggml_tensor * x, read(c.a));
     if (!ggml_is_contiguous(x)) x = ggml_cont(ctx_, x);
@@ -392,7 +395,9 @@ class GraphBuilder {
     }
     const int mode = c.rope.style == RopeStyle::kHalfSplit ? GGML_ROPE_TYPE_NEOX : 0;
     ggml_tensor* y = ggml_rope_ext(ctx_, x3, pos, factors, c.rope.dim, mode, static_cast<int>(c.rope.original_context),
-                                   c.rope.freq_base, freq_scale, 0.0f, c.rope.attn_factor, 0.0f, 0.0f);
+                                   c.rope.freq_base, freq_scale, ext_factor, c.rope.attn_factor,
+                                   ext_factor != 0.0f ? c.rope.yarn_beta_fast : 0.0f,
+                                   ext_factor != 0.0f ? c.rope.yarn_beta_slow : 0.0f);
     return write(c.a, ggml_reshape_2d(ctx_, y, static_cast<int64_t>(c.i0) * c.i1, m));
   }
 
