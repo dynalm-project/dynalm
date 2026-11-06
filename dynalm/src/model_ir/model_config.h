@@ -35,6 +35,27 @@ struct MoeConfig {
   // set, renormalize the kept weights to sum to 1 (Mixtral, Qwen3-MoE,
   // Granite-MoE) — Qwen2-MoE keeps the raw softmax weights.
   bool normalize_topk = true;
+  // DeepSeek-V3: sigmoid scores instead of softmax; the experts are picked by
+  // score + a per-expert bias (exp_probs_b), weighted by the unbiased score.
+  bool sigmoid_gating = false;
+  float weights_scale = 1.0f;  // routed weights times this (routed_scaling_factor)
+  int32_t dense_layers = 0;    // the first layers have a dense FFN (leading_dense_block_count)
+};
+
+// Multi-head latent attention (DeepSeek-V2/V3, Kimi). K and V come from a
+// compressed latent of kv_lora_rank values per token plus one shared RoPE key
+// of qk_rope_dim. DynaLM runs the absorbed form: the KV cache holds the latent
+// and the RoPE key (num_kv_heads = 1, head_dim = qk_rope_dim + kv_lora_rank,
+// head_dim_v = kv_lora_rank), each head's Q no-RoPE part is multiplied by its
+// K up-projection before attention and its output by its V up-projection after.
+struct MlaConfig {
+  int32_t q_lora_rank = 0;   // 0: Q is one projection (V2-Lite)
+  int32_t kv_lora_rank = 0;  // 0: not MLA
+  int32_t qk_nope_dim = 0;   // per-head Q/K dims without RoPE
+  int32_t qk_rope_dim = 0;   // per-head Q/K dims with RoPE (shared K)
+  int32_t v_head_dim = 0;    // per-head V dims after the up-projection
+  float yarn_log_mul = 0.0f; // rope.scaling.yarn_log_multiplier (llama.cpp's convention, already / 0.1)
+  bool enabled() const { return kv_lora_rank > 0; }
 };
 
 // Precision is tracked per concept, never conflated. Weight dtypes are per
@@ -94,6 +115,7 @@ struct ModelConfig {
   std::vector<bool> sliding_layers;
 
   MoeConfig moe;
+  MlaConfig mla;
 
   int32_t gqa_group() const { return num_kv_heads > 0 ? num_heads / num_kv_heads : 0; }
   const RopeConfig& layer_rope(int layer) const {

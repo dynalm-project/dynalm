@@ -13,6 +13,7 @@ const ModelArchitecture& llama_architecture();
 const ModelArchitecture& qwen_architecture();
 const ModelArchitecture& gemma_architecture();
 const ModelArchitecture& phi_architecture();
+const ModelArchitecture& deepseek_architecture();
 
 std::span<const ModelArchitecture* const> registered_architectures();
 

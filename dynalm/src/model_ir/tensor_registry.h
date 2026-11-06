@@ -68,6 +68,17 @@ enum class TensorRole : uint8_t {
   kFfnUpShared,       // [shared_ff, hidden]
   kFfnDownShared,     // [hidden, shared_ff]
 
+  // Per layer: multi-head latent attention (DeepSeek-V2/V3).
+  kAttnQA,        // [q_lora, hidden]
+  kAttnQANorm,    // [q_lora]
+  kAttnQB,        // [heads * (nope + rope), q_lora]
+  kAttnKvA,       // [kv_lora + rope, hidden]: latent | RoPE key
+  kAttnKvANorm,   // [kv_lora]
+  kAttnKvB,       // [heads * (nope + v), kv_lora]: K and V up-projections (older GGUFs)
+  kAttnKB,        // [heads, kv_lora, nope]: K up-projections, transposed (newer GGUFs)
+  kAttnVB,        // [heads, v, kv_lora]: V up-projections (newer GGUFs)
+  kFfnExpertBias, // [experts]: selection bias (DeepSeek-V3 e_score_correction_bias)
+
   kCount,
 };
 

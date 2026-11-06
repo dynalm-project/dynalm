@@ -114,7 +114,16 @@ class Transformer {
     std::vector<std::array<TensorView, 3>> experts;
     TensorView gate_exps, up_exps, down_exps;  // the 3-D expert tensors (Device::moe_ffn)
     TensorView sh_router, sh_gate, sh_up, sh_down;
+    std::vector<float> expert_bias;  // DeepSeek-V3: added to the scores to pick experts (host)
+    // Multi-head latent attention (MlaConfig): Q (one projection, or a
+    // low-rank pair with a norm), the latent|RoPE-key projection and its norm,
+    // and per-head 2-D views of the K and V up-projections.
+    TensorView wq_a, q_a_norm, wq_b, wkv_a, kv_a_norm;
+    std::vector<TensorView> k_b, v_b;
   };
+  // MLA attention for rows of `xn` into `attn_out` ([m, hidden], before the residual).
+  void mla_attention(int layer, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
+                     KvBlockPool& cache, const TensorView& attn_out, int64_t m);
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
@@ -144,6 +153,10 @@ class Transformer {
   Tensor q_sep_, k_sep_;  // per-head Q/K norm models: contiguous Q and K (else empty)
   // MoE scratch: router logits, gathered rows, expert intermediates/outputs.
   Tensor router_, moe_x_, moe_a_, moe_b_, moe_y_, sh_gate_;
+  Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
+  std::vector<int32_t> iota_;
+  std::vector<float> sig_scratch_;
+  std::vector<Device::MatmulJob> head_jobs_;
   std::vector<std::vector<std::pair<int32_t, float>>> expert_rows_;  // per expert: (row, weight)
   std::vector<std::pair<float, int32_t>> route_scratch_;
   std::vector<Device::MatmulJob> up_jobs_, down_jobs_;

@@ -42,13 +42,17 @@ Result<std::unique_ptr<Transformer>> Transformer::create(const ModelConfig& conf
                                                          int64_t context_tokens) {
   ENGINE_RETURN_IF_ERROR(config.validate());
   if (max_batch_tokens <= 0) return InvalidArgument("max_batch_tokens must be > 0");
+  if ((config.mla.enabled() || config.moe.sigmoid_gating) && (!backend.host_accessible() || backend.supports_moe_ffn())) {
+    return Unsupported("multi-head latent attention and DeepSeek-V3 routing run on DynaLM's CPU kernels only (--cpu)");
+  }
   std::unique_ptr<Transformer> t(new Transformer(config, backend));
   t->context_tokens_ = context_tokens;
   ENGINE_RETURN_IF_ERROR(t->init(weights, max_batch_tokens));
   // One-time weight preparation for multi-row decode (DD-078): the backend
   // keeps interleaved copies of the weights it has kernels for.
   for (const Layer& L : t->layers_) {
-    for (const TensorView* w : {&L.wq, &L.wk, &L.wv, &L.wqkv, &L.wo, &L.w_gate, &L.w_up, &L.w_gate_up}) {
+    for (const TensorView* w : {&L.wq, &L.wk, &L.wv, &L.wqkv, &L.wo, &L.w_gate, &L.w_up, &L.w_gate_up, &L.wq_a, &L.wq_b,
+                                &L.wkv_a}) {
       if (w->data() != nullptr) backend.prepack_weight(*w);
     }
     // The down projection runs with int16 activations (DD-076).
@@ -187,8 +191,27 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm, l, L.post_ffn_norm));
     L.fused_qkv = present(L.wqkv);
     L.fused_gate_up = present(L.w_gate_up);
+    if (c.mla.enabled()) {
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQA, l, L.wq_a));
+      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQANorm, l, L.q_a_norm));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQB, l, L.wq_b));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnKvA, l, L.wkv_a));
+      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKvANorm, l, L.kv_a_norm));
+      TensorView kb3, vb3;
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnKB, l, kb3));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnVB, l, vb3));
+      if (!present(L.wkv_a) || !present(kb3) || !present(vb3) || !present(L.wo)) {
+        return InvalidArgument("MLA layer " + std::to_string(l) + " is missing attention weights");
+      }
+      for (int32_t h = 0; h < c.num_heads; ++h) {
+        ENGINE_ASSIGN_OR_RETURN(TensorView kh, kb3.select(0, h));
+        ENGINE_ASSIGN_OR_RETURN(TensorView vh, vb3.select(0, h));
+        L.k_b.push_back(kh);
+        L.v_b.push_back(vh);
+      }
+    }
 
-    if (c.moe.num_experts > 0) {
+    if (c.moe.num_experts > 0 && l >= c.moe.dense_layers) {
       ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnRouter, l, L.router));
       TensorView gate3, up3, down3;
       ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateExperts, l, gate3));
@@ -214,6 +237,12 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
         ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnSharedRouter, l, v));
         ENGINE_ASSIGN_OR_RETURN(L.sh_router, v.reshape({1, c.hidden_size}));  // matmul weight [1, hidden]
       }
+      if (const Tensor* b = w.find(TensorRole::kFfnExpertBias, l)) {
+        L.expert_bias.resize(static_cast<size_t>(c.moe.num_experts));
+        if (b->numel() != c.moe.num_experts || !dequantize_row(b->dtype(), b->data(), L.expert_bias.data(), b->numel())) {
+          return InvalidArgument("MoE layer " + std::to_string(l) + ": expert bias");
+        }
+      }
     }
   }
 
@@ -229,7 +258,22 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   };
   ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, x_));
   ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, xn_));
-  ENGINE_RETURN_IF_ERROR(scratch(q_dim + k_dim + v_dim, qkv_));
+  if (c.mla.enabled()) {
+    // MLA: Q / latent projections, the absorbed Q [heads x (rope | latent)],
+    // K [rope | latent], V [latent] and the heads' V up-projected outputs.
+    const MlaConfig& a = c.mla;
+    ENGINE_RETURN_IF_ERROR(scratch(1, qkv_));
+    ENGINE_RETURN_IF_ERROR(scratch(static_cast<int64_t>(c.num_heads) * (a.qk_nope_dim + a.qk_rope_dim), mla_q_));
+    if (a.q_lora_rank > 0) ENGINE_RETURN_IF_ERROR(scratch(a.q_lora_rank, mla_qa_));
+    ENGINE_RETURN_IF_ERROR(scratch(a.kv_lora_rank + a.qk_rope_dim, mla_kva_));
+    ENGINE_RETURN_IF_ERROR(scratch(q_dim, mla_qc_));
+    ENGINE_RETURN_IF_ERROR(scratch(c.head_dim, mla_k_));
+    ENGINE_RETURN_IF_ERROR(scratch(c.head_dim_v, mla_v_));
+    ENGINE_RETURN_IF_ERROR(scratch(static_cast<int64_t>(c.num_heads) * a.v_head_dim, mla_o_));
+    head_jobs_.reserve(static_cast<size_t>(c.num_heads));
+  } else {
+    ENGINE_RETURN_IF_ERROR(scratch(q_dim + k_dim + v_dim, qkv_));
+  }
   // Per-head Q/K norm with separate Q, K weights: Q and K in their own
   // contiguous rows, so the norm is one call over [rows x heads, head_dim]
   // instead of one per row (on a GPU, 2 graph nodes per layer instead of 2 x rows).
@@ -313,7 +357,28 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
     backend_.download(logits, router_host_);
   }
   for (auto& v : expert_rows_) v.clear();
-  for (int64_t r = 0; r < m; ++r) {
+  for (int64_t r = 0; r < m && c.moe.sigmoid_gating; ++r) {
+    // DeepSeek-V3: sigmoid scores; pick by score + bias (ties: lower id),
+    // weight by the score, optionally renormalized, then scaled.
+    const float* lg = router_host_.data() + r * ne;
+    sig_scratch_.resize(static_cast<size_t>(ne));
+    for (int32_t e = 0; e < ne; ++e) {
+      const float p = 1.0f / (1.0f + std::exp(-lg[e]));
+      sig_scratch_[static_cast<size_t>(e)] = p;
+      route_scratch_[static_cast<size_t>(e)] = {L.expert_bias.empty() ? p : p + L.expert_bias[static_cast<size_t>(e)], e};
+    }
+    std::partial_sort(route_scratch_.begin(), route_scratch_.begin() + k, route_scratch_.end(),
+                      [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    double kept = 0;
+    for (int32_t j = 0; j < k; ++j) kept += sig_scratch_[static_cast<size_t>(route_scratch_[static_cast<size_t>(j)].second)];
+    const double denom = c.moe.normalize_topk ? std::max(kept, 6.103515625e-5) : 1.0;  // llama.cpp's clamp
+    for (int32_t j = 0; j < k; ++j) {
+      const int32_t e = route_scratch_[static_cast<size_t>(j)].second;
+      const double wgt = sig_scratch_[static_cast<size_t>(e)] / denom * c.moe.weights_scale;
+      expert_rows_[static_cast<size_t>(e)].emplace_back(static_cast<int32_t>(r), static_cast<float>(wgt));
+    }
+  }
+  for (int64_t r = 0; r < m && !c.moe.sigmoid_gating; ++r) {
     const float* lg = router_host_.data() + r * ne;
     float mx = lg[0];
     for (int32_t e = 1; e < ne; ++e) mx = std::max(mx, lg[e]);
@@ -330,7 +395,8 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
     const double denom = c.moe.normalize_topk ? kept : sum;
     for (int32_t j = 0; j < k; ++j) {
       const auto& [p, e] = route_scratch_[static_cast<size_t>(j)];
-      expert_rows_[static_cast<size_t>(e)].emplace_back(static_cast<int32_t>(r), static_cast<float>(p / denom));
+      expert_rows_[static_cast<size_t>(e)].emplace_back(static_cast<int32_t>(r),
+                                                        static_cast<float>(p / denom * c.moe.weights_scale));
     }
   }
   mark(ForwardOp::kMoeRoute);
@@ -368,6 +434,13 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
       }
       predict_mark_.assign(static_cast<size_t>(ne), 0);
       predict_ids_.clear();
+      const Layer& NL = layers_[next];
+      if (c.moe.sigmoid_gating && !NL.expert_bias.empty()) {
+        for (int64_t r = 0; r < m; ++r) {
+          float* lg = predict_host_.data() + r * ne;
+          for (int32_t e = 0; e < ne; ++e) lg[e] = 1.0f / (1.0f + std::exp(-lg[e])) + NL.expert_bias[static_cast<size_t>(e)];
+        }
+      }
       for (int64_t r = 0; r < m; ++r) {
         top_k(predict_host_.data() + r * ne, ne, k);
         for (int32_t j = 0; j < k; ++j) {
@@ -458,6 +531,90 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
     }
     backend_.scatter_add_rows(ys, gather_idx_, scatter_w_, out);
   }
+}
+
+// Multi-head latent attention, absorbed (MlaConfig; llama.cpp's deepseek2
+// graph with split K/V up-projections). Per head h, with q = [q_nope | q_pe]:
+//   Q_h = [rope(q_pe_h) | W_kb_h q_nope_h],  K = [rope(k_pe) | norm(latent)],  V = norm(latent),
+// so Q_h . K = q_nope_h . k_nope_h + q_pe_h . k_pe as in the expanded form;
+// every head attends to the one cached row, and its output (in latent space)
+// is mapped to v_head_dim by W_vb_h before the output projection.
+void Transformer::mla_attention(int l, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
+                                KvBlockPool& cache, const TensorView& attn_out, int64_t m) {
+  const ModelConfig& c = config_;
+  const MlaConfig& a = c.mla;
+  const int32_t nh = c.num_heads;
+  const int64_t R = a.qk_rope_dim, N = a.qk_nope_dim, Lr = a.kv_lora_rank, Vd = a.v_head_dim;
+  const int64_t QH = N + R, KH = R + Lr;
+  const TensorView q = rows_of(mla_q_, m), kva = rows_of(mla_kva_, m);
+  const TensorView qc = rows_of(mla_qc_, m), kc = rows_of(mla_k_, m), vc = rows_of(mla_v_, m);
+  const TensorView attn = rows_of(attn_, m), ho = rows_of(mla_o_, m);
+
+  if (present(L.wq_a)) {
+    const TensorView qa = rows_of(mla_qa_, m);
+    backend_.matmul(xn, L.wq_a, nullptr, qa);
+    backend_.rms_norm(qa, L.q_a_norm, c.norm_eps, qa);
+    backend_.matmul(qa, L.wq_b, nullptr, q);
+  } else {
+    backend_.matmul(xn, L.wq, nullptr, q);
+  }
+  backend_.matmul(xn, L.wkv_a, nullptr, kva);
+  mark(ForwardOp::kQkv);
+  const TensorView latent = cols_of(kva, 0, Lr), k_pe = cols_of(kva, Lr, R);
+  backend_.rms_norm(latent, L.kv_a_norm, c.norm_eps, latent);
+
+  // K = [k_pe | latent], V = latent; Q's RoPE dims for every (row, head) in one
+  // copy over the [rows x heads] view of the contiguous Q buffers.
+  if (static_cast<int64_t>(iota_.size()) < m * nh) {
+    iota_.resize(static_cast<size_t>(m * nh));
+    std::iota(iota_.begin(), iota_.end(), 0);
+  }
+  const std::span<const int32_t> rows_m(iota_.data(), static_cast<size_t>(m));
+  backend_.gather_rows(k_pe, rows_m, cols_of(kc, 0, R));
+  backend_.gather_rows(latent, rows_m, cols_of(kc, R, Lr));
+  backend_.gather_rows(latent, rows_m, vc);
+  const TensorView q_heads = view2d(q.data(), m * nh, QH, QH * 4);
+  const TensorView qc_heads = view2d(qc.data(), m * nh, KH, KH * 4);
+  backend_.gather_rows(cols_of(q_heads, N, R), std::span<const int32_t>(iota_.data(), static_cast<size_t>(m * nh)),
+                       cols_of(qc_heads, 0, R));
+  // Absorb: Q_h latent part = q_nope_h . W_kb_h^T, one matmul per head.
+  head_jobs_.clear();
+  for (int32_t h = 0; h < nh; ++h) {
+    const TensorView xh = view2d(static_cast<float*>(q.data()) + h * QH, m, N, q.stride(0));
+    const TensorView yh = view2d(static_cast<float*>(qc.data()) + h * KH + R, m, Lr, qc.stride(0));
+    head_jobs_.push_back({xh, L.k_b[static_cast<size_t>(h)], yh});
+  }
+  backend_.matmul_many(head_jobs_);
+  const RopeConfig& rope = c.layer_rope(l);
+  backend_.rope(qc, nh, static_cast<int32_t>(KH), batch_pos_, rope, nullptr);
+  backend_.rope(kc, 1, static_cast<int32_t>(KH), batch_pos_, rope, nullptr);
+  mark(ForwardOp::kRope);
+
+  kv_views_.clear();
+  for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(l, sb.block_table));
+  backend_.kv_store(kc, vc, batch_pos_, batch_seq_, kv_views_);
+  mark(ForwardOp::kKvStore);
+
+  AttentionParams ap;
+  ap.q = qc;
+  ap.out = attn;
+  ap.positions = batch_pos_;
+  ap.row_seq = batch_seq_;
+  ap.kv = kv_views_;
+  ap.num_heads = nh;
+  ap.scale = c.attn_scale;
+  backend_.attention(ap);
+  mark(ForwardOp::kAttention);
+
+  // Each head's latent output -> v_head_dim, then the output projection.
+  head_jobs_.clear();
+  for (int32_t h = 0; h < nh; ++h) {
+    const TensorView xh = view2d(static_cast<float*>(attn.data()) + h * Lr, m, Lr, attn.stride(0));
+    const TensorView yh = view2d(static_cast<float*>(ho.data()) + h * Vd, m, Vd, ho.stride(0));
+    head_jobs_.push_back({xh, L.v_b[static_cast<size_t>(h)], yh});
+  }
+  backend_.matmul_many(head_jobs_);
+  backend_.matmul(ho, L.wo, nullptr, attn_out);
 }
 
 void Transformer::norm(const TensorView& x, const TensorView& w, const TensorView& b, const TensorView& y) {
@@ -601,61 +758,67 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
     // --- attention ---
     norm(x, L.attn_norm, L.attn_norm_b, xn);
     mark(ForwardOp::kNorm);
-    if (L.fused_qkv) {
-      backend_.matmul(xn, L.wqkv, present(L.bqkv) ? &L.bqkv : nullptr, qkv);
+    if (c.mla.enabled()) {
+      mla_attention(l, L, xn, seqs, cache, o, m);
+      backend_.add(x, o, x);
+      mark(ForwardOp::kAttnOut);
     } else {
-      backend_.matmul(xn, L.wq, present(L.bq) ? &L.bq : nullptr, q);
-      backend_.matmul(xn, L.wk, present(L.bk) ? &L.bk : nullptr, k);
-      backend_.matmul(xn, L.wv, present(L.bv) ? &L.bv : nullptr, v);
-    }
-    mark(ForwardOp::kQkv);
-    if (c.attn_qk_norm && qk_sep) {
-      // Per-head RMSNorm over contiguous rows: one call on [rows x heads, head_dim]
-      // (row-wise, so identical to the per-row form; one graph node on a GPU).
-      const TensorView qh = view2d(q.data(), m * c.num_heads, c.head_dim, c.head_dim * 4);
-      const TensorView kh = view2d(k.data(), m * c.num_kv_heads, c.head_dim, c.head_dim * 4);
-      backend_.rms_norm(qh, L.q_norm, c.norm_eps, qh);
-      backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
-    } else if (c.attn_qk_norm) {
-      // Per-head RMSNorm: view each row's heads as [heads, head_dim].
-      for (int64_t r = 0; r < m; ++r) {
-        auto* qr = reinterpret_cast<float*>(static_cast<std::byte*>(q.data()) + r * q.stride(0));
-        auto* kr = reinterpret_cast<float*>(static_cast<std::byte*>(k.data()) + r * k.stride(0));
-        const TensorView qh = view2d(qr, c.num_heads, c.head_dim, c.head_dim * 4);
-        const TensorView kh = view2d(kr, c.num_kv_heads, c.head_dim, c.head_dim * 4);
+      if (L.fused_qkv) {
+        backend_.matmul(xn, L.wqkv, present(L.bqkv) ? &L.bqkv : nullptr, qkv);
+      } else {
+        backend_.matmul(xn, L.wq, present(L.bq) ? &L.bq : nullptr, q);
+        backend_.matmul(xn, L.wk, present(L.bk) ? &L.bk : nullptr, k);
+        backend_.matmul(xn, L.wv, present(L.bv) ? &L.bv : nullptr, v);
+      }
+      mark(ForwardOp::kQkv);
+      if (c.attn_qk_norm && qk_sep) {
+        // Per-head RMSNorm over contiguous rows: one call on [rows x heads, head_dim]
+        // (row-wise, so identical to the per-row form; one graph node on a GPU).
+        const TensorView qh = view2d(q.data(), m * c.num_heads, c.head_dim, c.head_dim * 4);
+        const TensorView kh = view2d(k.data(), m * c.num_kv_heads, c.head_dim, c.head_dim * 4);
         backend_.rms_norm(qh, L.q_norm, c.norm_eps, qh);
         backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
+      } else if (c.attn_qk_norm) {
+        // Per-head RMSNorm: view each row's heads as [heads, head_dim].
+        for (int64_t r = 0; r < m; ++r) {
+          auto* qr = reinterpret_cast<float*>(static_cast<std::byte*>(q.data()) + r * q.stride(0));
+          auto* kr = reinterpret_cast<float*>(static_cast<std::byte*>(k.data()) + r * k.stride(0));
+          const TensorView qh = view2d(qr, c.num_heads, c.head_dim, c.head_dim * 4);
+          const TensorView kh = view2d(kr, c.num_kv_heads, c.head_dim, c.head_dim * 4);
+          backend_.rms_norm(qh, L.q_norm, c.norm_eps, qh);
+          backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
+        }
       }
+      const RopeConfig& rope = c.layer_rope(l);
+      backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
+      backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
+      mark(ForwardOp::kRope);
+
+      kv_views_.clear();
+      for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(l, sb.block_table));
+      backend_.kv_store(k, v, positions, row_seq, kv_views_);
+      mark(ForwardOp::kKvStore);
+
+      AttentionParams ap;
+      ap.q = q;
+      ap.out = attn;
+      ap.positions = positions;
+      ap.row_seq = row_seq;
+      ap.kv = kv_views_;
+      ap.num_heads = c.num_heads;
+      ap.scale = attn_scale;
+      ap.prescale_q = c.attn_prescale_q;
+      ap.softcap = c.attn_logit_softcap;
+      ap.sliding_window = c.layer_uses_sliding_window(l) ? c.sliding_window : 0;
+      backend_.attention(ap);
+      mark(ForwardOp::kAttention);
+
+      backend_.matmul(attn, L.wo, present(L.bo) ? &L.bo : nullptr, o);
+      if (present(L.post_attn_norm)) backend_.rms_norm(o, L.post_attn_norm, c.norm_eps, o);
+      if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
+      backend_.add(x, o, x);
+      mark(ForwardOp::kAttnOut);
     }
-    const RopeConfig& rope = c.layer_rope(l);
-    backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
-    backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
-    mark(ForwardOp::kRope);
-
-    kv_views_.clear();
-    for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(l, sb.block_table));
-    backend_.kv_store(k, v, positions, row_seq, kv_views_);
-    mark(ForwardOp::kKvStore);
-
-    AttentionParams ap;
-    ap.q = q;
-    ap.out = attn;
-    ap.positions = positions;
-    ap.row_seq = row_seq;
-    ap.kv = kv_views_;
-    ap.num_heads = c.num_heads;
-    ap.scale = attn_scale;
-    ap.prescale_q = c.attn_prescale_q;
-    ap.softcap = c.attn_logit_softcap;
-    ap.sliding_window = c.layer_uses_sliding_window(l) ? c.sliding_window : 0;
-    backend_.attention(ap);
-    mark(ForwardOp::kAttention);
-
-    backend_.matmul(attn, L.wo, present(L.bo) ? &L.bo : nullptr, o);
-    if (present(L.post_attn_norm)) backend_.rms_norm(o, L.post_attn_norm, c.norm_eps, o);
-    if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
-    backend_.add(x, o, x);
-    mark(ForwardOp::kAttnOut);
 
     // --- MLP ---
     norm(x, L.ffn_norm, L.ffn_norm_b, xn);

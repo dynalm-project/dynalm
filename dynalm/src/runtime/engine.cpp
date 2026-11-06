@@ -325,6 +325,12 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
                          ? ExecutionMode::kCompiled
                          : ExecutionMode::kReference;
   }
+  // DeepSeek-V2/V3 attention and V3 routing read their inputs on the host
+  // between ops, which the recorder has no form for: they run op by op.
+  if (!segment_device && opts.execution == ExecutionMode::kCompiled && (c.mla.enabled() || c.moe.sigmoid_gating)) {
+    LOG_INFO("Execution: reference (multi-head latent attention / DeepSeek-V3 routing run op by op)");
+    opts.execution = ExecutionMode::kReference;
+  }
   // Device defaults (explicit settings always win). Solo-prefill steps carry
   // no decode rows, so a larger GPU chunk cannot stall running streams; mixed
   // steps keep the DD-079 decode protection. ggml-cpu also runs whole graphs

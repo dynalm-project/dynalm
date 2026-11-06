@@ -1102,6 +1102,47 @@ void test_fused_qkv(const std::filesystem::path& dir, DeviceKind dev) {
   }
 }
 
+// DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
+// experts; V3: sigmoid routing with a selection bias): the tiny model runs on
+// the CPU, the legacy attn_kv_b layout gives the same text as attn_k_b /
+// attn_v_b holding the same values, and graph devices refuse it (MLA runs on
+// DynaLM's CPU kernels only).
+void test_deepseek(const std::filesystem::path& dir) {
+  auto write = [&](const char* name, bool sigmoid, bool split) {
+    test::TinyDeepSeekSpec spec;
+    spec.sigmoid = sigmoid;
+    spec.split_kv_b = split;
+    const std::string path = (dir / name).string();
+    CHECK(test::write_file(path, test::tiny_deepseek_gguf(spec)));
+    return path;
+  };
+  const std::string v3 = write("tiny-ds-v3.gguf", true, false), v3_split = write("tiny-ds-v3-split.gguf", true, true),
+                    v2 = write("tiny-ds-v2.gguf", false, false);
+  auto open = [&](const std::string& path, DeviceKind dev) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = dev;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    return Engine::create(o);
+  };
+  auto a = open(v3, DeviceKind::kCpu), b = open(v3_split, DeviceKind::kCpu), c = open(v2, DeviceKind::kCpu);
+  for (auto* e : {&a, &b, &c}) {
+    if (!e->ok()) std::fprintf(stderr, "deepseek: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  for (const char* p : {"alpha beta", "the quick brown fox jumps over"}) {
+    const Out x = gen(**a, p, 16), y = gen(**b, p, 16), z = gen(**c, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && x.text == y.text);
+    CHECK(z.finish == StreamFinish::kLength && z.text != x.text);  // softmax routing: another model
+  }
+  if (ggml_cpu_usable()) {
+    auto g = open(v3, DeviceKind::kGgmlCpu);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -2188,6 +2229,8 @@ int main() {
     CHECK(test::write_file(other_path, test::tiny_model_gguf(other)));
     test_speculative_batch(DeviceKind::kCpu, /*exact=*/true, other_path);
     std::printf("  speculative decoding with a draft model (BatchDrafter): same text, matching and unrelated drafts\n");
+    test_deepseek(dir);
+    std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);
