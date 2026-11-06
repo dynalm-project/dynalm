@@ -1055,6 +1055,17 @@ void test_chat_templates() {
   const std::vector<ChatMessage> with_sys = {{"system", "Be brief."}, {"user", "x"}};
   CHECK(*t->apply(with_sys, true) == "Be brief.### Instruction:\nx\n### Response:");
 
+  // DeepSeek-V2 (Lite) Chat: plain "User:" / "Assistant:" turns.
+  auto dsv2 = ChatTemplate::from_jinja(
+      "{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{{ bos_token }}"
+      "{% for message in messages %}{% if message['role'] == 'user' %}{{ 'User: ' + message['content'] + '\\n\\n' }}"
+      "{% elif message['role'] == 'assistant' %}{{ 'Assistant: ' + message['content'] + eos_token }}"
+      "{% elif message['role'] == 'system' %}{{ message['content'] + '\\n\\n' }}{% endif %}{% endfor %}"
+      "{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}");
+  CHECK(dsv2.ok() && dsv2->format() == ChatFormat::kDeepSeekChat);
+  CHECK(*dsv2->apply(msgs, true) == "User: hi\n\nAssistant: hello<｜end▁of▁sentence｜>User: sum\n\nAssistant:");
+  CHECK(*dsv2->apply(with_sys, false) == "Be brief.\n\nUser: x\n\n");
+
   // Phi-4-mini: the tag is built from the role, no newlines.
   auto phi4 = ChatTemplate::from_jinja(
       "{% for message in messages %}{% if message['role'] == 'system' and 'tools' in message %}"
