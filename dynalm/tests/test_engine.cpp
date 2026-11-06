@@ -1123,6 +1123,33 @@ void test_gpt4o_pretokenizer() {
   CHECK(split("a  \n b") == (V{"a", "  \n", " b"}));
 }
 
+// DeepSeek pre-tokenizers (llama.cpp's regex sequences); cases worked out
+// from the regexes. On real vocabularies they match llama-tokenize on all of
+// wikitext-2 test (V2-Lite and V3).
+void test_deepseek_pretokenizers() {
+  auto split = [](PreTokenizer k, std::string_view text) {
+    std::vector<std::string_view> w;
+    pretokenize(k, text, w);
+    return std::vector<std::string>(w.begin(), w.end());
+  };
+  using V = std::vector<std::string>;
+  const auto v3 = PreTokenizer::kDeepSeek3, llm = PreTokenizer::kDeepSeekLlm;
+  CHECK(pretokenizer_from_name("deepseek-v3").ok() && *pretokenizer_from_name("deepseek-v3") == v3);
+  CHECK(pretokenizer_from_name("deepseek-llm").ok() && *pretokenizer_from_name("deepseek-llm") == llm);
+  CHECK(split(v3, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(v3, "12345") == (V{"123", "45"}));                    // \p{N}{1,3} first
+  CHECK(split(v3, "x.\n\ny") == (V{"x", ".\n\n", "y"}));
+  CHECK(split(v3, "\xE4\xB8\xAD\xE6\x96\x87\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88 abc") ==
+        (V{"\xE4\xB8\xAD\xE6\x96\x87\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88", " abc"}));  // kanji + katakana run
+  CHECK(split(v3, "a/b") == (V{"a", "/b"}));
+  CHECK(split(v3, "  hi") == (V{" ", " hi"}));
+  CHECK(split(llm, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(llm, "12345") == (V{"12345"}));                       // \p{N}+
+  CHECK(split(llm, "a\nb") == (V{"a", "\n", "b"}));
+  CHECK(split(llm, "x, y") == (V{"x", ",", " y"}));
+  CHECK(split(llm, "end  ") == (V{"end", "  "}));                   // \s+$
+}
+
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
 // pre-tokenizers add it (many Llama 3 files omit the key); Qwen2 does not.
 void test_bos_default(const std::filesystem::path& dir) {
@@ -2119,6 +2146,7 @@ int main() {
   test_autotune(dir);
   test_chat_templates();
   test_gpt4o_pretokenizer();
+  test_deepseek_pretokenizers();
   test_bos_default(dir);
   test_doctor(dir);
   test_tokenizer_support(dir);
