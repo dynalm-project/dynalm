@@ -17,6 +17,7 @@
 #include <span>
 #include <string_view>
 
+#include "dynacore/base/function_ref.h"
 #include "dynacore/kernel/kernel_plan.h"
 #include "dynacore/base/status.h"
 #include "dynacore/attention/paged_kv.h"
@@ -115,6 +116,9 @@ class Device {
   virtual PrepackStats prepack_stats() const { return {}; }
   // Independent workers kernels can use (CPU: thread-pool size).
   virtual int32_t parallelism() const { return 1; }
+  // Runs fn(begin, end) over [0, n) on the device's host workers, for model
+  // code that computes on the host (DeltaNet recurrences); default: inline.
+  virtual void host_parallel_for(size_t n, FunctionRef<void(size_t, size_t)> fn) { fn(0, n); }
 
   // KV pool layout (dynacore/attention/paged_kv.h). CPU kernels address the
   // head-major layout; a GPU device prefers slot-major, which its attention

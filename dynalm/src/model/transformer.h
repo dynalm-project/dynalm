@@ -177,7 +177,8 @@ class Transformer {
   Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
   Tensor qg_;                                       // gated attention: [Q | gate] per head
   Tensor dn_proj_, dn_mix_, dn_z_, dn_ba_, dn_o_;   // DeltaNet scratch
-  std::vector<float> dn_conv_;                      // one token's convolved [Q | K | V]
+  std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
+  std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
   // Per-sequence DeltaNet state, keyed by the sequence's first KV block: a
   // live sequence owns its blocks (hybrid models run without prefix sharing),
   // and a sequence that starts again at position 0 starts a fresh state.

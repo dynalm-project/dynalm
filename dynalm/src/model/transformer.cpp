@@ -324,7 +324,9 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(scratch(d.value_dim(), dn_z_));
     ENGINE_RETURN_IF_ERROR(scratch(2 * d.v_heads, dn_ba_));
     ENGINE_RETURN_IF_ERROR(scratch(d.value_dim(), dn_o_));
-    dn_conv_.resize(static_cast<size_t>(d.conv_channels()));
+    dn_conv_.resize(static_cast<size_t>(max_batch * d.conv_channels()));
+    dn_beta_.resize(static_cast<size_t>(max_batch * d.v_heads));
+    dn_decay_.resize(static_cast<size_t>(max_batch * d.v_heads));
   }
   ENGINE_RETURN_IF_ERROR(scratch(o_dim, attn_));
   ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, o_));
@@ -756,14 +758,18 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
     for (int64_t i = 0; i < hd; ++i) v[i] *= inv;
   };
   const int64_t ri = L.rec_index;
-  float* y = dn_conv_.data();
-  int64_t r = 0;
+  int64_t r0 = 0;
   for (size_t si = 0; si < seqs.size(); ++si) {
     RecurrentState& st = *batch_rec_[si];
     float* cs = st.conv.data() + ri * (K - 1) * C;
     float* S = st.ssm.data() + ri * nv * hd * hd;
-    for (size_t t = 0; t < seqs[si].tokens.size(); ++t, ++r) {
+    const auto n = static_cast<int64_t>(seqs[si].tokens.size());
+    // 1. In token order: the convolution (its window moves token by token),
+    //    Q/K normalization, and each head's beta and decay.
+    for (int64_t t = 0; t < n; ++t) {
+      const int64_t r = r0 + t;
       const float* xr = row(mix, r);
+      float* y = dn_conv_.data() + r * C;
       // Causal depthwise convolution: taps 0..K-2 over the kept inputs (oldest first), tap K-1 over this one.
       for (int64_t ch = 0; ch < C; ++ch) {
         const float* wc = L.conv_w.data() + ch * K;
@@ -780,42 +786,53 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
         l2_normalize(y + kd + g * hd, 1.0f);
       }
       const float* bar = row(ba, r);
-      float* orow = row(o, r);
-      const float* zr = row(z, r);
       for (int64_t h = 0; h < nv; ++h) {
         const int64_t g = h / rep, j = h % rep;
-        const float beta = 1.0f / (1.0f + std::exp(-bar[g * 2 * rep + j]));
         const float a = bar[g * 2 * rep + rep + j] + L.dt_bias[static_cast<size_t>(h)];
         const float softplus = a > 20.0f ? a : std::log1p(std::exp(a));
-        const float decay = std::exp(softplus * L.ssm_a[static_cast<size_t>(h)]);
-        const float* q = y + g * hd;
-        const float* k = y + kd + g * hd;
-        const float* v = y + 2 * kd + h * hd;
-        float* oh = orow + h * hd;
-        float* Sh = S + h * hd * hd;
-        for (int64_t i = 0; i < hd; ++i) {
-          float* si_row = Sh + i * hd;
-          float sk = 0.0f;
-          for (int64_t c = 0; c < hd; ++c) {
-            si_row[c] *= decay;
-            sk += si_row[c] * k[c];
-          }
-          const float delta = (v[i] - sk) * beta;
-          float acc = 0.0f;
-          for (int64_t c = 0; c < hd; ++c) {
-            si_row[c] += k[c] * delta;
-            acc += si_row[c] * q[c];
-          }
-          oh[i] = acc;
-        }
-        // Gated RMSNorm of this head's output.
-        double ss = 0;
-        for (int64_t i = 0; i < hd; ++i) ss += static_cast<double>(oh[i]) * oh[i];
-        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hd)) + eps);
-        const float* zh = zr + h * hd;
-        for (int64_t i = 0; i < hd; ++i) oh[i] = oh[i] * inv * L.ssm_norm[static_cast<size_t>(i)] * silu(zh[i]);
+        dn_beta_[static_cast<size_t>(r * nv + h)] = 1.0f / (1.0f + std::exp(-bar[g * 2 * rep + j]));
+        dn_decay_[static_cast<size_t>(r * nv + h)] = std::exp(softplus * L.ssm_a[static_cast<size_t>(h)]);
       }
     }
+    // 2. The heads are independent: each runs the delta rule over the tokens
+    //    in order, then its gated RMSNorm.
+    backend_.host_parallel_for(static_cast<size_t>(nv), [&](size_t h0, size_t h1) {
+      for (auto h = static_cast<int64_t>(h0); h < static_cast<int64_t>(h1); ++h) {
+        const int64_t g = h / rep;
+        float* Sh = S + h * hd * hd;
+        for (int64_t t = 0; t < n; ++t) {
+          const int64_t r = r0 + t;
+          const float* y = dn_conv_.data() + r * C;
+          const float* q = y + g * hd;
+          const float* k = y + kd + g * hd;
+          const float* v = y + 2 * kd + h * hd;
+          const float beta = dn_beta_[static_cast<size_t>(r * nv + h)];
+          const float decay = dn_decay_[static_cast<size_t>(r * nv + h)];
+          float* oh = row(o, r) + h * hd;
+          for (int64_t i = 0; i < hd; ++i) {
+            float* si_row = Sh + i * hd;
+            float sk = 0.0f;
+            for (int64_t c = 0; c < hd; ++c) {
+              si_row[c] *= decay;
+              sk += si_row[c] * k[c];
+            }
+            const float delta = (v[i] - sk) * beta;
+            float acc = 0.0f;
+            for (int64_t c = 0; c < hd; ++c) {
+              si_row[c] += k[c] * delta;
+              acc += si_row[c] * q[c];
+            }
+            oh[i] = acc;
+          }
+          double ss = 0;
+          for (int64_t i = 0; i < hd; ++i) ss += static_cast<double>(oh[i]) * oh[i];
+          const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hd)) + eps);
+          const float* zh = row(z, r) + h * hd;
+          for (int64_t i = 0; i < hd; ++i) oh[i] = oh[i] * inv * L.ssm_norm[static_cast<size_t>(i)] * silu(zh[i]);
+        }
+      }
+    });
+    r0 += n;
   }
   mark(ForwardOp::kAttention);
   backend_.matmul(o, L.ssm_out, nullptr, out);

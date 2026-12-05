@@ -46,6 +46,7 @@ class CpuDevice final : public Device {
   PrepackStats prepack_stats() const override { return prepack_stats_; }
   void set_kernel_plan(const KernelPlan& plan) override { plan_ = plan; }
   int32_t parallelism() const override { return pool_.size(); }
+  void host_parallel_for(size_t n, FunctionRef<void(size_t, size_t)> fn) override { pool_.parallel_for(n, 1, fn); }
   // Process-wide count of int8_rows calls that used the experimental 8-row
   // packed Q4_K path (KernelPlan::packed_int8_8rows); 0 while it is off.
   static uint64_t experimental_rows8_dispatches();
