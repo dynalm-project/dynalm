@@ -467,6 +467,132 @@ inline std::vector<uint8_t> tiny_deepseek_gguf(const TinyDeepSeekSpec& m = {}) {
   return w.bytes();
 }
 
+// A tiny synthetic Qwen3-Next GGUF (arch qwen3next): 4 layers (3 Gated
+// DeltaNet, then 1 gated full attention), hidden 128, 4 query heads / 2 KV
+// heads of 64 (RoPE 16), DeltaNet heads of 32 (2 Q/K heads, 4 V heads, conv
+// kernel 4), 8 routed experts (2 used) of 64 plus a sigmoid-gated shared
+// expert of 64 in every layer. Q8_0 matrices, f32 vectors, the byte
+// vocabulary with ChatML. `split_qkv`: the newer attn_qkv + attn_gate
+// projection instead of ssm_in, holding the same values (same text).
+struct TinyQwen3NextSpec {
+  bool split_qkv = false;
+  bool f32_weights = false;  // every matrix f32 (comparisons without quantized activations)
+  uint32_t seed = 5;
+};
+
+inline std::vector<uint8_t> tiny_qwen3next_gguf(const TinyQwen3NextSpec& m = {}) {
+  constexpr uint64_t L = 4, H = 128, NH = 4, NKV = 2, HD = 64, ROPE = 16, SH = 32, NK = 2, NV = 4, CK = 4;
+  constexpr uint64_t NE = 8, NU = 2, EF = 64, SF = 64, REP = NV / NK, KD = SH * NK, VD = SH * NV, CC = 2 * KD + VD;
+  GgufWriter w;
+  const std::string a = "qwen3next";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-qwen3next-test");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_u32(a + ".feed_forward_length", 256);
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_u32(a + ".attention.head_count_kv", NKV);
+  w.kv_u32(a + ".attention.key_length", HD);
+  w.kv_u32(a + ".attention.value_length", HD);
+  w.kv_f32(a + ".rope.freq_base", 10000.0f);
+  w.kv_u32(a + ".rope.dimension_count", ROPE);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  w.kv_u32(a + ".expert_count", NE);
+  w.kv_u32(a + ".expert_used_count", NU);
+  w.kv_u32(a + ".expert_feed_forward_length", EF);
+  w.kv_u32(a + ".expert_shared_feed_forward_length", SF);
+  w.kv_u32(a + ".ssm.conv_kernel", CK);
+  w.kv_u32(a + ".ssm.state_size", SH);
+  w.kv_u32(a + ".ssm.group_count", NK);
+  w.kv_u32(a + ".ssm.time_step_rank", NV);
+  w.kv_u32(a + ".ssm.inner_size", VD);
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto V = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "qwen2");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(V - 1));
+  w.kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(V - 3));
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);
+  w.kv_str("tokenizer.chat_template",
+           "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
+           "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
+
+  Rng rng{m.seed};
+  const uint32_t mt = m.f32_weights ? 0 : 8;
+  auto mat = [&](const std::vector<float>& v) { return m.f32_weights ? f32_bytes(v) : q8_0_bytes(v); };
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("token_embd.weight", mt, {H, V}, mat(rnd(H * V, 1.0f)));
+  w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  w.tensor("output.weight", mt, {H, V}, mat(rnd(H * V, 0.2f)));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    if ((l + 1) % 4 != 0) {
+      // ssm_in rows, per K head: q (SH) | k (SH) | v (REP x SH) | z (REP x SH), each H wide.
+      const uint64_t gw = 2 * SH + 2 * REP * SH;
+      const std::vector<float> in = rnd(NK * gw * H, 0.15f);
+      if (m.split_qkv) {
+        std::vector<float> qkv, z;
+        auto rows = [&](std::vector<float>& dst, uint64_t g, uint64_t r0, uint64_t n) {
+          dst.insert(dst.end(), in.begin() + static_cast<std::ptrdiff_t>((g * gw + r0) * H),
+                     in.begin() + static_cast<std::ptrdiff_t>((g * gw + r0 + n) * H));
+        };
+        for (uint64_t g = 0; g < NK; ++g) rows(qkv, g, 0, SH);
+        for (uint64_t g = 0; g < NK; ++g) rows(qkv, g, SH, SH);
+        for (uint64_t g = 0; g < NK; ++g) rows(qkv, g, 2 * SH, REP * SH);
+        for (uint64_t g = 0; g < NK; ++g) rows(z, g, 2 * SH + REP * SH, REP * SH);
+        w.tensor(p + "attn_qkv.weight", mt, {H, CC}, mat(qkv));
+        w.tensor(p + "attn_gate.weight", mt, {H, VD}, mat(z));
+      } else {
+        w.tensor(p + "ssm_in.weight", mt, {H, NK * gw}, mat(in));
+      }
+      std::vector<float> conv = rnd(CC * CK, 0.5f), dt = rnd(NV, 0.5f), A(NV);
+      for (float& x : A) x = -std::exp(rng.next());
+      w.tensor(p + "ssm_conv1d.weight", 0, {CK, CC}, f32_bytes(conv));
+      w.tensor(p + "ssm_dt.bias", 0, {NV}, f32_bytes(dt));
+      w.tensor(p + "ssm_a", 0, {NV}, f32_bytes(A));
+      w.tensor(p + "ssm_ba.weight", mt, {H, 2 * NV}, mat(rnd(2 * NV * H, 0.3f)));
+      w.tensor(p + "ssm_norm.weight", 0, {SH}, f32_bytes(ones(SH)));
+      w.tensor(p + "ssm_out.weight", mt, {VD, H}, mat(rnd(VD * H, 0.15f)));
+    } else {
+      w.tensor(p + "attn_q.weight", mt, {H, 2 * NH * HD}, mat(rnd(2 * NH * HD * H, 0.15f)));
+      w.tensor(p + "attn_k.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_v.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_output.weight", mt, {NH * HD, H}, mat(rnd(NH * HD * H, 0.1f)));
+      w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+    }
+    w.tensor(p + "post_attention_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_gate_inp.weight", 0, {H, NE}, f32_bytes(rnd(H * NE, 0.5f)));
+    w.tensor(p + "ffn_gate_exps.weight", mt, {H, EF, NE}, mat(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_up_exps.weight", mt, {H, EF, NE}, mat(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_down_exps.weight", mt, {EF, H, NE}, mat(rnd(EF * H * NE, 0.08f)));
+    w.tensor(p + "ffn_gate_inp_shexp.weight", 0, {H}, f32_bytes(rnd(H, 0.3f)));
+    w.tensor(p + "ffn_gate_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
+    w.tensor(p + "ffn_up_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
+    w.tensor(p + "ffn_down_shexp.weight", mt, {SF, H}, mat(rnd(SF * H, 0.08f)));
+  }
+  return w.bytes();
+}
+
 // A unique suffix for per-test temporary directories (portable: no getpid).
 inline std::string unique_suffix() {
   std::random_device rd;

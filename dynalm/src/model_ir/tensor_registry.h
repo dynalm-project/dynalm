@@ -79,6 +79,16 @@ enum class TensorRole : uint8_t {
   kAttnVB,        // [heads, v, kv_lora]: V up-projections (newer GGUFs)
   kFfnExpertBias, // [experts]: selection bias (DeepSeek-V3 e_score_correction_bias)
 
+  // Per layer: Gated DeltaNet (Qwen3-Next recurrent layers).
+  kSsmIn,         // [per K head: q | k | v | z, hidden] (older GGUFs; newer: kAttnQkv + kAttnGate)
+  kAttnGate,      // [value_dim, hidden]: z, the output gate
+  kSsmConv1d,     // [conv_channels, conv_kernel]
+  kSsmDtBias,     // [v_heads]
+  kSsmA,          // [v_heads]: -exp(A_log)
+  kSsmBetaAlpha,  // [per K head: beta | alpha, hidden]
+  kSsmNorm,       // [head_dim]
+  kSsmOut,        // [hidden, value_dim]
+
   kCount,
 };
 

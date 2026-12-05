@@ -1154,6 +1154,65 @@ void test_deepseek(const std::filesystem::path& dir) {
   }
 }
 
+// Qwen3-Next (Gated DeltaNet + gated attention + MoE): the tiny model runs on
+// the CPU; ssm_in and attn_qkv + attn_gate holding the same values give the
+// same text; a prompt prefilled in small chunks (the recurrent state carried
+// across steps) gives the same text as one pass; a second request on the same
+// engine (state started again) repeats the first; graph devices refuse it.
+void test_qwen3next(const std::filesystem::path& dir) {
+  auto write = [&](const char* name, bool split) {
+    test::TinyQwen3NextSpec spec;
+    spec.split_qkv = split;
+    const std::string path = (dir / name).string();
+    CHECK(test::write_file(path, test::tiny_qwen3next_gguf(spec)));
+    return path;
+  };
+  const std::string legacy = write("tiny-q3n.gguf", false), split = write("tiny-q3n-split.gguf", true);
+  auto open = [&](const std::string& path, DeviceKind dev, int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = dev;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(legacy, DeviceKind::kCpu, 0), b = open(split, DeviceKind::kCpu, 0);
+  auto small = open(legacy, DeviceKind::kCpu, 16);
+  for (auto* e : {&a, &b, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "qwen3next: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), y = gen(**b, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && x.text == y.text);
+    CHECK(z.text == x.text);
+    CHECK(again.text == x.text);
+  }
+  // Concurrent requests (each with its own recurrent state) == alone, and more
+  // requests than recurrent states (the rest wait for a free one).
+  test_basic_and_isolation(**a, "qwen3next");
+  std::vector<std::shared_ptr<RequestStream>> streams;
+  for (int i = 0; i < 11; ++i) {
+    auto st = (*a)->generate_text("request " + std::to_string(i % 3), false, greedy(8));
+    CHECK(st.ok());
+    streams.push_back(*st);
+  }
+  std::vector<std::string> texts;
+  for (auto& st : streams) {
+    const Out o = drain(st);
+    CHECK(o.finish == StreamFinish::kLength);
+    texts.push_back(o.text);
+  }
+  for (size_t i = 3; i < texts.size(); ++i) CHECK(texts[i] == texts[i % 3]);
+  if (ggml_cpu_usable()) {
+    auto g = open(legacy, DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -2242,6 +2301,8 @@ int main() {
     std::printf("  speculative decoding with a draft model (BatchDrafter): same text, matching and unrelated drafts\n");
     test_deepseek(dir);
     std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
+    test_qwen3next(dir);
+    std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);

@@ -152,6 +152,31 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     c.mla.yarn_log_mul = static_cast<float>(log_mul / 0.1);  // llama.cpp: cancels the converter's 0.1
   }
 
+  // Gated DeltaNet (Qwen3-Next): recurrent layers, every full_attention_interval-th
+  // layer is full attention (llama.cpp's default interval: 4).
+  ENGINE_ASSIGN_OR_RETURN(int64_t conv_k, arch_int_or(f, arch, "ssm.conv_kernel", 0));
+  if (conv_k > 0 && arch == "qwen3next") {
+    if (f.find(arch + ".attention.recurrent_layers") != nullptr) {
+      return Unsupported("attention.recurrent_layers (an explicit recurrent layer list) is not supported yet");
+    }
+    ENGINE_ASSIGN_OR_RETURN(int64_t state, arch_int_or(f, arch, "ssm.state_size", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t groups, arch_int_or(f, arch, "ssm.group_count", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t dt_rank, arch_int_or(f, arch, "ssm.time_step_rank", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t inner, arch_int_or(f, arch, "ssm.inner_size", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t interval, arch_int_or(f, arch, "full_attention_interval", 4));
+    if (state <= 0 || groups <= 0 || dt_rank <= 0 || dt_rank % groups != 0 || inner != state * dt_rank ||
+        interval <= 0 || conv_k > 16) {
+      return Corrupt("qwen3next: invalid ssm.* hyperparameters");
+    }
+    DeltaNetConfig& d = c.delta_net;
+    d.conv_kernel = static_cast<int32_t>(conv_k);
+    d.head_dim = static_cast<int32_t>(state);
+    d.k_heads = static_cast<int32_t>(groups);
+    d.v_heads = static_cast<int32_t>(dt_rank);
+    d.recurrent.resize(static_cast<size_t>(c.num_layers));
+    for (int32_t l = 0; l < c.num_layers; ++l) d.recurrent[static_cast<size_t>(l)] = (l + 1) % interval != 0;
+  }
+
   // Granite multipliers (absent elsewhere: identity).
   ENGINE_ASSIGN_OR_RETURN(double emb_scale, arch_float_or(f, arch, "embedding_scale", 1.0));
   ENGINE_ASSIGN_OR_RETURN(double res_scale, arch_float_or(f, arch, "residual_scale", 1.0));
@@ -232,6 +257,14 @@ constexpr NameRole kLayer[] = {
     {"attn_k_b.weight", TensorRole::kAttnKB},
     {"attn_v_b.weight", TensorRole::kAttnVB},
     {"exp_probs_b.bias", TensorRole::kFfnExpertBias},
+    {"ssm_in.weight", TensorRole::kSsmIn},
+    {"attn_gate.weight", TensorRole::kAttnGate},
+    {"ssm_conv1d.weight", TensorRole::kSsmConv1d},
+    {"ssm_dt.bias", TensorRole::kSsmDtBias},
+    {"ssm_a", TensorRole::kSsmA},
+    {"ssm_ba.weight", TensorRole::kSsmBetaAlpha},
+    {"ssm_norm.weight", TensorRole::kSsmNorm},
+    {"ssm_out.weight", TensorRole::kSsmOut},
 };
 
 }  // namespace

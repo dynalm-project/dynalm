@@ -45,6 +45,9 @@ Result<std::unique_ptr<Transformer>> Transformer::create(const ModelConfig& conf
   if ((config.mla.enabled() || config.moe.sigmoid_gating) && (!backend.host_accessible() || backend.supports_moe_ffn())) {
     return Unsupported("multi-head latent attention and DeepSeek-V3 routing run on DynaLM's CPU kernels only (--cpu)");
   }
+  if ((config.delta_net.enabled() || config.attn_output_gate) && (!backend.host_accessible() || backend.supports_moe_ffn())) {
+    return Unsupported("Gated DeltaNet and gated attention (Qwen3-Next) run on DynaLM's CPU kernels only (--cpu)");
+  }
   std::unique_ptr<Transformer> t(new Transformer(config, backend));
   t->context_tokens_ = context_tokens;
   ENGINE_RETURN_IF_ERROR(t->init(weights, max_batch_tokens));
@@ -189,6 +192,33 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnUpBias, l, L.b_up));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnDownBias, l, L.b_down));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm, l, L.post_ffn_norm));
+    if (c.delta_net.is_recurrent(l)) {
+      // Recurrent layers: attn_qkv is the DeltaNet [Q | K | V] projection.
+      const DeltaNetConfig& d = c.delta_net;
+      L.ssm_qkv = L.wqkv;
+      L.wqkv = TensorView();
+      L.rec_index = num_recurrent_++;
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmIn, l, L.ssm_in));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnGate, l, L.ssm_z));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmBetaAlpha, l, L.ssm_ba));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmOut, l, L.ssm_out));
+      auto host_vec = [&](TensorRole role, int64_t n, std::vector<float>& out) -> Status {
+        const Tensor* t = w.find(role, l);
+        out.resize(static_cast<size_t>(n));
+        if (t == nullptr || t->numel() != n || !dequantize_row(t->dtype(), t->data(), out.data(), n)) {
+          return InvalidArgument("DeltaNet layer " + std::to_string(l) + ": " + std::string(tensor_role_name(role)));
+        }
+        return Status::Ok();
+      };
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmConv1d, d.conv_channels() * d.conv_kernel, L.conv_w));
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmDtBias, d.v_heads, L.dt_bias));
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmA, d.v_heads, L.ssm_a));
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmNorm, d.head_dim, L.ssm_norm));
+      if ((!present(L.ssm_in) && (!present(L.ssm_qkv) || !present(L.ssm_z))) || !present(L.ssm_ba) ||
+          !present(L.ssm_out)) {
+        return InvalidArgument("DeltaNet layer " + std::to_string(l) + " is missing projection weights");
+      }
+    }
     L.fused_qkv = present(L.wqkv);
     L.fused_gate_up = present(L.w_gate_up);
     if (c.mla.enabled()) {
@@ -282,6 +312,19 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   if (c.attn_qk_norm && !any_fused) {
     ENGINE_RETURN_IF_ERROR(scratch(q_dim, q_sep_));
     ENGINE_RETURN_IF_ERROR(scratch(k_dim, k_sep_));
+  }
+  if (c.attn_output_gate) {
+    if (q_sep_.data() == nullptr) return InvalidArgument("gated attention needs separate Q/K weights and Q/K norms");
+    ENGINE_RETURN_IF_ERROR(scratch(2 * q_dim, qg_));
+  }
+  if (c.delta_net.enabled()) {
+    const DeltaNetConfig& d = c.delta_net;
+    ENGINE_RETURN_IF_ERROR(scratch(2 * d.key_dim() + 2 * d.value_dim(), dn_proj_));
+    ENGINE_RETURN_IF_ERROR(scratch(d.conv_channels(), dn_mix_));
+    ENGINE_RETURN_IF_ERROR(scratch(d.value_dim(), dn_z_));
+    ENGINE_RETURN_IF_ERROR(scratch(2 * d.v_heads, dn_ba_));
+    ENGINE_RETURN_IF_ERROR(scratch(d.value_dim(), dn_o_));
+    dn_conv_.resize(static_cast<size_t>(d.conv_channels()));
   }
   ENGINE_RETURN_IF_ERROR(scratch(o_dim, attn_));
   ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, o_));
@@ -617,6 +660,167 @@ void Transformer::mla_attention(int l, const Layer& L, const TensorView& xn, std
   backend_.matmul(ho, L.wo, nullptr, attn_out);
 }
 
+Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
+  const DeltaNetConfig& d = config_.delta_net;
+  batch_rec_.clear();
+  batch_rec_end_.clear();
+  const int64_t K = d.conv_kernel;
+  const auto conv_n = static_cast<size_t>(num_recurrent_ * (K - 1) * d.conv_channels());
+  const auto ssm_n = static_cast<size_t>(num_recurrent_) * static_cast<size_t>(d.v_heads) *
+                     static_cast<size_t>(d.head_dim) * static_cast<size_t>(d.head_dim);
+  ++rec_clock_;
+  for (const SeqBatch& sb : seqs) {
+    const int32_t key = sb.block_table[0];
+    auto it = rec_states_.find(key);
+    if (sb.start_pos == 0) {
+      if (it == rec_states_.end()) it = rec_states_.emplace(key, RecurrentState{}).first;
+      RecurrentState& st = it->second;
+      st.conv.assign(conv_n, 0.0f);
+      st.ssm.assign(ssm_n, 0.0f);
+    } else if (it == rec_states_.end() || it->second.next_pos != sb.start_pos) {
+      return InvalidArgument("recurrent (DeltaNet) state of a sequence is not at position " +
+                                std::to_string(sb.start_pos) +
+                                ": hybrid models cannot share prompt prefixes, roll back or evict their state");
+    }
+    RecurrentState& st = it->second;
+    if (std::find(batch_rec_.begin(), batch_rec_.end(), &st) != batch_rec_.end()) {
+      return InvalidArgument("forward: two sequences of one batch share a first KV block");
+    }
+    st.next_pos = -1;  // invalid until this pass completes
+    st.last_use = rec_clock_;
+    batch_rec_.push_back(&st);
+    batch_rec_end_.push_back(sb.start_pos + static_cast<int32_t>(sb.tokens.size()));
+  }
+  // Keep at most rec_slots_ states (never one of this batch): least recently used first.
+  while (rec_states_.size() > static_cast<size_t>(std::max<int32_t>(rec_slots_, static_cast<int32_t>(seqs.size())))) {
+    auto victim = rec_states_.end();
+    for (auto it = rec_states_.begin(); it != rec_states_.end(); ++it) {
+      if (it->second.last_use != rec_clock_ && (victim == rec_states_.end() || it->second.last_use < victim->second.last_use)) {
+        victim = it;
+      }
+    }
+    if (victim == rec_states_.end()) break;
+    rec_states_.erase(victim);
+  }
+  return Status::Ok();
+}
+
+// Gated DeltaNet, as llama.cpp's qwen3next graph with its recurrent
+// (token-by-token) delta rule. Per token of a sequence:
+//   [Q | K | V] = silu(causal depthwise conv(last conv_kernel inputs)),
+//   Q, K L2-normalized per head (Q also by 1/sqrt(head_dim)),
+//   per V head h (K/Q head h / (v_heads / k_heads)), with the state S (row i
+//   holds the weights that give output i):
+//     S *= exp(softplus(alpha_h + dt_bias_h) * A_h)
+//     S_i += K * beta_h (V_i - S_i . K),   out_i = S_i . Q,  beta_h = sigmoid(b_h);
+//   out = rms_norm(out_h) * norm_w * silu(z_h), then the output projection.
+void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out,
+                            int64_t m) {
+  const DeltaNetConfig& d = config_.delta_net;
+  const int64_t hd = d.head_dim, nk = d.k_heads, nv = d.v_heads, rep = nv / nk;
+  const int64_t kd = d.key_dim(), C = d.conv_channels(), K = d.conv_kernel;
+  const auto row = [](const TensorView& t, int64_t r) {
+    return reinterpret_cast<float*>(static_cast<std::byte*>(t.data()) + r * t.stride(0));
+  };
+  const TensorView mix = rows_of(dn_mix_, m), z = rows_of(dn_z_, m), ba = rows_of(dn_ba_, m), o = rows_of(dn_o_, m);
+  if (present(L.ssm_in)) {
+    // Older GGUFs: one projection, per K head [q | k | v (rep heads) | z (rep heads)].
+    const TensorView p = rows_of(dn_proj_, m);
+    backend_.matmul(xn, L.ssm_in, nullptr, p);
+    const int64_t gw = 2 * hd + 2 * rep * hd;
+    for (int64_t r = 0; r < m; ++r) {
+      const float* src = row(p, r);
+      float* dst = row(mix, r);
+      float* zr = row(z, r);
+      for (int64_t g = 0; g < nk; ++g) {
+        const float* sg = src + g * gw;
+        std::copy_n(sg, hd, dst + g * hd);
+        std::copy_n(sg + hd, hd, dst + kd + g * hd);
+        std::copy_n(sg + 2 * hd, rep * hd, dst + 2 * kd + g * rep * hd);
+        std::copy_n(sg + 2 * hd + rep * hd, rep * hd, zr + g * rep * hd);
+      }
+    }
+  } else {
+    backend_.matmul(xn, L.ssm_qkv, nullptr, mix);
+    backend_.matmul(xn, L.ssm_z, nullptr, z);
+  }
+  backend_.matmul(xn, L.ssm_ba, nullptr, ba);
+  mark(ForwardOp::kQkv);
+
+  const float eps = config_.norm_eps, q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+  const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+  const auto l2_normalize = [&](float* v, float extra) {
+    double ss = 0;
+    for (int64_t i = 0; i < hd; ++i) ss += static_cast<double>(v[i]) * v[i];
+    const float inv = extra / std::sqrt(static_cast<float>(ss) + eps);  // llama.cpp: rms_norm(eps / n) / sqrt(n)
+    for (int64_t i = 0; i < hd; ++i) v[i] *= inv;
+  };
+  const int64_t ri = L.rec_index;
+  float* y = dn_conv_.data();
+  int64_t r = 0;
+  for (size_t si = 0; si < seqs.size(); ++si) {
+    RecurrentState& st = *batch_rec_[si];
+    float* cs = st.conv.data() + ri * (K - 1) * C;
+    float* S = st.ssm.data() + ri * nv * hd * hd;
+    for (size_t t = 0; t < seqs[si].tokens.size(); ++t, ++r) {
+      const float* xr = row(mix, r);
+      // Causal depthwise convolution: taps 0..K-2 over the kept inputs (oldest first), tap K-1 over this one.
+      for (int64_t ch = 0; ch < C; ++ch) {
+        const float* wc = L.conv_w.data() + ch * K;
+        float acc = wc[K - 1] * xr[ch];
+        for (int64_t k = 0; k + 1 < K; ++k) acc += wc[k] * cs[k * C + ch];
+        y[ch] = silu(acc);
+      }
+      if (K > 1) {
+        std::copy(cs + C, cs + (K - 1) * C, cs);
+        std::copy_n(xr, C, cs + (K - 2) * C);
+      }
+      for (int64_t g = 0; g < nk; ++g) {
+        l2_normalize(y + g * hd, q_scale);
+        l2_normalize(y + kd + g * hd, 1.0f);
+      }
+      const float* bar = row(ba, r);
+      float* orow = row(o, r);
+      const float* zr = row(z, r);
+      for (int64_t h = 0; h < nv; ++h) {
+        const int64_t g = h / rep, j = h % rep;
+        const float beta = 1.0f / (1.0f + std::exp(-bar[g * 2 * rep + j]));
+        const float a = bar[g * 2 * rep + rep + j] + L.dt_bias[static_cast<size_t>(h)];
+        const float softplus = a > 20.0f ? a : std::log1p(std::exp(a));
+        const float decay = std::exp(softplus * L.ssm_a[static_cast<size_t>(h)]);
+        const float* q = y + g * hd;
+        const float* k = y + kd + g * hd;
+        const float* v = y + 2 * kd + h * hd;
+        float* oh = orow + h * hd;
+        float* Sh = S + h * hd * hd;
+        for (int64_t i = 0; i < hd; ++i) {
+          float* si_row = Sh + i * hd;
+          float sk = 0.0f;
+          for (int64_t c = 0; c < hd; ++c) {
+            si_row[c] *= decay;
+            sk += si_row[c] * k[c];
+          }
+          const float delta = (v[i] - sk) * beta;
+          float acc = 0.0f;
+          for (int64_t c = 0; c < hd; ++c) {
+            si_row[c] += k[c] * delta;
+            acc += si_row[c] * q[c];
+          }
+          oh[i] = acc;
+        }
+        // Gated RMSNorm of this head's output.
+        double ss = 0;
+        for (int64_t i = 0; i < hd; ++i) ss += static_cast<double>(oh[i]) * oh[i];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hd)) + eps);
+        const float* zh = zr + h * hd;
+        for (int64_t i = 0; i < hd; ++i) oh[i] = oh[i] * inv * L.ssm_norm[static_cast<size_t>(i)] * silu(zh[i]);
+      }
+    }
+  }
+  mark(ForwardOp::kAttention);
+  backend_.matmul(o, L.ssm_out, nullptr, out);
+}
+
 void Transformer::norm(const TensorView& x, const TensorView& w, const TensorView& b, const TensorView& y) {
   if (config_.norm == NormType::kRmsNorm) {
     backend_.rms_norm(x, w, config_.norm_eps, y);
@@ -687,6 +891,7 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
     }
   }
   if (batch_tokens_.empty()) return InvalidArgument("forward: empty batch");
+  if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
   if (logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
     return InvalidArgument("forward: logits buffer must hold " + std::to_string(logit_rows_.size()) + " rows");
   }
@@ -758,12 +963,27 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
     // --- attention ---
     norm(x, L.attn_norm, L.attn_norm_b, xn);
     mark(ForwardOp::kNorm);
-    if (c.mla.enabled()) {
+    if (L.rec_index >= 0) {
+      delta_net(L, xn, seqs, o, m);
+      backend_.add(x, o, x);
+      mark(ForwardOp::kAttnOut);
+    } else if (c.mla.enabled()) {
       mla_attention(l, L, xn, seqs, cache, o, m);
       backend_.add(x, o, x);
       mark(ForwardOp::kAttnOut);
     } else {
-      if (L.fused_qkv) {
+      if (c.attn_output_gate) {
+        // Q projection rows: per head [Q | gate]; Q goes to its contiguous buffer.
+        const TensorView qg = rows_of(qg_, m);
+        backend_.matmul(xn, L.wq, present(L.bq) ? &L.bq : nullptr, qg);
+        for (int64_t r = 0; r < m; ++r) {
+          const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(qg.data()) + r * qg.stride(0));
+          auto* dst = reinterpret_cast<float*>(static_cast<std::byte*>(q.data()) + r * q.stride(0));
+          for (int32_t h = 0; h < c.num_heads; ++h) std::copy_n(src + 2 * h * c.head_dim, c.head_dim, dst + h * c.head_dim);
+        }
+        backend_.matmul(xn, L.wk, present(L.bk) ? &L.bk : nullptr, k);
+        backend_.matmul(xn, L.wv, present(L.bv) ? &L.bv : nullptr, v);
+      } else if (L.fused_qkv) {
         backend_.matmul(xn, L.wqkv, present(L.bqkv) ? &L.bqkv : nullptr, qkv);
       } else {
         backend_.matmul(xn, L.wq, present(L.bq) ? &L.bq : nullptr, q);
@@ -812,6 +1032,19 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
       ap.sliding_window = c.layer_uses_sliding_window(l) ? c.sliding_window : 0;
       backend_.attention(ap);
       mark(ForwardOp::kAttention);
+      if (c.attn_output_gate) {
+        // attn *= sigmoid(gate), the second half of each head's Q projection.
+        const TensorView qg = rows_of(qg_, m);
+        for (int64_t r = 0; r < m; ++r) {
+          const auto* g = reinterpret_cast<const float*>(static_cast<const std::byte*>(qg.data()) + r * qg.stride(0));
+          auto* a = reinterpret_cast<float*>(static_cast<std::byte*>(attn.data()) + r * attn.stride(0));
+          for (int32_t h = 0; h < c.num_heads; ++h) {
+            for (int32_t i = 0; i < c.head_dim; ++i) {
+              a[h * c.head_dim + i] *= 1.0f / (1.0f + std::exp(-g[(2 * h + 1) * c.head_dim + i]));
+            }
+          }
+        }
+      }
 
       backend_.matmul(attn, L.wo, present(L.bo) ? &L.bo : nullptr, o);
       if (present(L.post_attn_norm)) backend_.rms_norm(o, L.post_attn_norm, c.norm_eps, o);
@@ -886,13 +1119,19 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
   }
   // Devices that execute deferred (compiled steps, GPU) report a failed step
   // here: its logits must not be used.
+  Status dev_error = moe_error_.ok() ? backend_.take_error() : Status::Ok();
+  if (moe_error_.ok() && dev_error.ok()) {
+    // The recurrent states now hold every token of this batch.
+    for (size_t i = 0; i < batch_rec_.size(); ++i) batch_rec_[i]->next_pos = batch_rec_end_[i];
+  }
+  batch_rec_.clear();
   if (!moe_error_.ok()) {
     Status st = moe_error_;
     moe_error_ = Status::Ok();
     (void)backend_.take_error();
     return st;
   }
-  return backend_.take_error();
+  return dev_error;
 }
 
 }  // namespace dynalm

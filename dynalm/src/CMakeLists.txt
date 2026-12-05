@@ -23,6 +23,7 @@ add_library(dynalm_runtime STATIC
   model/arch_phi.cpp
   model/arch_qwen.cpp
   model/arch_deepseek.cpp
+  model/arch_qwen3next.cpp
   model/architecture.cpp
   model/transformer.cpp
   model/expert_cache.cpp

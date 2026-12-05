@@ -58,6 +58,24 @@ struct MlaConfig {
   bool enabled() const { return kv_lora_rank > 0; }
 };
 
+// Gated DeltaNet linear attention (Qwen3-Next). A recurrent layer keeps, per
+// sequence, the last conv_kernel - 1 inputs of a causal depthwise convolution
+// over [Q | K | V] and one [head_dim x head_dim] state per V head, updated
+// token by token (the delta rule); it has no KV cache rows. V head h reads
+// K/Q head h / (v_heads / k_heads).
+struct DeltaNetConfig {
+  int32_t conv_kernel = 0;  // ssm.conv_kernel; 0 = no recurrent layers
+  int32_t head_dim = 0;     // ssm.state_size: per-head Q, K and V dims
+  int32_t k_heads = 0;      // ssm.group_count
+  int32_t v_heads = 0;      // ssm.time_step_rank
+  std::vector<bool> recurrent;  // per layer: DeltaNet (else full attention)
+  bool enabled() const { return conv_kernel > 0; }
+  bool is_recurrent(int layer) const { return enabled() && recurrent[static_cast<size_t>(layer)]; }
+  int64_t key_dim() const { return static_cast<int64_t>(head_dim) * k_heads; }
+  int64_t value_dim() const { return static_cast<int64_t>(head_dim) * v_heads; }
+  int64_t conv_channels() const { return 2 * key_dim() + value_dim(); }
+};
+
 // Precision is tracked per concept, never conflated. Weight dtypes are per
 // tensor (see TensorRegistry); these are the runtime-chosen compute types.
 struct PrecisionConfig {
@@ -100,6 +118,9 @@ struct ModelConfig {
   bool post_attn_norm = false;    // Gemma2/3 sandwich norms
   bool post_ffn_norm = false;
   bool tied_embeddings = false;   // lm_head shares token embedding
+  // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
+  // output is multiplied by sigmoid(gate) before the output projection.
+  bool attn_output_gate = false;
 
   float embedding_scale = 1.0f;       // Gemma: sqrt(hidden_size); Granite: embedding_multiplier
   float residual_scale = 1.0f;        // Granite: each block's output is scaled before the residual add
@@ -116,6 +137,7 @@ struct ModelConfig {
 
   MoeConfig moe;
   MlaConfig mla;
+  DeltaNetConfig delta_net;
 
   int32_t gqa_group() const { return num_kv_heads > 0 ? num_heads / num_kv_heads : 0; }
   const RopeConfig& layer_rope(int layer) const {

@@ -254,6 +254,9 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions opts) {
   return create_on(std::move(opts));
 }
 
+// Running sequences of a recurrent (DeltaNet) model: each keeps its own state.
+constexpr int32_t kRecurrentMaxRunning = 8;
+
 Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   request_full_speed_process();  // DD-052
   std::unique_ptr<Engine> e(new Engine());
@@ -327,8 +330,9 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   }
   // DeepSeek-V2/V3 attention and V3 routing read their inputs on the host
   // between ops, which the recorder has no form for: they run op by op.
-  if (!segment_device && opts.execution == ExecutionMode::kCompiled && (c.mla.enabled() || c.moe.sigmoid_gating)) {
-    LOG_INFO("Execution: reference (multi-head latent attention / DeepSeek-V3 routing run op by op)");
+  if (!segment_device && opts.execution == ExecutionMode::kCompiled &&
+      (c.mla.enabled() || c.moe.sigmoid_gating || c.delta_net.enabled() || c.attn_output_gate)) {
+    LOG_INFO("Execution: reference (MLA, DeepSeek-V3 routing and DeltaNet layers run op by op)");
     opts.execution = ExecutionMode::kReference;
   }
   // Device defaults (explicit settings always win). Solo-prefill steps carry
@@ -452,6 +456,28 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     KernelPlan base = KernelPlan::defaults();
     base.int8_decode_max_rows = int8_rows;
     e->transformer_->set_kernel_base(base);
+  }
+  // Gated DeltaNet models keep a recurrent state per sequence that cannot be
+  // shared between sequences, rolled back, or rebuilt from cached KV blocks:
+  // no prefix sharing, no speculative decoding, a bounded number of running
+  // sequences (each state: recurrent layers x v_heads x head_dim^2 floats).
+  if (c.delta_net.enabled()) {
+    if (!opts.draft_model_path.empty() || !opts.eagle_path.empty()) {
+      return Unsupported("speculative decoding with a recurrent (DeltaNet) model is not supported yet");
+    }
+    if (!opts.scheduler.prompt_cache_dir.empty()) {
+      return Unsupported("the prompt cache with a recurrent (DeltaNet) model is not supported yet");
+    }
+    if (opts.scheduler.spec_k > 0) LOG_INFO("Speculative decoding: off (recurrent layers cannot roll back)");
+    opts.scheduler.spec_k = 0;
+    opts.scheduler.enable_prefix_cache = false;
+    opts.scheduler.max_running = std::min(opts.scheduler.max_running, kRecurrentMaxRunning);
+    e->transformer_->set_recurrent_slots(opts.scheduler.max_running);
+    const DeltaNetConfig& d = c.delta_net;
+    const int64_t state_bytes = static_cast<int64_t>(std::count(d.recurrent.begin(), d.recurrent.end(), true)) *
+                                d.v_heads * d.head_dim * d.head_dim * 4;
+    LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; no prefix cache", opts.scheduler.max_running,
+             state_bytes >> 20);
   }
   if (!opts.draft_model_path.empty()) {
     // The draft: same device, same KV dtype, its own KV pool sized like the target's.

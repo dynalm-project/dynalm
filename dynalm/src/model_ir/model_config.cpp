@@ -27,12 +27,19 @@ Status ModelConfig::check_limits() const {
       {"num_kv_heads", num_kv_heads, 1024},      {"head_dim", head_dim, 4096},
       {"head_dim_v", head_dim_v, 4096},          {"vocab_size", vocab_size, int64_t{1} << 24},
       {"context_length", context_length, int64_t{1} << 24}, {"num_experts", moe.num_experts, 4096},
+      {"ssm.state_size", delta_net.head_dim, 1024}, {"ssm.group_count", delta_net.k_heads, 1024},
+      {"ssm.time_step_rank", delta_net.v_heads, 1024}, {"ssm.conv_kernel", delta_net.conv_kernel, 16},
   };
   for (const Limit& l : limits) {
     if (l.value > l.max) {
       return bad(std::string(l.name) + " " + std::to_string(l.value) + " exceeds the supported maximum " +
                  std::to_string(l.max));
     }
+  }
+  if (delta_net.enabled() &&
+      (delta_net.head_dim <= 0 || delta_net.k_heads <= 0 || delta_net.v_heads % std::max(1, delta_net.k_heads) != 0 ||
+       delta_net.recurrent.size() != static_cast<size_t>(num_layers))) {
+    return bad("invalid DeltaNet dimensions");
   }
   return Status::Ok();
 }

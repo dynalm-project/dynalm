@@ -16,6 +16,9 @@ Status gpu_model_support(const ModelConfig& c, DType kv_dtype, DeviceKind kind) 
   if (c.mla.enabled() || c.moe.sigmoid_gating) {
     return Unsupported("multi-head latent attention and DeepSeek-V3 routing run on DynaLM's CPU kernels only");
   }
+  if (c.delta_net.enabled() || c.attn_output_gate) {
+    return Unsupported("Gated DeltaNet and gated attention (Qwen3-Next) run on DynaLM's CPU kernels only");
+  }
   // Per-head Q/K norm runs on the GPU; verified against DD-053 for Qwen3 (4B)
   // and Gemma 3 (1B) on Metal and Vulkan. Others stay on the CPU until checked.
   if (c.attn_qk_norm && c.architecture != "qwen3" && c.architecture != "gemma3") {

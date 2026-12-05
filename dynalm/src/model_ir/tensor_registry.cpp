@@ -17,6 +17,7 @@ std::string_view tensor_role_name(TensorRole r) {
       "ffn_shared_router", "ffn_gate_shared", "ffn_up_shared", "ffn_down_shared",
       "attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a", "attn_kv_a_norm", "attn_kv_b", "attn_k_b", "attn_v_b",
       "ffn_expert_bias",
+      "ssm_in", "attn_gate", "ssm_conv1d", "ssm_dt_bias", "ssm_a", "ssm_beta_alpha", "ssm_norm", "ssm_out",
   };
   static_assert(std::size(kNames) == static_cast<size_t>(TensorRole::kCount));
   return kNames[static_cast<size_t>(r)];
