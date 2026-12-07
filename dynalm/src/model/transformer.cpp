@@ -538,10 +538,14 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
   mark(ForwardOp::kMoeScatter);
   backend_.matmul_many(up_jobs_);
   backend_.act_mul(c.activation, cols_of(ap, 0, fe), cols_of(ap, fe, fe), cols_of(bp, 0, fe));
-  // Same int8 exclusion as the dense down projection (outlier channels, DD-053).
+  // Same int8 exclusion as the dense down projection (outlier channels, DD-053),
+  // with the same int16 replacement (DD-076).
   const bool down_switch = !kernels_.int8_ffn_down && kernels_.int8_decode_max_rows > 0;
   if (down_switch) {
     KernelPlan down = kernels_;
+    if (kernels_.int16_ffn_down) {
+      down.int16_decode_max_rows = std::max(kernels_.int8_decode_max_rows, kernels_.int8_superblock_max_rows);
+    }
     down.int8_decode_max_rows = 0;
     backend_.set_kernel_plan(down);
   }
