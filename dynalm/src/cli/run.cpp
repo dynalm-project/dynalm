@@ -36,7 +36,8 @@ void usage() {
                "usage: dynalm run <model> -p <prompt> [options]   one answer, then exit\n"
                "       dynalm run <model> [options]               interactive chat (same as dynalm chat)\n"
                "  -p, --prompt TEXT     prompt text\n"
-               "  -n, --max-tokens N    tokens to generate (default 128; chat: 2048 per reply)\n"
+               "  -n, --max-tokens N    tokens to generate (default: until the model stops or the context\n"
+               "                        is full; chat: 2048 per reply)\n"
                "  --chat                wrap the prompt in the model's chat template (default)\n"
                "  --raw                 use the prompt as-is (no chat template)\n"
                "  --system TEXT         system message (chat mode)\n"
@@ -377,6 +378,28 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     cs.params = params;
     cs.context = ctx;
     return run_chat_session(e, std::move(cs));
+  }
+  // Without -n, the answer may use all the context the prompt leaves: it ends
+  // at the model's end-of-turn token, or when the context is full.
+  if (!max_set) {
+    int32_t prompt_tokens = 0;
+    if (chat && lm.chat_template.has_value()) {
+      std::vector<ChatMessage> msgs;
+      if (!system.empty()) msgs.push_back({"system", system});
+      msgs.push_back({"user", prompt});
+      if (auto text = lm.chat_template->apply(msgs, true); text.ok()) {
+        prompt_tokens = static_cast<int32_t>(lm.tokenizer->encode(*text, true, true).size());
+      }
+    } else {
+      prompt_tokens = static_cast<int32_t>(lm.tokenizer->encode(prompt, true, false).size());
+    }
+    const auto context = static_cast<int32_t>(std::min<int64_t>(ctx, cfg.context_length));
+    if (prompt_tokens >= context) {
+      std::fprintf(stderr, "run: the prompt (%d tokens) does not fit the %d-token context (raise it with -c)\n",
+                   prompt_tokens, context);
+      return 1;
+    }
+    params.max_tokens = context - prompt_tokens;
   }
   const Stopwatch request_timer;
   Result<std::shared_ptr<RequestStream>> s = InvalidArgument("unreachable");

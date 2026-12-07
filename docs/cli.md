@@ -204,7 +204,7 @@ dynalm run <model> -p <prompt> [options]
 | Option | Meaning |
 |---|---|
 | `-p, --prompt TEXT` | The prompt (without it, `run` starts a chat) |
-| `-n, --max-tokens N` | Tokens to generate (default 128; chat: 2048) |
+| `-n, --max-tokens N` | Tokens to generate (default: until the model stops or the context is full; chat: 2048 per reply) |
 | `--system TEXT` | System message |
 | `--chat` / `--raw` | Use the model's chat template (default) / send the text as is |
 | `--stop TEXT` | Stop when this text appears (repeatable; it is not printed) |
