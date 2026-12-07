@@ -9,6 +9,8 @@
 //     newest first, so attention adds the same cells in another order)
 //   BENCH_TOKENS=1: print the text's token ids instead (tokenizer comparisons)
 //   BENCH_INT8_ROWS=n: native CPU int8 activation row limit (0 = fp32 reference)
+//   BENCH_EXPERT_CACHE_MB=n: MoE experts read from the file into an n MiB RAM
+//     cache (dynalm --experts-from-disk; same outputs), for models larger than RAM
 //   BENCH_KLD_BASE=<file>: also write DynaLM's scored log-probabilities in
 //     llama-perplexity's --kl-divergence-base format, so that
 //       llama-perplexity -m <model.gguf> -c <ctx> --kl-divergence-base <file> --kl-divergence
@@ -71,6 +73,9 @@ int main(int argc, char** argv) {
   if (const char* v = std::getenv("BENCH_UBATCH"); v != nullptr) o.ubatch = std::atoi(v);
   if (const char* v = std::getenv("BENCH_FRESH_KV"); v != nullptr) o.fresh_kv = std::string_view(v) != "0";
   if (const char* v = std::getenv("BENCH_INT8_ROWS"); v != nullptr && *v != '\0') o.int8_rows = static_cast<int32_t>(std::atol(v));
+  if (const char* v = std::getenv("BENCH_EXPERT_CACHE_MB"); v != nullptr && *v != '\0') {
+    o.expert_cache_bytes = static_cast<int64_t>(std::atoll(v)) << 20;
+  }
   if (const char* v = std::getenv("BENCH_KLD_REF"); v != nullptr) o.kld_ref = v;
   if (const char* v = std::getenv("BENCH_KLD_BASE"); v != nullptr) o.kld_base = v;
   o.log = stdout;
