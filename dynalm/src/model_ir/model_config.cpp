@@ -8,7 +8,14 @@ namespace dynalm {
 
 int64_t ModelConfig::kv_bytes_per_token(DType kv) const {
   const int64_t per_layer = static_cast<int64_t>(num_kv_heads) * (head_dim + head_dim_v);
-  return per_layer * num_layers * dtype_block_bytes(kv) / dtype_block_elems(kv);
+  return per_layer * kv_layers() * dtype_block_bytes(kv) / dtype_block_elems(kv);
+}
+
+int32_t ModelConfig::kv_layers() const {
+  if (!delta_net.enabled()) return num_layers;
+  int32_t n = 0;
+  for (int l = 0; l < num_layers; ++l) n += delta_net.is_recurrent(l) ? 0 : 1;
+  return n;
 }
 
 Status ModelConfig::check_limits() const {

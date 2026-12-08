@@ -166,8 +166,10 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   }
 
   layers_.resize(static_cast<size_t>(c.num_layers));
+  int32_t kv_layers = 0;
   for (int l = 0; l < c.num_layers; ++l) {
     Layer& L = layers_[static_cast<size_t>(l)];
+    if (!c.delta_net.is_recurrent(l)) L.kv_index = kv_layers++;
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNorm, l, L.attn_norm));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNormBias, l, L.attn_norm_b));
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQ, l, L.wq));
@@ -640,7 +642,7 @@ void Transformer::mla_attention(int l, const Layer& L, const TensorView& xn, std
   mark(ForwardOp::kRope);
 
   kv_views_.clear();
-  for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(l, sb.block_table));
+  for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(L.kv_index, sb.block_table));
   backend_.kv_store(kc, vc, batch_pos_, batch_seq_, kv_views_);
   mark(ForwardOp::kKvStore);
 
@@ -1036,7 +1038,7 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
       mark(ForwardOp::kRope);
 
       kv_views_.clear();
-      for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(l, sb.block_table));
+      for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(L.kv_index, sb.block_table));
       backend_.kv_store(k, v, positions, row_seq, kv_views_);
       mark(ForwardOp::kKvStore);
 

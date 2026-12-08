@@ -82,7 +82,7 @@ int64_t SequenceState::kv_bytes() const {
 
 KvGeometry kv_geometry_for(const ModelConfig& c, DType dtype, int32_t block_size, int64_t tokens) {
   KvGeometry g;
-  g.num_layers = c.num_layers;
+  g.num_layers = c.kv_layers();
   g.num_kv_heads = c.num_kv_heads;
   g.head_dim = c.head_dim;
   g.head_dim_v = c.head_dim_v;

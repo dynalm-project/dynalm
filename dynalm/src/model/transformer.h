@@ -135,6 +135,7 @@ class Transformer {
     TensorView ssm_in, ssm_qkv, ssm_z, ssm_ba, ssm_out;
     std::vector<float> conv_w, dt_bias, ssm_a, ssm_norm;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
+    int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
   // Gated DeltaNet for rows of `xn` into `out` ([m, hidden]), advancing each
   // sequence's recurrent state (batch_rec_) token by token.

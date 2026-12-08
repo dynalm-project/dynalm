@@ -150,6 +150,9 @@ struct ModelConfig {
 
   // Bytes of K+V per token across all layers at the given KV dtype.
   int64_t kv_bytes_per_token(DType kv) const;
+  // Layers with a KV cache: all but the recurrent (DeltaNet) ones. The KV
+  // pool holds only these; layer l's KV index counts them up to l.
+  int32_t kv_layers() const;
 
   // Structural consistency (positive sizes, head divisibility, rope dim fits).
   Status validate() const;
