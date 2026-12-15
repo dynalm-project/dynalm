@@ -5,20 +5,23 @@
 const $ = (sel) => document.querySelector(sel);
 
 // ---------------------------------------------------------------- icons
+// The dynalm.in icon language: a 16-unit grid, 1.5 strokes, round caps and joins.
 const ICONS = {
-  home: '<path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z"/>',
-  chat: '<path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-8l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><path d="M8 9.5h8M8 12.5h5"/>',
-  pulse: '<path d="M3 12h4l2-5 4 10 2-5h6"/>',
-  plug: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
-  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
-  chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
-  list: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
-  box: '<path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/>',
-  gauge: '<path d="M4 18a9 9 0 1 1 16 0"/><path d="M12 13l4-4"/>',
-  file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5M8 13h8M8 17h5"/>',
-  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  home: '<path d="M2.5 7.2 8 2.5l5.5 4.7V13a.5.5 0 0 1-.5.5H10V9.5H6v4H3a.5.5 0 0 1-.5-.5z"/>',
+  chat: '<path d="M3 3h10a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-.5.5H7l-3 2.5V11H3a.5.5 0 0 1-.5-.5v-7A.5.5 0 0 1 3 3z"/><path d="M5.5 6h5M5.5 8.2h3"/>',
+  pulse: '<path d="M1.5 8h3l1.5-4 3 8 1.5-4h4"/>',
+  plug: '<path d="M6 1.8v3.2M10 1.8v3.2M4 5h8v2a4 4 0 0 1-8 0zM8 11v3.2"/>',
+  settings: '<circle cx="8" cy="8" r="2"/><path d="M8 1.5v1.8M8 12.7v1.8M14.5 8h-1.8M3.3 8H1.5M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3M12.6 12.6l-1.3-1.3M4.7 4.7 3.4 3.4"/>',
+  chip: '<rect x="4" y="4" width="8" height="8" rx="1.2"/><path d="M6.5 1.5V4M9.5 1.5V4M6.5 12v2.5M9.5 12v2.5M1.5 6.5H4M1.5 9.5H4M12 6.5h2.5M12 9.5h2.5"/>',
+  list: '<path d="M6 4h7.5M6 8h7.5M6 12h7.5M2.5 4h.01M2.5 8h.01M2.5 12h.01"/>',
+  box: '<path d="M14 5 8 2 2 5l6 3 6-3zM2 5v6l6 3 6-3V5M8 8v6"/>',
+  gauge: '<path d="M2.5 12a6 6 0 1 1 11 0"/><path d="M8 9l2.8-2.8"/>',
+  file: '<path d="M9.5 1.5H4a.5.5 0 0 0-.5.5v12a.5.5 0 0 0 .5.5h8a.5.5 0 0 0 .5-.5V4.5z"/><path d="M9.5 1.5v3h3M5.5 8.5h5M5.5 11h3"/>',
+  trash: '<path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.7 9h6.6l.7-9"/>',
+  arrow: '<path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5"/>',
+  copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.5"/>',
 };
-const svg = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+const svg = (name) => `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
 const RAIL_ICON = { home: 'home', chat: 'chat', dashboard: 'pulse', api: 'plug' };
 document.querySelectorAll('.rail-btn[data-view]').forEach((el) => { el.innerHTML = svg(RAIL_ICON[el.dataset.view]); });
 $('#health').innerHTML = svg('chip');
@@ -144,9 +147,16 @@ function renderHeader() {
   const s = state.status;
   if (!s) return;
   $('#pill-model').textContent = `${s.model.id} · ${s.model.quantization}`;
-  $('#pill-device').textContent = `${s.device.name} · ${s.device.threads} threads`;
+  $('#pill-device').textContent = `${deviceShort(s.device.name)} · ${s.device.threads} threads`;
+  $('#pill-device').title = s.device.name;
   $('#chip-model').textContent = s.model.id;
   $('#hero-version').textContent = `DynaLM ${s.version}`;
+}
+
+// "compiled/CPU/neon+qmm/..." -> "CPU": the device without its mode and kernel details.
+function deviceShort(name) {
+  const parts = name.split('/').filter((p) => p !== 'compiled');
+  return parts[0] || name;
 }
 
 function renderHome() {
@@ -154,7 +164,7 @@ function renderHome() {
   if (!s) return;
   const facts = [
     ['Model', `${s.model.name} (${s.model.quantization})`],
-    ['Device', s.device.name],
+    ['Device', `${deviceShort(s.device.name)}, ${s.device.threads} threads`],
     ['Memory used', fmtBytes(s.memory.process_bytes)],
     ['Running for', fmtUptime(s.uptime_s)],
   ];

@@ -115,7 +115,7 @@ if(ENABLE_SERVER)
     endif()
   endif()
   # DynaLM Studio (GET /studio): its files are compiled in as byte arrays.
-  set(_studio_files index.html studio.css studio.js)
+  set(_studio_files index.html studio.css studio.js favicon.svg geist.woff2 geist-mono.woff2 bricolage.woff2)
   set(_studio_dir ${CMAKE_CURRENT_SOURCE_DIR}/server/studio)
   set(_studio_cpp ${CMAKE_CURRENT_BINARY_DIR}/generated/server/studio_files.cpp)
   list(TRANSFORM _studio_files PREPEND ${_studio_dir}/ OUTPUT_VARIABLE _studio_deps)

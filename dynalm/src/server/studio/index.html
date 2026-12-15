@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0a0b">
 <title>DynaLM Studio</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="/studio/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/studio/geist.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/studio/studio.css">
 <script type="module" src="/studio/studio.js"></script>
 </head>
@@ -13,7 +15,7 @@
 <div class="app">
   <nav class="rail" aria-label="Main">
     <a class="rail-logo" href="#home" aria-label="DynaLM Studio home">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l2-6 4 12 3-9 2 3h4"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 5V27H18" stroke-width="2.4"/><path d="M9 5h5.5a11.5 11 0 0 1 11.5 11" stroke-width="2.4"/><path d="M26 16 18 27" stroke-width="1.2" opacity=".45"/><circle cx="26" cy="16" r="2.6" class="monogram__node"/><circle cx="18" cy="27" r="1.7" fill="currentColor" stroke="none"/></svg>
     </a>
     <a class="rail-btn" href="#home" data-view="home" aria-label="Home" title="Home"></a>
     <a class="rail-btn" href="#chat" data-view="chat" aria-label="Chat" title="Chat"></a>
@@ -43,14 +45,17 @@
           <a class="start-card" href="#chat">
             <span class="start-icon tone-violet" data-icon="chat"></span>
             <span><strong>Chat</strong><small>Talk to the model running on this computer.</small></span>
+            <span class="start-arrow" data-icon="arrow"></span>
           </a>
           <a class="start-card" href="#dashboard">
             <span class="start-icon tone-teal" data-icon="pulse"></span>
             <span><strong>Dashboard</strong><small>Speed, memory and requests, live.</small></span>
+            <span class="start-arrow" data-icon="arrow"></span>
           </a>
           <a class="start-card" href="#api">
             <span class="start-icon tone-amber" data-icon="plug"></span>
             <span><strong>Connect an app</strong><small>OpenAI-compatible API on this server.</small></span>
+            <span class="start-arrow" data-icon="arrow"></span>
           </a>
         </div>
 

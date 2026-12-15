@@ -246,8 +246,9 @@ DynaLM exposes fine-grained inference and systems metrics in Prometheus text for
   Refreshed every second from `GET /v1/status`.
 - **Connect an app:** the base URL and ready-to-copy `curl` and Python examples.
 
-The page and its files are compiled into the `dynalm` binary: it loads nothing from the network and
-works offline. It is served with a strict Content-Security-Policy (same-origin only, no framing). With
+The page and its files, with the dynalm.in theme, logo and fonts (Geist, Geist Mono, Bricolage
+Grotesque; SIL Open Font License), are compiled into the `dynalm` binary: it loads nothing from the
+network and works offline. It is served with a strict Content-Security-Policy (same-origin only, no framing). With
 an API key, the page itself opens without one (it holds no data) and asks for the key in Settings; the
 key stays in that browser tab and is sent only to this server. DynaLM Studio is in development: request
 history, model management, benchmarks and logs come next.
