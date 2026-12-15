@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>DynaLM Studio</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/studio/studio.css">
+<script type="module" src="/studio/studio.js"></script>
+</head>
+<body>
+<div class="app">
+  <nav class="rail" aria-label="Main">
+    <a class="rail-logo" href="#home" aria-label="DynaLM Studio home">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l2-6 4 12 3-9 2 3h4"/></svg>
+    </a>
+    <a class="rail-btn" href="#home" data-view="home" aria-label="Home" title="Home"></a>
+    <a class="rail-btn" href="#chat" data-view="chat" aria-label="Chat" title="Chat"></a>
+    <a class="rail-btn" href="#dashboard" data-view="dashboard" aria-label="Dashboard" title="Dashboard"></a>
+    <span class="rail-sep"></span>
+    <a class="rail-btn" href="#api" data-view="api" aria-label="Connect an app" title="Connect an app"></a>
+    <span class="rail-grow"></span>
+    <button class="rail-btn rail-health" id="health" type="button" aria-label="Server status" title="Server status"></button>
+    <button class="rail-btn" id="open-settings" type="button" aria-label="Settings" title="Settings"></button>
+  </nav>
+
+  <div class="main">
+    <header class="topbar">
+      <h1 class="topbar-title" id="title">Home</h1>
+      <div class="topbar-right">
+        <span class="pill" id="pill-model" title="Model">Connecting…</span>
+        <span class="pill pill-quiet" id="pill-device" title="Device"></span>
+        <span class="badge-dev" title="DynaLM Studio is in development">In development</span>
+      </div>
+    </header>
+
+    <!-- Home -->
+    <section class="view" id="view-home" hidden>
+      <div class="page">
+        <h2 class="section-title">Start</h2>
+        <div class="start-cards">
+          <a class="start-card" href="#chat">
+            <span class="start-icon tone-violet" data-icon="chat"></span>
+            <span><strong>Chat</strong><small>Talk to the model running on this computer.</small></span>
+          </a>
+          <a class="start-card" href="#dashboard">
+            <span class="start-icon tone-teal" data-icon="pulse"></span>
+            <span><strong>Dashboard</strong><small>Speed, memory and requests, live.</small></span>
+          </a>
+          <a class="start-card" href="#api">
+            <span class="start-icon tone-amber" data-icon="plug"></span>
+            <span><strong>Connect an app</strong><small>OpenAI-compatible API on this server.</small></span>
+          </a>
+        </div>
+
+        <h2 class="section-title">This server</h2>
+        <div class="facts" id="home-facts"></div>
+
+        <h2 class="section-title">Workspaces</h2>
+        <div class="workspaces">
+          <div class="ws ws-soon"><span class="ws-icon" data-icon="list"></span><span><strong>Requests</strong><small>Every request with its speed and result.</small></span><em>Coming next</em></div>
+          <div class="ws ws-soon"><span class="ws-icon" data-icon="box"></span><span><strong>Models</strong><small>Downloaded models, pull and switch.</small></span><em>Coming next</em></div>
+          <div class="ws ws-soon"><span class="ws-icon" data-icon="gauge"></span><span><strong>Benchmarks</strong><small>Measure this machine and keep the history.</small></span><em>Coming next</em></div>
+          <div class="ws ws-soon"><span class="ws-icon" data-icon="file"></span><span><strong>Logs</strong><small>The server log as it happens.</small></span><em>Coming next</em></div>
+        </div>
+
+        <div class="hero">
+          <h2>DynaLM Studio</h2>
+          <p>Local LLM inference, managed from your browser. Everything runs on this computer: no cloud, no account, nothing leaves the machine.</p>
+          <p class="hero-meta"><span id="hero-version"></span> · In development</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chat -->
+    <section class="view view-split" id="view-chat" hidden>
+      <aside class="side">
+        <div class="side-tabs">
+          <span class="side-tab is-active">Conversations</span>
+          <button class="btn btn-ghost btn-sm" id="new-chat" type="button">New chat</button>
+        </div>
+        <ul class="conv-list" id="conv-list"></ul>
+        <div class="side-settings">
+          <label class="field"><span>System prompt</span>
+            <textarea id="opt-system" rows="3" placeholder="Optional instructions for the model"></textarea></label>
+          <label class="field field-row"><span>Temperature</span>
+            <input id="opt-temp" type="range" min="0" max="2" step="0.05" value="0.7"><output id="opt-temp-v">0.70</output></label>
+          <label class="field field-row"><span>Top-p</span>
+            <input id="opt-topp" type="range" min="0.05" max="1" step="0.05" value="0.95"><output id="opt-topp-v">0.95</output></label>
+          <label class="field field-row"><span>Max tokens</span>
+            <input id="opt-max" type="number" min="1" max="32768" step="1" value="1024"></label>
+        </div>
+      </aside>
+      <div class="chat">
+        <div class="chat-scroll" id="chat-scroll">
+          <div class="chat-empty" id="chat-empty">
+            <span class="start-icon tone-violet" data-icon="chat"></span>
+            <h3>New conversation</h3>
+            <p>Ask anything. The answer is generated on this computer.</p>
+          </div>
+          <ol class="messages" id="messages"></ol>
+        </div>
+        <form class="composer" id="composer">
+          <textarea id="prompt" rows="2" placeholder="Message the model…  (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+          <div class="composer-bar">
+            <span class="chip" id="chip-model"></span>
+            <span class="chip" id="chip-temp"></span>
+            <span class="composer-grow"></span>
+            <span class="composer-note" id="composer-note"></span>
+            <button class="btn btn-primary" id="send" type="submit">Send</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Dashboard -->
+    <section class="view" id="view-dashboard" hidden>
+      <div class="page page-wide">
+        <div class="tiles" id="tiles"></div>
+        <div class="grid2">
+          <div class="panel"><div class="panel-head"><h3>Generation speed</h3><span class="muted" id="chart-tok-note">tokens per second, last 2 minutes</span></div><div class="chart" id="chart-tok"></div></div>
+          <div class="panel"><div class="panel-head"><h3>Memory used by DynaLM</h3><span class="muted">GB, last 2 minutes</span></div><div class="chart" id="chart-mem"></div></div>
+        </div>
+        <div class="grid3">
+          <div class="panel"><div class="panel-head"><h3>KV cache</h3></div><div id="p-kv"></div></div>
+          <div class="panel"><div class="panel-head"><h3>Requests</h3></div><div id="p-req"></div></div>
+          <div class="panel"><div class="panel-head"><h3>Latency</h3></div><div id="p-lat"></div></div>
+        </div>
+        <div class="grid2">
+          <div class="panel" id="panel-experts" hidden><div class="panel-head"><h3>Experts from disk</h3></div><div id="p-exp"></div></div>
+          <div class="panel"><div class="panel-head"><h3>Model and device</h3></div><div id="p-model"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- API -->
+    <section class="view" id="view-api" hidden>
+      <div class="page">
+        <p class="lead">Any app that speaks the OpenAI API can use this server. Point it at the base URL below.</p>
+        <div class="panel"><div class="panel-head"><h3>Base URL</h3><button class="btn btn-ghost btn-sm" data-copy="api-base" type="button">Copy</button></div><pre class="code" id="api-base"></pre></div>
+        <div class="panel"><div class="panel-head"><h3>curl</h3><button class="btn btn-ghost btn-sm" data-copy="api-curl" type="button">Copy</button></div><pre class="code" id="api-curl"></pre></div>
+        <div class="panel"><div class="panel-head"><h3>Python (openai package)</h3><button class="btn btn-ghost btn-sm" data-copy="api-py" type="button">Copy</button></div><pre class="code" id="api-py"></pre></div>
+        <div class="panel"><div class="panel-head"><h3>Endpoints</h3></div>
+          <table class="table">
+            <tr><td><code>POST /v1/chat/completions</code></td><td>Chat, with streaming</td></tr>
+            <tr><td><code>POST /v1/completions</code></td><td>Plain text completion</td></tr>
+            <tr><td><code>GET /v1/models</code></td><td>The model this server runs</td></tr>
+            <tr><td><code>GET /v1/status</code></td><td>Live state as JSON (this page uses it)</td></tr>
+            <tr><td><code>GET /metrics</code></td><td>Prometheus metrics</td></tr>
+            <tr><td><code>GET /health</code></td><td>Ready check</td></tr>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<dialog class="dialog" id="settings">
+  <form method="dialog" class="dialog-body">
+    <h3>Settings</h3>
+    <label class="field"><span>API key</span>
+      <input id="set-key" type="password" autocomplete="off" placeholder="Only if the server was started with a key"></label>
+    <p class="muted small">Kept in this browser tab only, and sent only to this server.</p>
+    <label class="field field-row"><span>Refresh every</span>
+      <select id="set-poll"><option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option></select></label>
+    <div class="dialog-actions">
+      <button class="btn btn-ghost" value="cancel" type="submit">Cancel</button>
+      <button class="btn btn-primary" id="save-settings" value="save" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

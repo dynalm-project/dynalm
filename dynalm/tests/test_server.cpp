@@ -5,7 +5,8 @@
 //   admin endpoint; limits: body size (413), malformed JSON and invalid
 //   parameters (400), overload (503 + Retry-After), client disconnect frees
 //   the request, drain (503, /health draining); error bodies never echo local
-//   paths; API key loading (file, length rule).
+//   paths; API key loading (file, length rule); DynaLM Studio (/studio files
+//   open, /v1/status behind the key, both off with enable_studio = false).
 
 #include <atomic>
 #include <chrono>
@@ -121,6 +122,24 @@ void test_open_server(const std::string& model) {
   CHECK(r && r->status == 400);
   r = c.Post("/v1/completions", R"({"prompt":"x","temperature":"hot"})", kJson);
   CHECK(r && r->status == 400);
+  // DynaLM Studio: its page and files, locked down by CSP; the live status as JSON.
+  r = c.Get("/studio");
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type").starts_with("text/html"));
+  CHECK(r->body.find("DynaLM Studio") != std::string::npos);
+  CHECK(r->get_header_value("Content-Security-Policy").find("frame-ancestors 'none'") != std::string::npos);
+  r = c.Get("/studio/studio.js");
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type").starts_with("text/javascript"));
+  r = c.Get("/studio/studio.css");
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type").starts_with("text/css"));
+  r = c.Get("/studio/missing.js");
+  CHECK(r && r->status == 404);
+  r = c.Get("/studio/../v1/models");
+  CHECK(r && r->status != 200);
+  r = c.Get("/v1/status");
+  CHECK(r && r->status == 200 && r->body.find("\"tokens\"") != std::string::npos &&
+        r->body.find("\"generated\":") != std::string::npos && r->body.find("\"status\":\"ok\"") != std::string::npos);
+  CHECK(r->body.find(model) == std::string::npos);  // no local path
+
   r = c.Get("/nope");
   CHECK(r && r->status == 404);
   // Error bodies never echo the model path.
@@ -183,6 +202,13 @@ void test_api_key(const std::string& model) {
   CHECK(r && r->status == 401 && r->has_header("WWW-Authenticate"));
   r = c.Get("/metrics");
   CHECK(r && r->status == 401);
+  // The Studio's files hold no data and stay open (the page asks for the key); its status does not.
+  r = c.Get("/studio");
+  CHECK(r && r->status == 200);
+  r = c.Get("/studio/missing.js");
+  CHECK(r && r->status == 401);
+  r = c.Get("/v1/status");
+  CHECK(r && r->status == 401);
   r = c.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer wrong-key-0123456789abc"}});
   CHECK(r && r->status == 401);
   r = c.Get("/v1/models", httplib::Headers{{"Authorization", "Basic dGVzdA=="}});
@@ -205,13 +231,18 @@ void test_api_key(const std::string& model) {
 void test_metrics_disabled(const std::string& model) {
   ServerOptions so;
   so.enable_metrics = false;
+  so.enable_studio = false;
   Fixture f(model, so);
   auto c = f.client();
   auto r = c.Get("/metrics");
   CHECK(r && r->status == 404);
+  r = c.Get("/studio");
+  CHECK(r && r->status == 404);
+  r = c.Get("/v1/status");
+  CHECK(r && r->status == 404);
   r = c.Get("/health");
   CHECK(r && r->status == 200);
-  std::printf("  --disable-metrics: /metrics 404, /health still answers\n");
+  std::printf("  --disable-metrics, --disable-studio: /metrics, /studio and /v1/status 404, /health still answers\n");
 }
 
 void test_key_loading(const std::filesystem::path& dir) {

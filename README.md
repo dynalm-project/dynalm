@@ -291,6 +291,9 @@ All commands and options: [docs/cli.md](docs/cli.md).
 dynalm serve qwen2.5:1.5b          # http://127.0.0.1:8000/v1
 ```
 
+Open http://127.0.0.1:8000/studio for DynaLM Studio (in development): chat with the model and watch
+speed, memory and requests live, in the browser. Details: [docs/api.md](docs/api.md#dynalm-studio-studio).
+
 ```python
 from openai import OpenAI
 

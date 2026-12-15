@@ -3,7 +3,9 @@
 // OpenAI-compatible HTTP server over an Engine.
 //
 // Endpoints: GET /health, GET /v1/models, GET /metrics (Prometheus),
-// POST /v1/chat/completions, POST /v1/completions (both with stream=true SSE).
+// POST /v1/chat/completions, POST /v1/completions (both with stream=true SSE),
+// GET /v1/status (the engine's live state as JSON), and DynaLM Studio, a web
+// page for chatting with the model and watching the server (GET /studio).
 //
 // HTTP worker threads only parse requests, submit them to the Engine and
 // relay their RequestStream; they never run model code or touch the
@@ -18,7 +20,8 @@
 // clients only, unless disabled) asks the process to drain and exit.
 //
 // Access control (docs/security.md):
-//   - api_keys set: every endpoint except GET /health requires
+//   - api_keys set: every endpoint except GET /health and the Studio's own
+//     files (which hold no data; the page asks for the key) requires
 //     "Authorization: Bearer <key>" for one of the keys (constant-time
 //     comparison against every key; never logged).
 //   - Bound to a loopback address: requests must carry a loopback Host header
@@ -52,6 +55,7 @@ struct ServerOptions {
   int64_t request_timeout_ms = 600000;  // per request, queued + generating (0 = none)
   bool enable_admin = true;             // POST /admin/shutdown from loopback
   bool enable_metrics = true;           // GET /metrics (Prometheus)
+  bool enable_studio = true;            // GET /studio (web page) and GET /v1/status
   std::vector<std::string> api_keys;    // empty = no authentication (loopback deployments)
   std::function<void()> on_shutdown_request;  // invoked by /admin/shutdown
 };

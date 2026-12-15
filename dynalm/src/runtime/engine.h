@@ -321,6 +321,11 @@ class Engine {
     const ExpertCache* c = transformer_->expert_cache();
     return c != nullptr ? std::optional<ExpertCache::Stats>(c->stats()) : std::nullopt;
   }
+  // The expert cache's size in bytes (its slots); 0 without it.
+  int64_t expert_cache_bytes() const {
+    const ExpertCache* c = transformer_->expert_cache();
+    return c != nullptr ? c->slots() * c->slot_bytes() : 0;
+  }
   // Duration of each scheduler step (batched forward pass), ms.
   const metrics::Histogram& step_ms() const { return step_ms_; }
   // Bytes of the KV pool and of the memory-mapped weights.

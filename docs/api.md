@@ -18,6 +18,8 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
 | `GET /metrics` | Observability | Prometheus text-format metrics covering TTFT, tokens/sec, KV cache blocks, and process RSS memory. |
+| `GET /v1/status` | Observability | The server's live state as JSON: model, device, active and waiting requests, tokens, latency averages, KV cache, memory and (with `--experts-from-disk`) the expert cache. DynaLM Studio reads it. Off with `--disable-studio`. |
+| `GET /studio` | Web page | DynaLM Studio: chat with the model and watch the server in a browser (see below). Off with `--disable-studio`. |
 | `POST /admin/shutdown` | Management | Graceful server stop (restricted to loopback `127.0.0.1`, `Content-Type: application/json`; used by `dynalm stop`). |
 
 ---
@@ -231,9 +233,28 @@ DynaLM exposes fine-grained inference and systems metrics in Prometheus text for
 
 ---
 
+## DynaLM Studio (`/studio`)
+
+`dynalm serve` prints `Studio: http://127.0.0.1:8000/studio` at startup. Open it in a browser:
+
+- **Home:** the model, device, memory and uptime of this server.
+- **Chat:** conversations with the model (streamed), with a system prompt, temperature, top-p and max
+  tokens; each answer shows its tokens, speed and time to the first token. Conversations are kept in
+  the browser (`localStorage`), not on the server.
+- **Dashboard:** generation speed and memory over the last two minutes, active and waiting requests,
+  KV cache use, request counts, latency averages, and the expert cache with `--experts-from-disk`.
+  Refreshed every second from `GET /v1/status`.
+- **Connect an app:** the base URL and ready-to-copy `curl` and Python examples.
+
+The page and its files are compiled into the `dynalm` binary: it loads nothing from the network and
+works offline. It is served with a strict Content-Security-Policy (same-origin only, no framing). With
+an API key, the page itself opens without one (it holds no data) and asks for the key in Settings; the
+key stays in that browser tab and is sent only to this server. DynaLM Studio is in development: request
+history, model management, benchmarks and logs come next.
+
 ## Security & Access Control
 
-- **Bearer Token Authentication:** Provide `--api-key-file <path>` or set `DYNALM_API_KEY=<token>` to enforce authorization on all endpoints except `/health`.
+- **Bearer Token Authentication:** Provide `--api-key-file <path>` or set `DYNALM_API_KEY=<token>` to enforce authorization on all endpoints except `/health` and DynaLM Studio's own files (`/studio`, which hold no data).
 - **DNS Rebinding Protection:** When binding loopback (`127.0.0.1`), DynaLM strictly verifies the `Host` header against `localhost`, `127.0.0.1`, or `[::1]` (rejecting foreign hosts with `403 Forbidden`).
 - **Content-Type Enforcement:** All POST requests require `Content-Type: application/json` (rejecting invalid formats with `415 Unsupported Media Type`).
 

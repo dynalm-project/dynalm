@@ -33,7 +33,7 @@ constexpr OptionSpec kServeOptions[] = {
     {"model"},        {"host"},        {"port"},           {"model-id"},         {"threads"},
     {"ctx"},          {"batch"},       {"kv"},             {"http-threads"},     {"max-tokens"},
     {"max-active"},   {"request-timeout"}, {"temperature"}, {"backend"}, {"cpu", false}, {"gpu", false}, {"execution"}, {"shutdown-timeout"}, {"disable-admin", false}, {"int8-decode"}, {"policy"},
-    {"api-key-file"}, {"api-keys-file"}, {"allow-unauthenticated", false}, {"disable-metrics", false},
+    {"api-key-file"}, {"api-keys-file"}, {"allow-unauthenticated", false}, {"disable-metrics", false}, {"disable-studio", false},
     {"solo-prefill-chunk"}, {"solo-prefill-split", false}, {"prefill-order"}, {"prefill-aging-ms"},
     {"spec"}, {"spec-k"}, {"mode"}, {"experts-from-disk", false}, {"expert-cache"}, {"prompt-cache"},
     {"prompt-cache-size"}, {"spec-eagle"},
@@ -88,6 +88,7 @@ void usage() {
                "  --api-keys-file FILE    accept several keys, one per line ('#' comments); a key can be\n"
                "                          revoked by deleting its line and restarting\n"
                "  --disable-metrics       turn off GET /metrics\n"
+               "  --disable-studio        turn off DynaLM Studio (GET /studio) and GET /v1/status\n"
                "  --allow-unauthenticated bind a non-loopback --host without an API key (trusted networks\n"
                "                          behind an authenticating gateway only; see docs/security.md)\n"
                "Every option can also be set as DYNALM_<OPTION> (e.g. DYNALM_HTTP_THREADS=32)\n"
@@ -164,6 +165,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
     else if (a == "--api-key-file") api_key_file = value();
     else if (a == "--api-keys-file") api_keys_file = value();
     else if (a == "--disable-metrics") so.enable_metrics = false;
+    else if (a == "--disable-studio") so.enable_studio = false;
     else if (a == "--allow-unauthenticated") allow_unauthenticated = true;
     else if (a == "--backend") {
       if (Status st = apply_backend_choice(value(), eo); !st.ok()) {
@@ -301,6 +303,13 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
   }
   LOG_INFO("Listening on http://{}:{} (max {} concurrent requests, timeout {} s)", so.host, server.port(), max_active,
            request_timeout_s);
+  if (so.enable_studio) {
+    const bool v6 = so.host.find(':') != std::string::npos;
+    LOG_INFO("Studio: http://{}:{}/studio", so.host == "0.0.0.0" || so.host == "::" ? "localhost"
+                                            : v6                                   ? "[" + so.host + "]"
+                                                                                   : so.host,
+             server.port());
+  }
 
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
