@@ -53,8 +53,9 @@ jobs:
           # Vulkan GPU builds next to the CPU builds; the installers choose.
           - { name: linux-x86_64-vulkan, os: ubuntu-22.04, preset: linux-release, gcc13: true, vulkan: true, cmake_args: -DENABLE_VULKAN=ON }
           - { name: windows-x86_64-vulkan, os: windows-2022, preset: msvc-release, vulkan: true, cmake_args: -DENABLE_VULKAN=ON }
-          # Intel build on Apple Silicon; tests run under Rosetta 2.
-          - { name: macos-x86_64, os: macos-14, preset: macos-release, cmake_args: -DCMAKE_OSX_ARCHITECTURES=x86_64 }
+          # Intel build on Apple Silicon; tests run under Rosetta 2. macos-14 runners are
+          # retired; the deployment target keeps the binary running on macOS 14 as before.
+          - { name: macos-x86_64, os: macos-15, preset: macos-release, cmake_args: -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 }
           - { name: windows-x86_64, os: windows-2022, preset: msvc-release }
           # Windows on ARM (Snapdragon class), native ARM64 build.
           - { name: windows-arm64, os: windows-11-arm, preset: msvc-release, msvc_arch: arm64 }
