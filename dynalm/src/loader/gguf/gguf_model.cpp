@@ -120,7 +120,62 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   // Mixtral / Granite-MoE store the expert width as feed_forward_length.
   c.moe.expert_intermediate_size = exp_ffn > 0 ? exp_ffn : (n_exp > 0 ? ffn : 0);
   c.moe.shared_intermediate_size = shared_ffn;
-  if (auto norm = f.get_bool(arch + ".expert_weights_norm"); norm.ok()) c.moe.normalize_topk = *norm;
+  if (auto norm = f.get_bool(arch + ".expert_weights_norm"); norm.ok()) {
+    c.moe.normalize_topk = *norm;
+  } else if (arch == "deepseek2") {
+    c.moe.normalize_topk = false;  // llama.cpp's default: DeepSeek-V2 GGUFs omit the key and do not normalize
+  }
+  ENGINE_ASSIGN_OR_RETURN(double w_scale, arch_float_or(f, arch, "expert_weights_scale", 1.0));
+  c.moe.weights_scale = w_scale > 0 ? static_cast<float>(w_scale) : 1.0f;
+  ENGINE_ASSIGN_OR_RETURN(int64_t gating, arch_int_or(f, arch, "expert_gating_func", 1));  // 1 softmax, 2 sigmoid
+  if (gating != 1 && gating != 2) return Unsupported("expert gating function " + std::to_string(gating));
+  c.moe.sigmoid_gating = gating == 2;
+  ENGINE_ASSIGN_OR_RETURN(int64_t dense_lead, arch_int_or(f, arch, "leading_dense_block_count", 0));
+  c.moe.dense_layers = static_cast<int32_t>(dense_lead);
+  if (auto groups = arch_int_or(f, arch, "expert_group_count", 0); groups.ok() && *groups > 1) {
+    return Unsupported("group-limited expert routing (expert_group_count " + std::to_string(*groups) + ")");
+  }
+
+  // Multi-head latent attention (DeepSeek-V2/V3). key_length / value_length are
+  // the per-head dims before absorption unless the *_mla keys say otherwise.
+  ENGINE_ASSIGN_OR_RETURN(int64_t kv_lora, arch_int_or(f, arch, "attention.kv_lora_rank", 0));
+  if (kv_lora > 0) {
+    ENGINE_ASSIGN_OR_RETURN(int64_t q_lora, arch_int_or(f, arch, "attention.q_lora_rank", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t k_mla, arch_int_or(f, arch, "attention.key_length_mla", head_dim));
+    ENGINE_ASSIGN_OR_RETURN(int64_t v_mla, arch_int_or(f, arch, "attention.value_length_mla", head_dim_v));
+    ENGINE_ASSIGN_OR_RETURN(double log_mul, arch_float_or(f, arch, "rope.scaling.yarn_log_multiplier", 0.0));
+    c.mla.kv_lora_rank = static_cast<int32_t>(kv_lora);
+    c.mla.q_lora_rank = static_cast<int32_t>(q_lora);
+    c.mla.qk_rope_dim = static_cast<int32_t>(rope_dim);
+    c.mla.qk_nope_dim = static_cast<int32_t>(k_mla - rope_dim);
+    c.mla.v_head_dim = static_cast<int32_t>(v_mla);
+    c.mla.yarn_log_mul = static_cast<float>(log_mul / 0.1);  // llama.cpp: cancels the converter's 0.1
+  }
+
+  // Gated DeltaNet (Qwen3-Next): recurrent layers, every full_attention_interval-th
+  // layer is full attention (llama.cpp's default interval: 4).
+  ENGINE_ASSIGN_OR_RETURN(int64_t conv_k, arch_int_or(f, arch, "ssm.conv_kernel", 0));
+  if (conv_k > 0 && arch == "qwen3next") {
+    if (f.find(arch + ".attention.recurrent_layers") != nullptr) {
+      return Unsupported("attention.recurrent_layers (an explicit recurrent layer list) is not supported yet");
+    }
+    ENGINE_ASSIGN_OR_RETURN(int64_t state, arch_int_or(f, arch, "ssm.state_size", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t groups, arch_int_or(f, arch, "ssm.group_count", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t dt_rank, arch_int_or(f, arch, "ssm.time_step_rank", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t inner, arch_int_or(f, arch, "ssm.inner_size", 0));
+    ENGINE_ASSIGN_OR_RETURN(int64_t interval, arch_int_or(f, arch, "full_attention_interval", 4));
+    if (state <= 0 || groups <= 0 || dt_rank <= 0 || dt_rank % groups != 0 || inner != state * dt_rank ||
+        interval <= 0 || conv_k > 16) {
+      return Corrupt("qwen3next: invalid ssm.* hyperparameters");
+    }
+    DeltaNetConfig& d = c.delta_net;
+    d.conv_kernel = static_cast<int32_t>(conv_k);
+    d.head_dim = static_cast<int32_t>(state);
+    d.k_heads = static_cast<int32_t>(groups);
+    d.v_heads = static_cast<int32_t>(dt_rank);
+    d.recurrent.resize(static_cast<size_t>(c.num_layers));
+    for (int32_t l = 0; l < c.num_layers; ++l) d.recurrent[static_cast<size_t>(l)] = (l + 1) % interval != 0;
+  }
 
   // Granite multipliers (absent elsewhere: identity).
   ENGINE_ASSIGN_OR_RETURN(double emb_scale, arch_float_or(f, arch, "embedding_scale", 1.0));
@@ -193,6 +248,23 @@ constexpr NameRole kLayer[] = {
     {"ffn_gate_shexp.weight", TensorRole::kFfnGateShared},
     {"ffn_up_shexp.weight", TensorRole::kFfnUpShared},
     {"ffn_down_shexp.weight", TensorRole::kFfnDownShared},
+    {"attn_q_a.weight", TensorRole::kAttnQA},
+    {"attn_q_a_norm.weight", TensorRole::kAttnQANorm},
+    {"attn_q_b.weight", TensorRole::kAttnQB},
+    {"attn_kv_a_mqa.weight", TensorRole::kAttnKvA},
+    {"attn_kv_a_norm.weight", TensorRole::kAttnKvANorm},
+    {"attn_kv_b.weight", TensorRole::kAttnKvB},
+    {"attn_k_b.weight", TensorRole::kAttnKB},
+    {"attn_v_b.weight", TensorRole::kAttnVB},
+    {"exp_probs_b.bias", TensorRole::kFfnExpertBias},
+    {"ssm_in.weight", TensorRole::kSsmIn},
+    {"attn_gate.weight", TensorRole::kAttnGate},
+    {"ssm_conv1d.weight", TensorRole::kSsmConv1d},
+    {"ssm_dt.bias", TensorRole::kSsmDtBias},
+    {"ssm_a", TensorRole::kSsmA},
+    {"ssm_ba.weight", TensorRole::kSsmBetaAlpha},
+    {"ssm_norm.weight", TensorRole::kSsmNorm},
+    {"ssm_out.weight", TensorRole::kSsmOut},
 };
 
 }  // namespace

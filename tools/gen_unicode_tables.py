@@ -2,9 +2,10 @@
 """Generates dynalm/src/tokenizer/unicode_tables.inc from Python's unicodedata.
 
 Emits sorted, merged code-point ranges for the categories the pre-tokenizers
-need: letters (\\p{L}), numbers (\\p{N}), White_Space (\\s), and the two
+need: letters (\\p{L}), numbers (\\p{N}), White_Space (\\s), the two
 case classes of the GPT-4o (o200k) regex: [\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]
-and [\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}].
+and [\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}], and punctuation (\\p{P}), symbols (\\p{S})
+and marks (\\p{M}) for the DeepSeek-V3 regex.
 
     PYTHONUTF8=1 python tools/gen_unicode_tables.py > dynalm/src/tokenizer/unicode_tables.inc
 
@@ -87,6 +88,9 @@ def main():
     emit("kWhitespaceRanges", WHITE_SPACE)
     emit("kUpperClassRanges", ranges(lambda cp: cat(cp) in ("Lu", "Lt", "Lm", "Lo") or cat(cp).startswith("M")))
     emit("kLowerClassRanges", ranges(lambda cp: cat(cp) in ("Ll", "Lm", "Lo") or cat(cp).startswith("M")))
+    emit("kPunctuationRanges", ranges(lambda cp: cat(cp).startswith("P")))
+    emit("kSymbolRanges", ranges(lambda cp: cat(cp).startswith("S")))
+    emit("kMarkRanges", ranges(lambda cp: cat(cp).startswith("M")))
 
 
 if __name__ == "__main__":

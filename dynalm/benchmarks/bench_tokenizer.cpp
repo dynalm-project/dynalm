@@ -1,7 +1,10 @@
 // Phase 4 benchmark: tokenizer throughput on a real vocabulary.
 // Usage: bench_tokenizer <model.gguf>
+//        bench_tokenizer <model.gguf> --ids <text file>   token ids of the file, as llama-tokenize --ids -f prints them
 
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "bench_harness.h"
@@ -13,7 +16,7 @@
 int main(int argc, char** argv) {
   using namespace dynalm;
   if (argc < 2) {
-    std::fprintf(stderr, "usage: bench_tokenizer <model.gguf>\n");
+    std::fprintf(stderr, "usage: bench_tokenizer <model.gguf> [--ids <text file>]\n");
     return 1;
   }
   auto g = gguf::GgufFile::open(argv[1]);
@@ -24,6 +27,17 @@ int main(int argc, char** argv) {
   Stopwatch build_timer;
   auto tok = Tokenizer::create(std::move(*data));
   if (!tok.ok()) return std::fprintf(stderr, "%s\n", tok.status().to_string().c_str()), 1;
+  if (argc >= 4 && std::string(argv[2]) == "--ids") {
+    std::ifstream in(argv[3], std::ios::binary);
+    if (!in) return std::fprintf(stderr, "cannot read %s\n", argv[3]), 1;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::vector<TokenId> ids = (*tok)->encode(ss.str());
+    std::printf("[");
+    for (size_t i = 0; i < ids.size(); ++i) std::printf(i ? ", %d" : "%d", ids[i]);
+    std::printf("]\n");
+    return 0;
+  }
   std::printf("model: %s  vocab %d  tokenizer build %.1f ms\n\n", argv[1], (*tok)->vocab_size(),
               build_timer.elapsed_ms());
 

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <chrono>
@@ -63,7 +64,7 @@ class GgufWriter {
     for (int32_t x : v) put(x);
     ++n_kv_;
   }
-  // ggml type ids: 0 = f32, 8 = q8_0. dims innermost first.
+  // ggml type ids: 0 = f32, 1 = f16, 8 = q8_0. dims innermost first.
   void tensor(const std::string& name, uint32_t type, std::vector<uint64_t> dims, const std::vector<uint8_t>& data) {
     tensors_.push_back({name, type, std::move(dims), data});
   }
@@ -313,6 +314,284 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
 }
 
 inline std::vector<uint8_t> tiny_model_gguf(const TinyModelSpec& m = {}) { return tiny_model_writer(m).bytes(); }
+
+// A tiny synthetic DeepSeek-V2/V3 GGUF (arch deepseek2): 3 layers, hidden 128,
+// 4 heads, multi-head latent attention (q_lora 64, kv_lora 64, nope 32, rope 16,
+// v 32), YaRN (factor 4), one dense layer, then 8 routed experts (2 used) and
+// one shared expert. Q8_0 matrices, f32 norms and router, the byte vocabulary
+// with the DeepSeek-V3 pre-tokenizer. The same seed gives the same weights for
+// every variant, so `split_kv_b` and the legacy layout must give the same text.
+// Teacher-forced on wikitext (2026-11-06), DynaLM's CPU path differed from
+// llama.cpp b11695 on these files less than llama.cpp's own MLA and non-MLA
+// paths differ from each other.
+struct TinyDeepSeekSpec {
+  bool sigmoid = true;      // V3 routing: sigmoid, selection bias, normalized, x2.5
+  bool split_kv_b = false;  // attn_k_b / attn_v_b (new GGUFs), else attn_kv_b
+  uint32_t seed = 11;
+};
+
+inline std::vector<uint8_t> tiny_deepseek_gguf(const TinyDeepSeekSpec& m = {}) {
+  constexpr uint64_t L = 3, H = 128, NH = 4, QL = 64, KVL = 64, NOPE = 32, ROPE = 16, VD = 32;
+  constexpr uint64_t FFN = 256, NE = 8, NU = 2, EF = 64;
+  GgufWriter w;
+  const std::string a = "deepseek2";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-deepseek-test");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_u32(a + ".feed_forward_length", FFN);
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_f32(a + ".rope.freq_base", 10000.0f);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  w.kv_u32(a + ".rope.dimension_count", ROPE);
+  if (m.split_kv_b) {  // the absorbed geometry, as llama.cpp's converter now writes it
+    w.kv_u32(a + ".attention.head_count_kv", 1);
+    w.kv_u32(a + ".attention.key_length", KVL + ROPE);
+    w.kv_u32(a + ".attention.value_length", KVL);
+    w.kv_u32(a + ".attention.key_length_mla", NOPE + ROPE);
+    w.kv_u32(a + ".attention.value_length_mla", VD);
+  } else {
+    w.kv_u32(a + ".attention.head_count_kv", NH);
+    w.kv_u32(a + ".attention.key_length", NOPE + ROPE);
+    w.kv_u32(a + ".attention.value_length", VD);
+  }
+  w.kv_u32(a + ".attention.q_lora_rank", QL);
+  w.kv_u32(a + ".attention.kv_lora_rank", KVL);
+  w.kv_u32(a + ".leading_dense_block_count", 1);
+  w.kv_u32(a + ".expert_count", NE);
+  w.kv_u32(a + ".expert_used_count", NU);
+  w.kv_u32(a + ".expert_shared_count", 1);
+  w.kv_u32(a + ".expert_feed_forward_length", EF);
+  if (m.sigmoid) {
+    w.kv_f32(a + ".expert_weights_scale", 2.5f);
+    w.kv_bool(a + ".expert_weights_norm", true);
+    w.kv_u32(a + ".expert_gating_func", 2);
+  }
+  w.kv_str(a + ".rope.scaling.type", "yarn");
+  w.kv_f32(a + ".rope.scaling.factor", 4.0f);
+  w.kv_u32(a + ".rope.scaling.original_context_length", 1024);
+  w.kv_f32(a + ".rope.scaling.yarn_log_multiplier", 0.1f);
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto V = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "deepseek-v3");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.bos_token_id", 256);
+  w.kv_u32("tokenizer.ggml.eos_token_id", 257);
+  w.kv_bool("tokenizer.ggml.add_bos_token", true);
+
+  Rng rng{m.seed};
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  // Q8_0 rounds the values; the split layout stores what the legacy one decodes to.
+  auto q8_values = [](const std::vector<float>& v) {
+    const std::vector<uint8_t> q = q8_0_bytes(v);
+    std::vector<float> o(v.size());
+    for (size_t b = 0; b < v.size() / 32; ++b) {
+      const uint8_t* blk = q.data() + b * 34;
+      const uint16_t h = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+      const uint32_t e = (h >> 10) & 0x1f, mant = h & 0x3ff;
+      const float d = e == 0 ? std::ldexp(static_cast<float>(mant), -24)
+                             : std::ldexp(static_cast<float>(mant | 0x400), static_cast<int>(e) - 25);
+      for (size_t i = 0; i < 32; ++i) o[b * 32 + i] = d * static_cast<float>(static_cast<int8_t>(blk[2 + i]));
+    }
+    return o;
+  };
+  w.tensor("token_embd.weight", 8, {H, V}, q8_0_bytes(rnd(H * V, 1.0f)));
+  w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  w.tensor("output.weight", 8, {H, V}, q8_0_bytes(rnd(H * V, 0.2f)));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "attn_q_a.weight", 8, {H, QL}, q8_0_bytes(rnd(H * QL, 0.15f)));
+    w.tensor(p + "attn_q_a_norm.weight", 0, {QL}, f32_bytes(ones(QL)));
+    w.tensor(p + "attn_q_b.weight", 8, {QL, NH * (NOPE + ROPE)}, q8_0_bytes(rnd(QL * NH * (NOPE + ROPE), 0.2f)));
+    w.tensor(p + "attn_kv_a_mqa.weight", 8, {H, KVL + ROPE}, q8_0_bytes(rnd(H * (KVL + ROPE), 0.15f)));
+    w.tensor(p + "attn_kv_a_norm.weight", 0, {KVL}, f32_bytes(ones(KVL)));
+    // attn_kv_b rows, per head: NOPE key rows then VD value rows, KVL wide.
+    const std::vector<float> kvb = rnd(NH * (NOPE + VD) * KVL, 0.2f);
+    if (m.split_kv_b) {
+      const std::vector<float> dq = q8_values(kvb);
+      std::vector<uint8_t> kb;
+      std::vector<float> vb;
+      for (uint64_t h = 0; h < NH; ++h) {
+        const uint64_t base = h * (NOPE + VD) * KVL;
+        for (uint64_t j = 0; j < KVL; ++j) {
+          for (uint64_t i = 0; i < NOPE; ++i) {
+            const uint16_t x = to_half(dq[base + i * KVL + j]);
+            kb.push_back(static_cast<uint8_t>(x & 0xff));
+            kb.push_back(static_cast<uint8_t>(x >> 8));
+          }
+        }
+        vb.insert(vb.end(), kvb.begin() + static_cast<std::ptrdiff_t>(base + NOPE * KVL),
+                  kvb.begin() + static_cast<std::ptrdiff_t>(base + (NOPE + VD) * KVL));
+      }
+      w.tensor(p + "attn_k_b.weight", 1, {NOPE, KVL, NH}, kb);
+      w.tensor(p + "attn_v_b.weight", 8, {KVL, VD, NH}, q8_0_bytes(vb));
+    } else {
+      w.tensor(p + "attn_kv_b.weight", 8, {KVL, NH * (NOPE + VD)}, q8_0_bytes(kvb));
+    }
+    w.tensor(p + "attn_output.weight", 8, {NH * VD, H}, q8_0_bytes(rnd(NH * VD * H, 0.15f)));
+    w.tensor(p + "ffn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    if (l == 0) {
+      w.tensor(p + "ffn_gate.weight", 8, {H, FFN}, q8_0_bytes(rnd(H * FFN, 0.12f)));
+      w.tensor(p + "ffn_up.weight", 8, {H, FFN}, q8_0_bytes(rnd(H * FFN, 0.12f)));
+      w.tensor(p + "ffn_down.weight", 8, {FFN, H}, q8_0_bytes(rnd(FFN * H, 0.08f)));
+      continue;
+    }
+    w.tensor(p + "ffn_gate_inp.weight", 0, {H, NE}, f32_bytes(rnd(H * NE, 0.5f)));
+    if (m.sigmoid) w.tensor(p + "exp_probs_b.bias", 0, {NE}, f32_bytes(rnd(NE, 0.3f)));
+    w.tensor(p + "ffn_gate_exps.weight", 8, {H, EF, NE}, q8_0_bytes(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_up_exps.weight", 8, {H, EF, NE}, q8_0_bytes(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_down_exps.weight", 8, {EF, H, NE}, q8_0_bytes(rnd(EF * H * NE, 0.08f)));
+    w.tensor(p + "ffn_gate_shexp.weight", 8, {H, EF}, q8_0_bytes(rnd(H * EF, 0.12f)));
+    w.tensor(p + "ffn_up_shexp.weight", 8, {H, EF}, q8_0_bytes(rnd(H * EF, 0.12f)));
+    w.tensor(p + "ffn_down_shexp.weight", 8, {EF, H}, q8_0_bytes(rnd(EF * H, 0.08f)));
+  }
+  return w.bytes();
+}
+
+// A tiny synthetic Qwen3-Next GGUF (arch qwen3next): 4 layers (3 Gated
+// DeltaNet, then 1 gated full attention), hidden 128, 4 query heads / 2 KV
+// heads of 64 (RoPE 16), DeltaNet heads of 32 (2 Q/K heads, 4 V heads, conv
+// kernel 4), 8 routed experts (2 used) of 64 plus a sigmoid-gated shared
+// expert of 64 in every layer. Q8_0 matrices, f32 vectors, the byte
+// vocabulary with ChatML. `split_qkv`: the newer attn_qkv + attn_gate
+// projection instead of ssm_in, holding the same values (same text).
+struct TinyQwen3NextSpec {
+  bool split_qkv = false;
+  bool f32_weights = false;  // every matrix f32 (comparisons without quantized activations)
+  uint32_t seed = 5;
+};
+
+inline std::vector<uint8_t> tiny_qwen3next_gguf(const TinyQwen3NextSpec& m = {}) {
+  constexpr uint64_t L = 4, H = 128, NH = 4, NKV = 2, HD = 64, ROPE = 16, SH = 32, NK = 2, NV = 4, CK = 4;
+  constexpr uint64_t NE = 8, NU = 2, EF = 64, SF = 64, REP = NV / NK, KD = SH * NK, VD = SH * NV, CC = 2 * KD + VD;
+  GgufWriter w;
+  const std::string a = "qwen3next";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-qwen3next-test");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_u32(a + ".feed_forward_length", 256);
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_u32(a + ".attention.head_count_kv", NKV);
+  w.kv_u32(a + ".attention.key_length", HD);
+  w.kv_u32(a + ".attention.value_length", HD);
+  w.kv_f32(a + ".rope.freq_base", 10000.0f);
+  w.kv_u32(a + ".rope.dimension_count", ROPE);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  w.kv_u32(a + ".expert_count", NE);
+  w.kv_u32(a + ".expert_used_count", NU);
+  w.kv_u32(a + ".expert_feed_forward_length", EF);
+  w.kv_u32(a + ".expert_shared_feed_forward_length", SF);
+  w.kv_u32(a + ".ssm.conv_kernel", CK);
+  w.kv_u32(a + ".ssm.state_size", SH);
+  w.kv_u32(a + ".ssm.group_count", NK);
+  w.kv_u32(a + ".ssm.time_step_rank", NV);
+  w.kv_u32(a + ".ssm.inner_size", VD);
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto V = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "qwen2");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(V - 1));
+  w.kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(V - 3));
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);
+  w.kv_str("tokenizer.chat_template",
+           "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
+           "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
+
+  Rng rng{m.seed};
+  const uint32_t mt = m.f32_weights ? 0 : 8;
+  auto mat = [&](const std::vector<float>& v) { return m.f32_weights ? f32_bytes(v) : q8_0_bytes(v); };
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("token_embd.weight", mt, {H, V}, mat(rnd(H * V, 1.0f)));
+  w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  w.tensor("output.weight", mt, {H, V}, mat(rnd(H * V, 0.2f)));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    if ((l + 1) % 4 != 0) {
+      // ssm_in rows, per K head: q (SH) | k (SH) | v (REP x SH) | z (REP x SH), each H wide.
+      const uint64_t gw = 2 * SH + 2 * REP * SH;
+      const std::vector<float> in = rnd(NK * gw * H, 0.15f);
+      if (m.split_qkv) {
+        std::vector<float> qkv, z;
+        auto rows = [&](std::vector<float>& dst, uint64_t g, uint64_t r0, uint64_t n) {
+          dst.insert(dst.end(), in.begin() + static_cast<std::ptrdiff_t>((g * gw + r0) * H),
+                     in.begin() + static_cast<std::ptrdiff_t>((g * gw + r0 + n) * H));
+        };
+        for (uint64_t g = 0; g < NK; ++g) rows(qkv, g, 0, SH);
+        for (uint64_t g = 0; g < NK; ++g) rows(qkv, g, SH, SH);
+        for (uint64_t g = 0; g < NK; ++g) rows(qkv, g, 2 * SH, REP * SH);
+        for (uint64_t g = 0; g < NK; ++g) rows(z, g, 2 * SH + REP * SH, REP * SH);
+        w.tensor(p + "attn_qkv.weight", mt, {H, CC}, mat(qkv));
+        w.tensor(p + "attn_gate.weight", mt, {H, VD}, mat(z));
+      } else {
+        w.tensor(p + "ssm_in.weight", mt, {H, NK * gw}, mat(in));
+      }
+      std::vector<float> conv = rnd(CC * CK, 0.5f), dt = rnd(NV, 0.5f), A(NV);
+      for (float& x : A) x = -std::exp(rng.next());
+      w.tensor(p + "ssm_conv1d.weight", 0, {CK, CC}, f32_bytes(conv));
+      w.tensor(p + "ssm_dt.bias", 0, {NV}, f32_bytes(dt));
+      w.tensor(p + "ssm_a", 0, {NV}, f32_bytes(A));
+      w.tensor(p + "ssm_ba.weight", mt, {H, 2 * NV}, mat(rnd(2 * NV * H, 0.3f)));
+      w.tensor(p + "ssm_norm.weight", 0, {SH}, f32_bytes(ones(SH)));
+      w.tensor(p + "ssm_out.weight", mt, {VD, H}, mat(rnd(VD * H, 0.15f)));
+    } else {
+      w.tensor(p + "attn_q.weight", mt, {H, 2 * NH * HD}, mat(rnd(2 * NH * HD * H, 0.15f)));
+      w.tensor(p + "attn_k.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_v.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_output.weight", mt, {NH * HD, H}, mat(rnd(NH * HD * H, 0.1f)));
+      w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+    }
+    w.tensor(p + "post_attention_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_gate_inp.weight", 0, {H, NE}, f32_bytes(rnd(H * NE, 0.5f)));
+    w.tensor(p + "ffn_gate_exps.weight", mt, {H, EF, NE}, mat(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_up_exps.weight", mt, {H, EF, NE}, mat(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_down_exps.weight", mt, {EF, H, NE}, mat(rnd(EF * H * NE, 0.08f)));
+    w.tensor(p + "ffn_gate_inp_shexp.weight", 0, {H}, f32_bytes(rnd(H, 0.3f)));
+    w.tensor(p + "ffn_gate_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
+    w.tensor(p + "ffn_up_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
+    w.tensor(p + "ffn_down_shexp.weight", mt, {SF, H}, mat(rnd(SF * H, 0.08f)));
+  }
+  return w.bytes();
+}
 
 // A unique suffix for per-test temporary directories (portable: no getpid).
 inline std::string unique_suffix() {

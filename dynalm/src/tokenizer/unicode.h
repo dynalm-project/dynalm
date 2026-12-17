@@ -24,6 +24,9 @@ void append_utf8(uint32_t cp, std::string& out);
 bool is_letter(uint32_t cp);
 bool is_number(uint32_t cp);
 bool is_whitespace(uint32_t cp);
+bool is_punctuation(uint32_t cp);  // \p{P}
+bool is_symbol(uint32_t cp);       // \p{S}
+bool is_mark(uint32_t cp);         // \p{M}
 // The case classes of the GPT-4o (o200k) pre-tokenizer regex:
 // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}].
 bool is_upper_class(uint32_t cp);

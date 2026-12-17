@@ -8,6 +8,12 @@
 #include "dynacore/tensor/fp16.h"
 
 namespace dynacore::quant {
+namespace {
+#include "iq_grids.inc"
+}  // namespace
+}  // namespace dynacore::quant
+
+namespace dynacore::quant {
 
 void dequantize_q4_0(const BlockQ4_0* x, float* y, int64_t nb) {
   for (int64_t i = 0; i < nb; ++i, y += kQK) {
@@ -241,6 +247,66 @@ void dequantize_iq4_xs(const BlockIQ4_XS* x, float* y, int64_t nb) {
       for (int j = 0; j < 16; ++j) {
         y[j] = dl * kIQ4Values[qs[j] & 0xF];
         y[j + 16] = dl * kIQ4Values[qs[j] >> 4];
+      }
+    }
+  }
+}
+
+void dequantize_iq2_xxs(const BlockIQ2_XXS* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(x[i].d);
+    for (int ib32 = 0; ib32 < kQK_K / 32; ++ib32) {
+      uint32_t aux[2];
+      std::memcpy(aux, x[i].qs + 4 * ib32, sizeof(aux));
+      const auto* idx = reinterpret_cast<const uint8_t*>(&aux[0]);
+      const float db = d * (0.5f + static_cast<float>(aux[1] >> 28)) * 0.25f;
+      for (int l = 0; l < 4; ++l, y += 8) {
+        const auto* grid = reinterpret_cast<const uint8_t*>(&k_iq2xxs_grid[idx[l]]);
+        const uint8_t signs = k_ksigns_iq2xs[(aux[1] >> (7 * l)) & 127];
+        for (int j = 0; j < 8; ++j) y[j] = db * grid[j] * ((signs & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+      }
+    }
+  }
+}
+
+void dequantize_iq3_s(const BlockIQ3_S* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(x[i].d);
+    const uint8_t* qs = x[i].qs;
+    const uint8_t* qh = x[i].qh;
+    const uint8_t* signs = x[i].signs;
+    for (int ib32 = 0; ib32 < kQK_K / 32; ib32 += 2) {
+      for (int half = 0; half < 2; ++half) {
+        const int s = x[i].scales[ib32 / 2];
+        const float db = d * static_cast<float>(1 + 2 * (half == 0 ? (s & 0xF) : (s >> 4)));
+        for (int l = 0; l < 4; ++l, y += 8) {
+          const auto* g1 = reinterpret_cast<const uint8_t*>(&k_iq3s_grid[qs[2 * l] | ((qh[half] << (8 - 2 * l)) & 256)]);
+          const auto* g2 = reinterpret_cast<const uint8_t*>(&k_iq3s_grid[qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256)]);
+          for (int j = 0; j < 4; ++j) {
+            y[j] = db * g1[j] * ((signs[l] & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            y[j + 4] = db * g2[j] * ((signs[l] & k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+          }
+        }
+        qs += 8;
+        signs += 4;
+      }
+      qh += 2;
+    }
+  }
+}
+
+void dequantize_iq1_s(const BlockIQ1_S* x, float* y, int64_t nb) {
+  constexpr float kDelta = 0.125f;  // GGML IQ1S_DELTA
+  for (int64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(x[i].d);
+    const uint8_t* qs = x[i].qs;
+    for (int ib = 0; ib < kQK_K / 32; ++ib, qs += 4) {
+      const uint16_t h = x[i].qh[ib];
+      const float dl = d * static_cast<float>(2 * ((h >> 12) & 7) + 1);
+      const float delta = (h & 0x8000) ? -kDelta : kDelta;
+      for (int l = 0; l < 4; ++l, y += 8) {
+        const auto* grid = reinterpret_cast<const int8_t*>(&k_iq1s_grid[qs[l] | (((h >> (3 * l)) & 7) << 8)]);
+        for (int j = 0; j < 8; ++j) y[j] = dl * (static_cast<float>(grid[j]) + delta);
       }
     }
   }

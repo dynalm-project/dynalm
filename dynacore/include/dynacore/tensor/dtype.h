@@ -40,6 +40,11 @@ enum class DType : uint8_t {
   // with 6-bit sub-block scales.
   kIQ4_NL,
   kIQ4_XS,
+  // Codebook formats (GGML iq2_xxs, iq3_s, iq1_s): 8 or 4 weights per grid
+  // entry with sign bits, per 256 with 4-bit (IQ2/IQ3) or 3-bit (IQ1) scales.
+  kIQ2_XXS,
+  kIQ3_S,
+  kIQ1_S,
   kCount,
 };
 

@@ -254,6 +254,9 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions opts) {
   return create_on(std::move(opts));
 }
 
+// Running sequences of a recurrent (DeltaNet) model: each keeps its own state.
+constexpr int32_t kRecurrentMaxRunning = 8;
+
 Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   request_full_speed_process();  // DD-052
   std::unique_ptr<Engine> e(new Engine());
@@ -287,20 +290,28 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   // (no prefault): they are read into the cache instead.
   int64_t resident_bytes = e->model_->weight_bytes;
   if (opts.expert_cache_bytes != 0) {
-    int64_t expert_bytes = 0;
+    int64_t expert_bytes = 0, layer_max = 0;
     for (int l = 0; l < c.num_layers; ++l) {
+      int64_t layer = 0;
       for (TensorRole r : {TensorRole::kFfnGateExperts, TensorRole::kFfnUpExperts, TensorRole::kFfnDownExperts}) {
-        if (const Tensor* t = e->model_->weights.find(r, l)) expert_bytes += t->view().span_bytes();
+        if (const Tensor* t = e->model_->weights.find(r, l)) layer += t->view().span_bytes();
       }
+      expert_bytes += layer;
+      layer_max = std::max(layer_max, layer);
     }
     if (expert_bytes == 0) return InvalidArgument("--experts-from-disk: this is not a mixture-of-experts model");
     const int64_t other = e->model_->weight_bytes - expert_bytes;
     if (opts.expert_cache_bytes < 0) {
-      // Auto: three quarters of RAM, minus the other weights and 2 GiB for
-      // the KV cache and scratch; ExpertCache::create reports a minimum
-      // above this.
-      const int64_t ram = memory_info().total_bytes;
-      opts.expert_cache_bytes = std::max<int64_t>(ram / 4 * 3 - other - (int64_t{2} << 30), int64_t{256} << 20);
+      // Auto: a third of RAM minus the other weights, at least two layers'
+      // experts (ExpertCache::create needs one). Fixed by RAM, not by what is
+      // free at load, so the size does not change from run to run. Larger
+      // caches push the rest of the system into swap: on a 24 GB M4 Pro,
+      // Qwen3-Next-80B ran 9.0-9.9 tok/s with 4 GB and 7.7-8.8 with 8 GB, and
+      // 5.8-8.3 with the earlier default (three quarters of RAM, 14.5 GB);
+      // Qwen3-30B-A3B ran faster with 8 GB than with 4 GB.
+      opts.expert_cache_bytes = std::max(memory_info().total_bytes / 3 - other, 2 * layer_max);
+      LOG_INFO("Expert cache: {} MiB (auto: a third of RAM minus the other weights; --expert-cache sets it)",
+               opts.expert_cache_bytes >> 20);
     }
     opts.expert_cache_bytes = std::min(opts.expert_cache_bytes, expert_bytes);
     // More draft rows mean more distinct experts to read: size drafts by
@@ -324,6 +335,13 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     opts.execution = opts.backend == DeviceKind::kCpu && dynacore::qmm::accelerated() && KernelPlan::defaults().qmm
                          ? ExecutionMode::kCompiled
                          : ExecutionMode::kReference;
+  }
+  // DeepSeek-V2/V3 attention and V3 routing read their inputs on the host
+  // between ops, which the recorder has no form for: they run op by op.
+  if (!segment_device && opts.execution == ExecutionMode::kCompiled &&
+      (c.mla.enabled() || c.moe.sigmoid_gating || c.delta_net.enabled() || c.attn_output_gate)) {
+    LOG_INFO("Execution: reference (MLA, DeepSeek-V3 routing and DeltaNet layers run op by op)");
+    opts.execution = ExecutionMode::kReference;
   }
   // Device defaults (explicit settings always win). Solo-prefill steps carry
   // no decode rows, so a larger GPU chunk cannot stall running streams; mixed
@@ -446,6 +464,28 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     KernelPlan base = KernelPlan::defaults();
     base.int8_decode_max_rows = int8_rows;
     e->transformer_->set_kernel_base(base);
+  }
+  // Gated DeltaNet models keep a recurrent state per sequence that cannot be
+  // shared between sequences, rolled back, or rebuilt from cached KV blocks:
+  // no prefix sharing, no speculative decoding, a bounded number of running
+  // sequences (each state: recurrent layers x v_heads x head_dim^2 floats).
+  if (c.delta_net.enabled()) {
+    if (!opts.draft_model_path.empty() || !opts.eagle_path.empty()) {
+      return Unsupported("speculative decoding with a recurrent (DeltaNet) model is not supported yet");
+    }
+    if (!opts.scheduler.prompt_cache_dir.empty()) {
+      return Unsupported("the prompt cache with a recurrent (DeltaNet) model is not supported yet");
+    }
+    if (opts.scheduler.spec_k > 0) LOG_INFO("Speculative decoding: off (recurrent layers cannot roll back)");
+    opts.scheduler.spec_k = 0;
+    opts.scheduler.enable_prefix_cache = false;
+    opts.scheduler.max_running = std::min(opts.scheduler.max_running, kRecurrentMaxRunning);
+    e->transformer_->set_recurrent_slots(opts.scheduler.max_running);
+    const DeltaNetConfig& d = c.delta_net;
+    const int64_t state_bytes = static_cast<int64_t>(std::count(d.recurrent.begin(), d.recurrent.end(), true)) *
+                                d.v_heads * d.head_dim * d.head_dim * 4;
+    LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; no prefix cache", opts.scheduler.max_running,
+             state_bytes >> 20);
   }
   if (!opts.draft_model_path.empty()) {
     // The draft: same device, same KV dtype, its own KV pool sized like the target's.

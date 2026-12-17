@@ -170,6 +170,8 @@ std::vector<std::byte> make_weight(DType t, int64_t n, int64_t k) {
         put(0, uni(1e-3f, 4e-3f));  // d
       } else if (t == DType::kIQ4_XS) {
         put(0, uni(1e-4f, 3e-4f));  // d (times a 6-bit sub-block scale - 32)
+      } else if (t == DType::kIQ2_XXS || t == DType::kIQ3_S || t == DType::kIQ1_S) {
+        put(0, uni(1e-4f, 3e-4f));  // d (times a sub-block scale and a grid value)
       }
     }
   }
@@ -178,8 +180,9 @@ std::vector<std::byte> make_weight(DType t, int64_t n, int64_t k) {
 
 void test_matmul(Env& e) {
   const int64_t k = 512, n = 96;
-  // IQ4_NL / IQ4_XS: DynaCore's dequantization against ggml's own kernels.
-  for (DType t : {DType::kF32, DType::kF16, DType::kQ8_0, DType::kQ4_K, DType::kQ6_K, DType::kIQ4_NL, DType::kIQ4_XS}) {
+  // IQ4_NL / IQ4_XS / IQ2_XXS / IQ3_S / IQ1_S: DynaCore's dequantization against ggml's own kernels.
+  for (DType t : {DType::kF32, DType::kF16, DType::kQ8_0, DType::kQ4_K, DType::kQ6_K, DType::kIQ4_NL, DType::kIQ4_XS,
+                  DType::kIQ2_XXS, DType::kIQ3_S, DType::kIQ1_S}) {
     auto [wc, wg] = e.weight(t, make_weight(t, n, k), n, k);
     auto bias = randv(static_cast<size_t>(n));
     std::vector<std::byte> bb(bias.size() * 4);
@@ -213,7 +216,7 @@ void test_matmul(Env& e) {
   constexpr bool kRepackBuilt = false;
 #endif
   if (e.gpu->device().type == DeviceType::kCpu) CHECK((e.gpu->prepack_stats().tensors > 0) == kRepackBuilt);
-  std::printf("  matmul: f32 f16 q8_0 q4_K q6_K iq4_nl iq4_xs, M 1/5/33, strided x, bias; again prepacked (%lld repacked)\n",
+  std::printf("  matmul: f32 f16 q8_0 q4_K q6_K iq4_nl iq4_xs iq2_xxs iq3_s iq1_s, M 1/5/33, strided x, bias; again prepacked (%lld repacked)\n",
               static_cast<long long>(e.gpu->prepack_stats().tensors));
 }
 
@@ -265,13 +268,17 @@ void test_rope(Env& e) {
   for (float& f : factors) f = uni(1.0f, 4.0f);
   // attn: LongRoPE's attention factor (Phi-3/4) scales the rotated dims only.
   struct Case { RopeStyle style; int32_t dim; RopeScaling sc; bool freq; float attn; };
+  // YaRN (DeepSeek: interleaved, partial dims): ggml's rope_yarn on both sides.
+  const float yarn_mscale = 1.0f + 0.1f * std::log(4.0f);
   for (const Case cs : {Case{RopeStyle::kHalfSplit, 64, RopeScaling::kNone, false, 1.0f},
                         Case{RopeStyle::kInterleaved, 64, RopeScaling::kNone, false, 1.0f},
                         Case{RopeStyle::kHalfSplit, 32, RopeScaling::kNone, true, 1.0f},
                         Case{RopeStyle::kHalfSplit, 64, RopeScaling::kLinear, false, 1.0f},
                         Case{RopeStyle::kHalfSplit, 48, RopeScaling::kNone, true, 1.0f},
                         Case{RopeStyle::kHalfSplit, 64, RopeScaling::kNone, false, 1.19f},
-                        Case{RopeStyle::kHalfSplit, 48, RopeScaling::kNone, true, 1.19f}}) {
+                        Case{RopeStyle::kHalfSplit, 48, RopeScaling::kNone, true, 1.19f},
+                        Case{RopeStyle::kInterleaved, 32, RopeScaling::kYarn, false, 1.0f / yarn_mscale},
+                        Case{RopeStyle::kHalfSplit, 64, RopeScaling::kYarn, false, 1.0f}}) {
     RopeConfig rc;
     rc.style = cs.style;
     rc.dim = cs.dim;
@@ -279,6 +286,7 @@ void test_rope(Env& e) {
     rc.scaling = cs.sc;
     rc.scaling_factor = 4.0f;
     rc.attn_factor = cs.attn;
+    rc.original_context = 4096;
     auto x = randv(static_cast<size_t>(m * heads * hd));
     auto [xc, xg] = e.act(m, heads * hd, &x);
     e.cpu.rope(xc, heads, hd, pos, rc, cs.freq ? factors.data() : nullptr);
@@ -289,11 +297,12 @@ void test_rope(Env& e) {
     for (int32_t h = 0; h < heads; ++h) {
       for (int32_t d = 0; d < hd; ++d) {
         const size_t i = static_cast<size_t>(h * hd + d);
-        CHECK(std::fabs(yc[i] - x[i] * (d < cs.dim ? cs.attn : 1.0f)) <= 1e-6f * (1.0f + std::fabs(x[i])));
+        const float sc = cs.attn * (cs.sc == RopeScaling::kYarn ? yarn_mscale : 1.0f);
+        CHECK(std::fabs(yc[i] - x[i] * (d < cs.dim ? sc : 1.0f)) <= 1e-6f * (1.0f + std::fabs(x[i])));
       }
     }
   }
-  std::printf("  rope: half-split, interleaved, partial dims + frequency factors, linear scaling, attention factor\n");
+  std::printf("  rope: half-split, interleaved, partial dims + frequency factors, linear scaling, YaRN, attention factor\n");
 }
 
 void test_embedding_gather(Env& e) {
@@ -307,6 +316,19 @@ void test_embedding_gather(Env& e) {
     e.rec->embedding(tg, ids, yg);
     expect_close("embedding", host_rows(yc), e.download(yg), 1e-6);
   }
+  // Codebook formats: ggml-cpu's get_rows dequantizes with ggml's own
+  // reference code, so the rows must match DynaCore's bit for bit.
+  if (std::string_view(e.gpu->name()).find("CPU") != std::string_view::npos ||
+      std::string_view(e.gpu->name()).find("cpu") != std::string_view::npos) {
+    for (DType t : {DType::kIQ2_XXS, DType::kIQ3_S, DType::kIQ1_S}) {
+      auto [tc, tg] = e.weight(t, make_weight(t, vocab, 512), vocab, 512);
+      std::vector<int32_t> ids = {3, 0, 49, 3, 17};
+      auto [yc, yg] = e.act(static_cast<int64_t>(ids.size()), 512);
+      e.cpu.embedding(tc, ids, yc);
+      e.rec->embedding(tg, ids, yg);
+      expect_close("embedding (codebook)", host_rows(yc), e.download(yg), 0);
+    }
+  }
   auto src = randv(8 * 32);
   auto [sc, sg] = e.act(8, 32, &src);
   auto [dc, dg] = e.act(3, 32);
@@ -314,7 +336,7 @@ void test_embedding_gather(Env& e) {
   e.cpu.gather_rows(sc, rows, dc);
   e.rec->gather_rows(sg, rows, dg);
   expect_close("gather_rows", host_rows(dc), e.download(dg), 0);
-  std::printf("  embedding (f16 q8_0 q6_K tables), gather_rows\n");
+  std::printf("  embedding (f16 q8_0 q6_K tables; iq2_xxs iq3_s iq1_s on ggml-cpu), gather_rows\n");
 }
 
 // Paged KV: three sequences with scattered physical blocks; a prefill-like

@@ -35,6 +35,45 @@ struct MoeConfig {
   // set, renormalize the kept weights to sum to 1 (Mixtral, Qwen3-MoE,
   // Granite-MoE) — Qwen2-MoE keeps the raw softmax weights.
   bool normalize_topk = true;
+  // DeepSeek-V3: sigmoid scores instead of softmax; the experts are picked by
+  // score + a per-expert bias (exp_probs_b), weighted by the unbiased score.
+  bool sigmoid_gating = false;
+  float weights_scale = 1.0f;  // routed weights times this (routed_scaling_factor)
+  int32_t dense_layers = 0;    // the first layers have a dense FFN (leading_dense_block_count)
+};
+
+// Multi-head latent attention (DeepSeek-V2/V3, Kimi). K and V come from a
+// compressed latent of kv_lora_rank values per token plus one shared RoPE key
+// of qk_rope_dim. DynaLM runs the absorbed form: the KV cache holds the latent
+// and the RoPE key (num_kv_heads = 1, head_dim = qk_rope_dim + kv_lora_rank,
+// head_dim_v = kv_lora_rank), each head's Q no-RoPE part is multiplied by its
+// K up-projection before attention and its output by its V up-projection after.
+struct MlaConfig {
+  int32_t q_lora_rank = 0;   // 0: Q is one projection (V2-Lite)
+  int32_t kv_lora_rank = 0;  // 0: not MLA
+  int32_t qk_nope_dim = 0;   // per-head Q/K dims without RoPE
+  int32_t qk_rope_dim = 0;   // per-head Q/K dims with RoPE (shared K)
+  int32_t v_head_dim = 0;    // per-head V dims after the up-projection
+  float yarn_log_mul = 0.0f; // rope.scaling.yarn_log_multiplier (llama.cpp's convention, already / 0.1)
+  bool enabled() const { return kv_lora_rank > 0; }
+};
+
+// Gated DeltaNet linear attention (Qwen3-Next). A recurrent layer keeps, per
+// sequence, the last conv_kernel - 1 inputs of a causal depthwise convolution
+// over [Q | K | V] and one [head_dim x head_dim] state per V head, updated
+// token by token (the delta rule); it has no KV cache rows. V head h reads
+// K/Q head h / (v_heads / k_heads).
+struct DeltaNetConfig {
+  int32_t conv_kernel = 0;  // ssm.conv_kernel; 0 = no recurrent layers
+  int32_t head_dim = 0;     // ssm.state_size: per-head Q, K and V dims
+  int32_t k_heads = 0;      // ssm.group_count
+  int32_t v_heads = 0;      // ssm.time_step_rank
+  std::vector<bool> recurrent;  // per layer: DeltaNet (else full attention)
+  bool enabled() const { return conv_kernel > 0; }
+  bool is_recurrent(int layer) const { return enabled() && recurrent[static_cast<size_t>(layer)]; }
+  int64_t key_dim() const { return static_cast<int64_t>(head_dim) * k_heads; }
+  int64_t value_dim() const { return static_cast<int64_t>(head_dim) * v_heads; }
+  int64_t conv_channels() const { return 2 * key_dim() + value_dim(); }
 };
 
 // Precision is tracked per concept, never conflated. Weight dtypes are per
@@ -79,6 +118,9 @@ struct ModelConfig {
   bool post_attn_norm = false;    // Gemma2/3 sandwich norms
   bool post_ffn_norm = false;
   bool tied_embeddings = false;   // lm_head shares token embedding
+  // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
+  // output is multiplied by sigmoid(gate) before the output projection.
+  bool attn_output_gate = false;
 
   float embedding_scale = 1.0f;       // Gemma: sqrt(hidden_size); Granite: embedding_multiplier
   float residual_scale = 1.0f;        // Granite: each block's output is scaled before the residual add
@@ -94,6 +136,8 @@ struct ModelConfig {
   std::vector<bool> sliding_layers;
 
   MoeConfig moe;
+  MlaConfig mla;
+  DeltaNetConfig delta_net;
 
   int32_t gqa_group() const { return num_kv_heads > 0 ? num_heads / num_kv_heads : 0; }
   const RopeConfig& layer_rope(int layer) const {
@@ -106,6 +150,9 @@ struct ModelConfig {
 
   // Bytes of K+V per token across all layers at the given KV dtype.
   int64_t kv_bytes_per_token(DType kv) const;
+  // Layers with a KV cache: all but the recurrent (DeltaNet) ones. The KV
+  // pool holds only these; layer l's KV index counts them up to l.
+  int32_t kv_layers() const;
 
   // Structural consistency (positive sizes, head divisibility, rope dim fits).
   Status validate() const;

@@ -107,13 +107,15 @@ std::string_view chat_format_name(ChatFormat f) {
     case ChatFormat::kDeepSeek2: return "deepseek2";
     case ChatFormat::kGranite: return "granite";
     case ChatFormat::kDeepSeekCoder: return "deepseek-coder";
+    case ChatFormat::kDeepSeekChat: return "deepseek-chat";
   }
   return "?";
 }
 
 Result<ChatFormat> parse_chat_format(std::string_view name) {
   for (ChatFormat f : {ChatFormat::kChatMl, ChatFormat::kLlama3, ChatFormat::kLlama2, ChatFormat::kMistral,
-                       ChatFormat::kGemma, ChatFormat::kPhi3, ChatFormat::kPhi4, ChatFormat::kDeepSeek2, ChatFormat::kGranite, ChatFormat::kDeepSeekCoder}) {
+                       ChatFormat::kGemma, ChatFormat::kPhi3, ChatFormat::kPhi4, ChatFormat::kDeepSeek2, ChatFormat::kGranite, ChatFormat::kDeepSeekCoder,
+                       ChatFormat::kDeepSeekChat}) {
     if (chat_format_name(f) == name) return f;
   }
   return InvalidArgument("unknown chat template '" + std::string(name) + "'");
@@ -133,6 +135,9 @@ Result<ChatTemplate> ChatTemplate::from_jinja(std::string_view j) {
   if (contains(j, "<｜User｜>")) return ChatTemplate(ChatFormat::kDeepSeek2);
   if (contains(j, "<<SYS>>")) return ChatTemplate(ChatFormat::kLlama2);
   if (contains(j, "[INST]")) return ChatTemplate(ChatFormat::kMistral);
+  if (contains(j, "'User: ' + message['content']") && contains(j, "'Assistant:'")) {
+    return ChatTemplate(ChatFormat::kDeepSeekChat);
+  }
   if (contains(j, "### Instruction:") && contains(j, "### Response:")) {
     return ChatTemplate(ChatFormat::kDeepSeekCoder, deepseek_coder_default_system(j));
   }
@@ -254,6 +259,21 @@ Result<std::string> ChatTemplate::apply(std::span<const ChatMessage> msgs, bool 
         }
       }
       if (gen) out += "### Response:";
+      break;
+
+    case ChatFormat::kDeepSeekChat:
+      // As the template (and llama.cpp's deepseek2 format): turns in order,
+      // a system message as plain text.
+      for (const ChatMessage& m : msgs) {
+        if (m.role == "user") {
+          out += "User: " + m.content + "\n\n";
+        } else if (m.role == "assistant") {
+          out += "Assistant: " + m.content + "<｜end▁of▁sentence｜>";
+        } else {
+          out += m.content + "\n\n";
+        }
+      }
+      if (gen) out += "Assistant:";
       break;
 
     case ChatFormat::kDeepSeek2:

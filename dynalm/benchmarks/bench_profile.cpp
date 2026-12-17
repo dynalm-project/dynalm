@@ -2,6 +2,8 @@
 // prefill and for single-token decode steps at ~300 tokens of context.
 //
 // Usage: bench_profile <model.gguf> [threads]
+//   BENCH_INT8_ROWS=n: native CPU int8 activation row limit (default: the plan's)
+//   BENCH_EXPERT_CACHE_MB=n: MoE experts read from the file into an n MiB cache
 
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +47,16 @@ int main(int argc, char** argv) {
   auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 1024), be);
   auto tf = Transformer::create(c, (*m)->weights, be, 256);
   if (!kv.ok() || !tf.ok()) return 1;
+  if (const char* v = std::getenv("BENCH_INT8_ROWS"); v != nullptr && *v != '\0') {
+    KernelPlan base = KernelPlan::defaults();
+    base.int8_decode_max_rows = static_cast<int32_t>(std::atol(v));
+    (*tf)->set_kernel_base(base);
+  }
+  if (const char* v = std::getenv("BENCH_EXPERT_CACHE_MB"); v != nullptr && *v != '\0') {
+    ExpertCache::Options eo;
+    eo.budget_bytes = static_cast<int64_t>(std::atoll(v)) << 20;
+    if (Status s = (*tf)->enable_expert_cache(eo); !s.ok()) return std::fprintf(stderr, "%s\n", s.to_string().c_str()), 1;
+  }
   std::printf("model: %s  threads %d  backend %s\n\n", argv[1], threads, std::string(be.name()).c_str());
 
   KvBlockTable seq(**kv);

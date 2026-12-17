@@ -70,6 +70,9 @@ inline bool to_ggml_type(DType t, ggml_type& out) {
     case DType::kQ6_K: out = GGML_TYPE_Q6_K; return true;
     case DType::kIQ4_NL: out = GGML_TYPE_IQ4_NL; return true;
     case DType::kIQ4_XS: out = GGML_TYPE_IQ4_XS; return true;
+    case DType::kIQ2_XXS: out = GGML_TYPE_IQ2_XXS; return true;
+    case DType::kIQ3_S: out = GGML_TYPE_IQ3_S; return true;
+    case DType::kIQ1_S: out = GGML_TYPE_IQ1_S; return true;
     default: return false;
   }
 }

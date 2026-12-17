@@ -42,6 +42,9 @@ constexpr std::array<DTypeInfo, static_cast<size_t>(DType::kCount)> kInfo = {{
     {"q8_K", kQK_K, 292, true, false},
     {"iq4_nl", kQK, 18, true, false},
     {"iq4_xs", kQK_K, 136, true, false},
+    {"iq2_xxs", kQK_K, 66, true, false},
+    {"iq3_s", kQK_K, 110, true, false},
+    {"iq1_s", kQK_K, 50, true, false},
 }};
 
 }  // namespace

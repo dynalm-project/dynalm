@@ -110,8 +110,9 @@ Status ModelArchitecture::validate(const ModelConfig& config, const TensorRegist
 }
 
 std::span<const ModelArchitecture* const> registered_architectures() {
-  static const std::array<const ModelArchitecture*, 4> kAll = {&llama_architecture(), &qwen_architecture(),
-                                                                &gemma_architecture(), &phi_architecture()};
+  static const std::array<const ModelArchitecture*, 6> kAll = {&llama_architecture(), &qwen_architecture(),
+                                                                &gemma_architecture(), &phi_architecture(),
+                                                                &deepseek_architecture(), &qwen3next_architecture()};
   return kAll;
 }
 

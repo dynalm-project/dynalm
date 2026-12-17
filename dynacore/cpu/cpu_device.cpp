@@ -1237,6 +1237,25 @@ void CpuDevice::rope(const TensorView& x, int32_t num_heads, int32_t head_dim, s
     if (freq_factors) f /= freq_factors[i];
     inv_freq[static_cast<size_t>(i)] = f;
   }
+  float mscale = rope.attn_factor;
+  // YaRN (ggml's rope_yarn, ext_factor 1): each dim mixes the interpolated
+  // angle (theta / factor) and the original by a ramp over the correction
+  // dims, i.e. a per-dim frequency; cos and sin scale by 1 + 0.1 ln(factor).
+  if (rope.scaling == RopeScaling::kYarn && rope.scaling_factor > 1.0f && rope.original_context > 0) {
+    const auto corr_dim = [&](float beta) {
+      return static_cast<float>(rot) *
+             std::log(static_cast<float>(rope.original_context) / (beta * 2.0f * 3.14159265358979f)) /
+             (2.0f * std::log(rope.freq_base));
+    };
+    const float lo = std::max(0.0f, std::floor(corr_dim(rope.yarn_beta_fast)));
+    const float hi = std::min(static_cast<float>(rot - 1), std::ceil(corr_dim(rope.yarn_beta_slow)));
+    for (int32_t i = 0; i < half; ++i) {
+      const float y = (static_cast<float>(i) - lo) / std::max(0.001f, hi - lo);
+      const float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
+      inv_freq[static_cast<size_t>(i)] *= (1.0f - ramp) / rope.scaling_factor + ramp;
+    }
+    mscale *= 1.0f + 0.1f * std::log(rope.scaling_factor);
+  }
   const float pos_scale = rope.scaling == RopeScaling::kLinear ? 1.0f / rope.scaling_factor : 1.0f;
   const bool interleaved = rope.style == RopeStyle::kInterleaved;
   const float* freqs = inv_freq.data();
@@ -1247,7 +1266,7 @@ void CpuDevice::rope(const TensorView& x, int32_t num_heads, int32_t head_dim, s
       const float p = static_cast<float>(positions[r]) * pos_scale;
       for (int32_t i = 0; i < half; ++i) {
         const float theta = p * freqs[i];
-        const float c = std::cos(theta) * rope.attn_factor, s = std::sin(theta) * rope.attn_factor;
+        const float c = std::cos(theta) * mscale, s = std::sin(theta) * mscale;
         for (int32_t h = 0; h < num_heads; ++h) {
           float* hx = xr + static_cast<int64_t>(h) * head_dim;
           const int32_t a = interleaved ? 2 * i : i;

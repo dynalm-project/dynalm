@@ -1055,6 +1055,17 @@ void test_chat_templates() {
   const std::vector<ChatMessage> with_sys = {{"system", "Be brief."}, {"user", "x"}};
   CHECK(*t->apply(with_sys, true) == "Be brief.### Instruction:\nx\n### Response:");
 
+  // DeepSeek-V2 (Lite) Chat: plain "User:" / "Assistant:" turns.
+  auto dsv2 = ChatTemplate::from_jinja(
+      "{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{{ bos_token }}"
+      "{% for message in messages %}{% if message['role'] == 'user' %}{{ 'User: ' + message['content'] + '\\n\\n' }}"
+      "{% elif message['role'] == 'assistant' %}{{ 'Assistant: ' + message['content'] + eos_token }}"
+      "{% elif message['role'] == 'system' %}{{ message['content'] + '\\n\\n' }}{% endif %}{% endfor %}"
+      "{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}");
+  CHECK(dsv2.ok() && dsv2->format() == ChatFormat::kDeepSeekChat);
+  CHECK(*dsv2->apply(msgs, true) == "User: hi\n\nAssistant: hello<｜end▁of▁sentence｜>User: sum\n\nAssistant:");
+  CHECK(*dsv2->apply(with_sys, false) == "Be brief.\n\nUser: x\n\n");
+
   // Phi-4-mini: the tag is built from the role, no newlines.
   auto phi4 = ChatTemplate::from_jinja(
       "{% for message in messages %}{% if message['role'] == 'system' and 'tools' in message %}"
@@ -1102,6 +1113,106 @@ void test_fused_qkv(const std::filesystem::path& dir, DeviceKind dev) {
   }
 }
 
+// DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
+// experts; V3: sigmoid routing with a selection bias): the tiny model runs on
+// the CPU, the legacy attn_kv_b layout gives the same text as attn_k_b /
+// attn_v_b holding the same values, and graph devices refuse it (MLA runs on
+// DynaLM's CPU kernels only).
+void test_deepseek(const std::filesystem::path& dir) {
+  auto write = [&](const char* name, bool sigmoid, bool split) {
+    test::TinyDeepSeekSpec spec;
+    spec.sigmoid = sigmoid;
+    spec.split_kv_b = split;
+    const std::string path = (dir / name).string();
+    CHECK(test::write_file(path, test::tiny_deepseek_gguf(spec)));
+    return path;
+  };
+  const std::string v3 = write("tiny-ds-v3.gguf", true, false), v3_split = write("tiny-ds-v3-split.gguf", true, true),
+                    v2 = write("tiny-ds-v2.gguf", false, false);
+  auto open = [&](const std::string& path, DeviceKind dev) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = dev;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    return Engine::create(o);
+  };
+  auto a = open(v3, DeviceKind::kCpu), b = open(v3_split, DeviceKind::kCpu), c = open(v2, DeviceKind::kCpu);
+  for (auto* e : {&a, &b, &c}) {
+    if (!e->ok()) std::fprintf(stderr, "deepseek: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  for (const char* p : {"alpha beta", "the quick brown fox jumps over"}) {
+    const Out x = gen(**a, p, 16), y = gen(**b, p, 16), z = gen(**c, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && x.text == y.text);
+    CHECK(z.finish == StreamFinish::kLength && z.text != x.text);  // softmax routing: another model
+  }
+  if (ggml_cpu_usable()) {
+    auto g = open(v3, DeviceKind::kGgmlCpu);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
+// Qwen3-Next (Gated DeltaNet + gated attention + MoE): the tiny model runs on
+// the CPU; ssm_in and attn_qkv + attn_gate holding the same values give the
+// same text; a prompt prefilled in small chunks (the recurrent state carried
+// across steps) gives the same text as one pass; a second request on the same
+// engine (state started again) repeats the first; graph devices refuse it.
+void test_qwen3next(const std::filesystem::path& dir) {
+  auto write = [&](const char* name, bool split) {
+    test::TinyQwen3NextSpec spec;
+    spec.split_qkv = split;
+    const std::string path = (dir / name).string();
+    CHECK(test::write_file(path, test::tiny_qwen3next_gguf(spec)));
+    return path;
+  };
+  const std::string legacy = write("tiny-q3n.gguf", false), split = write("tiny-q3n-split.gguf", true);
+  auto open = [&](const std::string& path, DeviceKind dev, int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = dev;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(legacy, DeviceKind::kCpu, 0), b = open(split, DeviceKind::kCpu, 0);
+  auto small = open(legacy, DeviceKind::kCpu, 16);
+  for (auto* e : {&a, &b, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "qwen3next: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), y = gen(**b, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && x.text == y.text);
+    CHECK(z.text == x.text);
+    CHECK(again.text == x.text);
+  }
+  // Concurrent requests (each with its own recurrent state) == alone, and more
+  // requests than recurrent states (the rest wait for a free one).
+  test_basic_and_isolation(**a, "qwen3next");
+  std::vector<std::shared_ptr<RequestStream>> streams;
+  for (int i = 0; i < 11; ++i) {
+    auto st = (*a)->generate_text("request " + std::to_string(i % 3), false, greedy(8));
+    CHECK(st.ok());
+    streams.push_back(*st);
+  }
+  std::vector<std::string> texts;
+  for (auto& st : streams) {
+    const Out o = drain(st);
+    CHECK(o.finish == StreamFinish::kLength);
+    texts.push_back(o.text);
+  }
+  for (size_t i = 3; i < texts.size(); ++i) CHECK(texts[i] == texts[i % 3]);
+  if (ggml_cpu_usable()) {
+    auto g = open(legacy, DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -1121,6 +1232,33 @@ void test_gpt4o_pretokenizer() {
   CHECK(split("e\xCC\x81t\xC3\xA9") == (V{"e\xCC\x81t\xC3\xA9"}));      // combining mark stays in the word
   CHECK(split("\xCE\x91\xCE\x92\xCE\xB3 x") == (V{"\xCE\x91\xCE\x92\xCE\xB3", " x"}));  // Greek AB + gamma
   CHECK(split("a  \n b") == (V{"a", "  \n", " b"}));
+}
+
+// DeepSeek pre-tokenizers (llama.cpp's regex sequences); cases worked out
+// from the regexes. On real vocabularies they match llama-tokenize on all of
+// wikitext-2 test (V2-Lite and V3).
+void test_deepseek_pretokenizers() {
+  auto split = [](PreTokenizer k, std::string_view text) {
+    std::vector<std::string_view> w;
+    pretokenize(k, text, w);
+    return std::vector<std::string>(w.begin(), w.end());
+  };
+  using V = std::vector<std::string>;
+  const auto v3 = PreTokenizer::kDeepSeek3, llm = PreTokenizer::kDeepSeekLlm;
+  CHECK(pretokenizer_from_name("deepseek-v3").ok() && *pretokenizer_from_name("deepseek-v3") == v3);
+  CHECK(pretokenizer_from_name("deepseek-llm").ok() && *pretokenizer_from_name("deepseek-llm") == llm);
+  CHECK(split(v3, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(v3, "12345") == (V{"123", "45"}));                    // \p{N}{1,3} first
+  CHECK(split(v3, "x.\n\ny") == (V{"x", ".\n\n", "y"}));
+  CHECK(split(v3, "\xE4\xB8\xAD\xE6\x96\x87\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88 abc") ==
+        (V{"\xE4\xB8\xAD\xE6\x96\x87\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88", " abc"}));  // kanji + katakana run
+  CHECK(split(v3, "a/b") == (V{"a", "/b"}));
+  CHECK(split(v3, "  hi") == (V{" ", " hi"}));
+  CHECK(split(llm, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(llm, "12345") == (V{"12345"}));                       // \p{N}+
+  CHECK(split(llm, "a\nb") == (V{"a", "\n", "b"}));
+  CHECK(split(llm, "x, y") == (V{"x", ",", " y"}));
+  CHECK(split(llm, "end  ") == (V{"end", "  "}));                   // \s+$
 }
 
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
@@ -2119,6 +2257,7 @@ int main() {
   test_autotune(dir);
   test_chat_templates();
   test_gpt4o_pretokenizer();
+  test_deepseek_pretokenizers();
   test_bos_default(dir);
   test_doctor(dir);
   test_tokenizer_support(dir);
@@ -2160,6 +2299,10 @@ int main() {
     CHECK(test::write_file(other_path, test::tiny_model_gguf(other)));
     test_speculative_batch(DeviceKind::kCpu, /*exact=*/true, other_path);
     std::printf("  speculative decoding with a draft model (BatchDrafter): same text, matching and unrelated drafts\n");
+    test_deepseek(dir);
+    std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
+    test_qwen3next(dir);
+    std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);

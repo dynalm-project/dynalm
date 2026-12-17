@@ -2,6 +2,52 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+DynaLM Studio, a web page in `dynalm serve` to chat with the model and watch the server; DeepSeek-V2
+and V3 and Qwen3-Next models on the CPU, with Qwen3-Next-80B running on a 24 GB Mac. All three are
+in development.
+
+### Added
+- DynaLM Studio (in development): `dynalm serve` shows a web page at `/studio` to chat with the
+  model, watch the server live (generation speed, memory, requests, latency, KV cache, expert
+  cache), see the local and downloadable models, run a speed test with a fixed workload, and
+  connect apps. Built into the binary with the dynalm.in theme; works offline. `GET /v1/status`
+  returns the live state as JSON and `GET /v1/studio/models` the model lists. `--disable-studio`
+  turns them off.
+- DeepSeek-V2, V2-Lite and V3 models (GGUF architecture `deepseek2`): multi-head latent
+  attention (MLA), leading dense layers, and DeepSeek-V3's sigmoid routing with selection bias.
+  CPU only. Group-limited routing (`expert_group_count` > 1) is refused at load.
+- Qwen3-Next (`qwen3next`), for example Qwen3-Next-80B-A3B: Gated DeltaNet layers with a
+  recurrent state per sequence, and gated attention. CPU only, at most 8 running sequences, no
+  prefix cache, prompt cache or speculative decoding. With `--experts-from-disk` the 80B model
+  (48 GB as Q4_K_M) runs on a 24 GB Apple M4 Pro with a 4 GB expert cache (5.6 GB peak memory).
+- IQ1_S, IQ2_XXS and IQ3_S weights (the formats of DeepSeek-V3's 1.6-bit GGUFs), checked bit for
+  bit against ggml.
+- YaRN RoPE on the CPU and on ggml devices (used by DeepSeek models).
+- DeepSeek pre-tokenizers (`deepseek-llm`, `deepseek-v3`): token ids identical to llama.cpp's on
+  wikitext-2.
+- The DeepSeek-V2 Chat template (`User:` / `Assistant:`).
+
+### Changed
+- `--experts-from-disk` without `--expert-cache`: the expert cache is a third of RAM minus the other
+  weights (was three quarters of RAM minus the other weights and 2 GiB). Larger caches pushed the
+  rest of the system into swap: on a 24 GB Apple M4 Pro, Qwen3-Next-80B ran 9.0-9.9 tokens/s with a
+  4 GB cache and 5.8-8.3 with the earlier default (14.5 GB).
+- `dynalm run -p` without `-n` answers until the model stops or the context is full (it stopped
+  at 128 tokens). Interactive chat keeps 2048 tokens per reply.
+- Mixture-of-experts down projections use int16 activations, as dense ones do (they ran on the
+  fp32 kernels). Qwen3-Next-80B with experts from disk: decode step 72-76 ms -> 63-67 ms.
+
+### Fixed
+- Models with DeltaNet layers reserved KV cache memory for every layer; only attention layers get
+  it now (Qwen3-Next-80B, 4096 tokens: 384 MiB -> 96 MiB).
+
+### Tests
+- Tiny synthetic `deepseek2` and `qwen3next` models compared with llama.cpp b11695; the f32
+  `qwen3next` model matches it exactly (100% top-1, KL 0 on wikitext).
+- `bench_ppl`: `BENCH_EXPERT_CACHE_MB` scores mixture-of-experts models larger than RAM.
+
 ## [0.6.0] - 2026-11-04
 
 Faster CPU generation on x86-64: new AVX2 kernels, and speculative decoding with EAGLE-3 draft

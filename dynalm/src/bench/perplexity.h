@@ -33,6 +33,7 @@ struct PerplexityOptions {
   int32_t ubatch = 0;      // score each chunk in batches of n tokens (llama-perplexity -ub n); 0 = ctx
   bool fresh_kv = true;    // a new KV pool per chunk, as llama-perplexity clears its cache
   int32_t int8_rows = -1;  // native CPU int8 activation row limit; -1 = the plan's default
+  int64_t expert_cache_bytes = 0;  // > 0: MoE experts read from the file into a cache this size (native)
   std::string kld_ref;     // llama-perplexity --kl-divergence-base file to compare with
   std::string kld_base;    // write DynaLM's log-probabilities in that format
   std::FILE* log = nullptr;  // progress and results, bench_ppl's format; nullptr = silent

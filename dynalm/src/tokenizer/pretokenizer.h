@@ -26,7 +26,7 @@
 
 namespace dynalm {
 
-enum class PreTokenizer { kGpt2, kLlama3, kQwen2, kStarCoder, kGpt4o };
+enum class PreTokenizer { kGpt2, kLlama3, kQwen2, kStarCoder, kGpt4o, kDeepSeekLlm, kDeepSeek3 };
 
 // Maps a GGUF `tokenizer.ggml.pre` id (e.g. "llama-bpe", "qwen2", "smollm").
 // Unknown ids are an error: silently using the wrong split changes token IDs.

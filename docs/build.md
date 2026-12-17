@@ -102,8 +102,8 @@ BENCH_PREFILL_CHUNKS=32,64` for the prefill paths, with the path's environment s
 |---|---|---|
 | Linux x86-64 | generic + AVX2 | CI: gcc, clang, ASAN/UBSAN, TSAN |
 | Linux ARM64 | generic + NEON (+ dot product) | CI (`ubuntu-24.04-arm`) |
-| macOS Apple Silicon | NEON (+ dot product) | CI (`macos-14`); speed and accuracy measured on an M4 Pro |
-| macOS Intel | generic + AVX2 | CI: x86_64 build under Rosetta (`macos-14`); no real Intel Mac |
+| macOS Apple Silicon | NEON (+ dot product) | CI (`macos-15`); speed and accuracy measured on an M4 Pro |
+| macOS Intel | generic + AVX2 | CI: x86_64 build under Rosetta (`macos-15`, for macOS 14 and later); no real Intel Mac |
 | Windows x64 | generic + AVX2 | MSVC build locally; CI |
 | Windows ARM64 | generic + NEON (no dot product) | CI (`windows-11-arm`) |
 

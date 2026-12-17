@@ -9,11 +9,13 @@
 // scratch is preallocated for `max_batch_tokens`, so forward() does no weight
 // lookups and no allocation.
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include "dynacore/device/device.h"
@@ -93,6 +95,12 @@ class Transformer {
   // The token embedding table (the EAGLE-3 head embeds with the target's).
   const TensorView& token_embedding() const { return tok_embd_; }
 
+  // Gated DeltaNet models: how many sequences keep a recurrent state (at
+  // least the scheduler's concurrent sequences; the least recently used is
+  // dropped beyond this, and that sequence then fails rather than continue
+  // from a wrong state).
+  void set_recurrent_slots(int32_t n) { rec_slots_ = std::max(1, n); }
+
   void set_profiling(bool on) { profiling_ = on; }
   const ForwardProfile& profile() const { return profile_; }
   void reset_profile() { profile_ = ForwardProfile{}; }
@@ -114,7 +122,30 @@ class Transformer {
     std::vector<std::array<TensorView, 3>> experts;
     TensorView gate_exps, up_exps, down_exps;  // the 3-D expert tensors (Device::moe_ffn)
     TensorView sh_router, sh_gate, sh_up, sh_down;
+    std::vector<float> expert_bias;  // DeepSeek-V3: added to the scores to pick experts (host)
+    // Multi-head latent attention (MlaConfig): Q (one projection, or a
+    // low-rank pair with a norm), the latent|RoPE-key projection and its norm,
+    // and per-head 2-D views of the K and V up-projections.
+    TensorView wq_a, q_a_norm, wq_b, wkv_a, kv_a_norm;
+    std::vector<TensorView> k_b, v_b;
+    // Gated DeltaNet (DeltaNetConfig): the input projection (ssm_in: per K
+    // head [q | k | v | z]; or ssm_qkv [Q | K | V] with ssm_z), beta|alpha,
+    // the output projection, and the small per-channel / per-head constants
+    // on the host.
+    TensorView ssm_in, ssm_qkv, ssm_z, ssm_ba, ssm_out;
+    std::vector<float> conv_w, dt_bias, ssm_a, ssm_norm;
+    int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
+    int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
+  // Gated DeltaNet for rows of `xn` into `out` ([m, hidden]), advancing each
+  // sequence's recurrent state (batch_rec_) token by token.
+  void delta_net(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out, int64_t m);
+  // Finds or starts each sequence's recurrent state (batch_rec_); fails when
+  // a sequence continues at a position its state has not reached.
+  Status bind_recurrent_states(std::span<const SeqBatch> seqs);
+  // MLA attention for rows of `xn` into `attn_out` ([m, hidden], before the residual).
+  void mla_attention(int layer, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
+                     KvBlockPool& cache, const TensorView& attn_out, int64_t m);
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
@@ -144,6 +175,29 @@ class Transformer {
   Tensor q_sep_, k_sep_;  // per-head Q/K norm models: contiguous Q and K (else empty)
   // MoE scratch: router logits, gathered rows, expert intermediates/outputs.
   Tensor router_, moe_x_, moe_a_, moe_b_, moe_y_, sh_gate_;
+  Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
+  Tensor qg_;                                       // gated attention: [Q | gate] per head
+  Tensor dn_proj_, dn_mix_, dn_z_, dn_ba_, dn_o_;   // DeltaNet scratch
+  std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
+  std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
+  // Per-sequence DeltaNet state, keyed by the sequence's first KV block: a
+  // live sequence owns its blocks (hybrid models run without prefix sharing),
+  // and a sequence that starts again at position 0 starts a fresh state.
+  struct RecurrentState {
+    int32_t next_pos = 0;  // -1 while a forward pass is updating it
+    uint64_t last_use = 0;
+    std::vector<float> conv;  // [recurrent layers][conv_kernel - 1][conv channels]
+    std::vector<float> ssm;   // [recurrent layers][v heads][head_dim][head_dim]
+  };
+  std::unordered_map<int32_t, RecurrentState> rec_states_;
+  std::vector<RecurrentState*> batch_rec_;  // per sequence of the current batch
+  std::vector<int32_t> batch_rec_end_;      // its position after this batch
+  uint64_t rec_clock_ = 0;
+  int32_t rec_slots_ = 8;
+  int32_t num_recurrent_ = 0;
+  std::vector<int32_t> iota_;
+  std::vector<float> sig_scratch_;
+  std::vector<Device::MatmulJob> head_jobs_;
   std::vector<std::vector<std::pair<int32_t, float>>> expert_rows_;  // per expert: (row, weight)
   std::vector<std::pair<float, int32_t>> route_scratch_;
   std::vector<Device::MatmulJob> up_jobs_, down_jobs_;

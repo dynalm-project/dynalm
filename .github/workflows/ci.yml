@@ -43,10 +43,10 @@ jobs:
           - { name: linux-x86_64 (gcc), os: ubuntu-24.04, preset: linux-release }
           - { name: linux-x86_64 (clang), os: ubuntu-24.04, preset: linux-clang-release }
           - { name: linux-arm64 (NEON), os: ubuntu-24.04-arm, preset: linux-release }
-          - { name: macos-arm64 (Apple Silicon, NEON), os: macos-14, preset: macos-release }
+          - { name: macos-arm64 (Apple Silicon, NEON), os: macos-15, preset: macos-release }
           # Intel macOS build, run under Rosetta 2 on Apple Silicon: no native
           # AVX2 there, so it exercises the runtime fallback to generic kernels.
-          - { name: macos-x86_64 (Rosetta, generic fallback), os: macos-14, preset: macos-release, cmake_args: -DCMAKE_OSX_ARCHITECTURES=x86_64 }
+          - { name: macos-x86_64 (Rosetta, generic fallback), os: macos-15, preset: macos-release, cmake_args: -DCMAKE_OSX_ARCHITECTURES=x86_64 }
           - { name: windows-x86_64 (MSVC), os: windows-2022, preset: msvc-release }
           # Windows on ARM (Snapdragon class): native ARM64 MSVC, NEON kernels.
           - { name: windows-arm64 (MSVC, NEON), os: windows-11-arm, preset: msvc-release, msvc_arch: arm64 }
@@ -115,7 +115,7 @@ jobs:
   # a designated Apple Silicon machine (docs/release-readiness.md).
   macos-metal:
     name: macos-arm64 (Metal GPU backend)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: brew install ninja
@@ -211,7 +211,7 @@ jobs:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04 }
           # Same variants as the release: macOS arm64 with Metal, Vulkan builds.
-          - { name: macos-arm64 (Metal), os: macos-14, cmake_args: -DENABLE_METAL=ON }
+          - { name: macos-arm64 (Metal), os: macos-15, cmake_args: -DENABLE_METAL=ON }
           - { name: windows-x86_64, os: windows-2022 }
           - { name: windows-arm64, os: windows-11-arm, msvc_arch: arm64 }
           - { name: linux-x86_64-vulkan, os: ubuntu-24.04, vulkan: true, cmake_args: -DENABLE_VULKAN=ON }

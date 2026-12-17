@@ -89,6 +89,14 @@ Result<PerplexityResult> run_perplexity(const PerplexityOptions& o) {
       (*tf)->set_kernel_base(base);
       if (log) std::fprintf(log, "kernel plan: int8 rows %d, qmm %s\n", base.int8_decode_max_rows, base.qmm ? "on" : "off");
     }
+    // Experts read from the file into a fixed RAM cache (dynalm --experts-from-disk).
+    if (o.expert_cache_bytes > 0) {
+      if (cpu == nullptr) throw std::runtime_error("an expert cache needs the native device");
+      ExpertCache::Options eo;
+      eo.budget_bytes = o.expert_cache_bytes;
+      if (Status s = (*tf)->enable_expert_cache(eo); !s.ok()) throw std::runtime_error(s.to_string());
+      if (log) std::fprintf(log, "expert cache: %lld MiB\n", static_cast<long long>(o.expert_cache_bytes >> 20));
+    }
 
     std::vector<TokenId> tokens = (*lm)->tokenizer->encode(text, /*add_special=*/true, false);
     const TokenId bos = (*lm)->tokenizer->bos();

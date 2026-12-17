@@ -22,6 +22,8 @@ add_library(dynalm_runtime STATIC
   model/arch_llama.cpp
   model/arch_phi.cpp
   model/arch_qwen.cpp
+  model/arch_deepseek.cpp
+  model/arch_qwen3next.cpp
   model/architecture.cpp
   model/transformer.cpp
   model/expert_cache.cpp
@@ -112,7 +114,20 @@ if(ENABLE_SERVER)
                           "(offline? pass -DDYNALM_HTTPLIB_HEADER=/path/to/httplib.h or -DENABLE_SERVER=OFF)")
     endif()
   endif()
-  add_library(dynalm_server STATIC server/server.cpp bench/http_target.cpp)
+  # DynaLM Studio (GET /studio): its files are compiled in as byte arrays.
+  set(_studio_files index.html studio.css studio.js favicon.svg geist.woff2 geist-mono.woff2 bricolage.woff2)
+  set(_studio_dir ${CMAKE_CURRENT_SOURCE_DIR}/server/studio)
+  set(_studio_cpp ${CMAKE_CURRENT_BINARY_DIR}/generated/server/studio_files.cpp)
+  list(TRANSFORM _studio_files PREPEND ${_studio_dir}/ OUTPUT_VARIABLE _studio_deps)
+  list(JOIN _studio_files "," _studio_names)  # a ';' list would split the shell command
+  add_custom_command(
+    OUTPUT ${_studio_cpp}
+    COMMAND ${CMAKE_COMMAND} -DOUT=${_studio_cpp} -DDIR=${_studio_dir} -DFILES=${_studio_names}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/server/embed_files.cmake
+    DEPENDS ${_studio_deps} ${CMAKE_CURRENT_SOURCE_DIR}/server/embed_files.cmake
+    COMMENT "Embedding DynaLM Studio"
+    VERBATIM)
+  add_library(dynalm_server STATIC server/server.cpp bench/http_target.cpp ${_studio_cpp})
   # SYSTEM: third-party header warnings must not fail our -Wall build.
   target_include_directories(dynalm_server SYSTEM PRIVATE ${_httplib_dir})
   target_link_libraries(dynalm_server PUBLIC dynalm_runtime)

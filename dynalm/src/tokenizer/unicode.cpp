@@ -86,6 +86,21 @@ bool is_whitespace(uint32_t cp) {
   return in_ranges(kWhitespaceRanges, cp);
 }
 
+bool is_punctuation(uint32_t cp) {
+  if (cp < 0x80) {
+    return (cp >= 0x21 && cp <= 0x23) || (cp >= 0x25 && cp <= 0x2A) || (cp >= 0x2C && cp <= 0x2F) || cp == 0x3A ||
+           cp == 0x3B || cp == 0x3F || cp == 0x40 || (cp >= 0x5B && cp <= 0x5D) || cp == 0x5F || cp == 0x7B || cp == 0x7D;
+  }
+  return in_ranges(kPunctuationRanges, cp);
+}
+
+bool is_symbol(uint32_t cp) {
+  if (cp < 0x80) return cp == '$' || cp == '+' || (cp >= '<' && cp <= '>') || cp == '^' || cp == '`' || cp == '|' || cp == '~';
+  return in_ranges(kSymbolRanges, cp);
+}
+
+bool is_mark(uint32_t cp) { return cp >= 0x80 && in_ranges(kMarkRanges, cp); }
+
 bool is_upper_class(uint32_t cp) {
   if (cp < 0x80) return cp >= 'A' && cp <= 'Z';
   return in_ranges(kUpperClassRanges, cp);

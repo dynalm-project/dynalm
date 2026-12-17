@@ -13,10 +13,14 @@
 #include "api/openai.h"
 #include "dynacore/base/timer.h"
 #include "dynacore/cpu/cpu_device.h"
+#include "dynacore/hardware/cpu_info.h"
+#include "dynacore/hardware/process_stats.h"
 #include "dynacore/kernel/kernel_plan.h"
 #include "common/version.h"
 #include "logging/log.h"
 #include "metrics/metrics.h"
+#include "registry/model_registry.h"
+#include "server/studio_files.h"
 #include "common/core.h"
 
 namespace dynalm {
@@ -50,6 +54,17 @@ std::string_view error_type(int status) {
 void send_error(httplib::Response& res, int status, std::string_view message) {
   res.status = status;
   res.set_content(api::error_json(message, error_type(status)), "application/json");
+}
+
+// The Studio's file for a GET path ("/studio" is its page); nullptr otherwise.
+const studio::File* studio_file(std::string_view path) {
+  if (path == "/studio" || path == "/studio/") path = "/studio/index.html";
+  if (!path.starts_with("/studio/")) return nullptr;
+  path.remove_prefix(8);
+  for (size_t i = 0; i < studio::kFileCount; ++i) {
+    if (path == studio::kFiles[i].name) return &studio::kFiles[i];
+  }
+  return nullptr;
 }
 
 bool is_loopback(const std::string& addr) {
@@ -226,6 +241,8 @@ struct Server::Impl {
   void setup();
   void completions(const httplib::Request& req, httplib::Response& res, bool chat);
   std::string render_metrics() const;
+  std::string status_json() const;
+  std::string models_json() const;
 };
 
 void Server::Impl::setup() {
@@ -243,7 +260,10 @@ void Server::Impl::setup() {
       send_error(res, 403, "host not allowed");  // DNS rebinding: a remote name resolved to loopback
       return R::Handled;
     }
-    if (!opts.api_keys.empty() && !(req.method == "GET" && req.path == "/health")) {
+    // Open without a key: liveness, and the Studio's own files (no data; the page asks for the key).
+    const bool open_path =
+        req.method == "GET" && (req.path == "/health" || (opts.enable_studio && studio_file(req.path) != nullptr));
+    if (!opts.api_keys.empty() && !open_path) {
       const std::string auth = req.get_header_value("Authorization");
       constexpr std::string_view kBearer = "Bearer ";
       // Every key is compared (no early exit), so timing does not reveal which one matched.
@@ -278,6 +298,28 @@ void Server::Impl::setup() {
   if (opts.enable_metrics) {
     http.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
       res.set_content(render_metrics(), "text/plain; version=0.0.4");
+    });
+  }
+  if (opts.enable_studio) {
+    http.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) {
+      res.set_header("Cache-Control", "no-store");
+      res.set_content(status_json(), "application/json");
+    });
+    http.Get("/v1/studio/models", [this](const httplib::Request&, httplib::Response& res) {
+      res.set_header("Cache-Control", "no-store");
+      res.set_content(models_json(), "application/json");
+    });
+    http.Get(R"(/studio(/[A-Za-z0-9._-]*)?)", [](const httplib::Request& req, httplib::Response& res) {
+      const studio::File* f = studio_file(req.path);
+      if (f == nullptr) return send_error(res, 404, "not found");
+      // Same-origin only: the page loads nothing from elsewhere and cannot be framed.
+      res.set_header("Content-Security-Policy",
+                     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+                     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+      res.set_header("X-Content-Type-Options", "nosniff");
+      res.set_header("Referrer-Policy", "no-referrer");
+      res.set_header("Cache-Control", "no-cache");
+      res.set_content(reinterpret_cast<const char*>(f->data), f->size, f->content_type);
     });
   }
   http.Post("/v1/chat/completions",
@@ -527,6 +569,104 @@ std::string Server::Impl::render_metrics() const {
   tpot_ms.render("dynalm_tpot_ms", "Time per output token after the first, per request (ms)", out);
   e2e_ms.render("dynalm_e2e_latency_ms", "End-to-end request latency (ms)", out);
   return out;
+}
+
+// GET /v1/status: what DynaLM Studio's dashboard shows. Sizes in bytes,
+// latencies in ms (approximate quantiles from the /metrics histograms).
+std::string Server::Impl::status_json() const {
+  const EngineStats st = engine.stats();
+  const LoadedModel& m = engine.model();
+  const dynacore::MemoryInfo mem = dynacore::memory_info();
+  using json::Object;
+  auto latency = [](const metrics::Histogram& h) {
+    return json::Value(Object{{"count", static_cast<int64_t>(h.count())},
+                              {"p50", h.quantile(0.5)},
+                              {"p95", h.quantile(0.95)},
+                              {"mean", h.count() ? h.sum() / static_cast<double>(h.count()) : 0.0}});
+  };
+  json::Value experts = nullptr;
+  if (const auto ec = engine.expert_cache_stats()) {
+    experts = Object{{"cache_bytes", engine.expert_cache_bytes()},
+                     {"hits", ec->hits},
+                     {"misses", ec->misses},
+                     {"prefetched", ec->prefetched},
+                     {"prefetch_used", ec->prefetch_used},
+                     {"bytes_read", ec->bytes_read},
+                     {"wait_ms", ec->wait_ms}};
+  }
+  const Object out{
+      {"version", ENGINE_VERSION_STRING},
+      {"uptime_s", unix_now() - created},
+      {"status", draining.load() ? "draining" : "ok"},
+      {"model",
+       Object{{"id", opts.model_id},
+              {"name", m.config.name.empty() ? m.config.architecture : m.config.name},
+              {"architecture", m.architecture != nullptr ? std::string(m.architecture->name()) : m.config.architecture},
+              {"quantization", m.quantization},
+              {"layers", static_cast<int64_t>(m.config.num_layers)},
+              {"context_length", m.config.context_length},
+              {"weight_bytes", engine.weight_bytes()}}},
+      {"device", Object{{"name", engine.backend_name()}, {"threads", static_cast<int64_t>(engine.threads())}}},
+      {"requests", Object{{"active", static_cast<int64_t>(active.load())},
+                          {"max_active", static_cast<int64_t>(opts.max_active)},
+                          {"total", static_cast<int64_t>(requests_total.value())},
+                          {"failed", static_cast<int64_t>(requests_failed.value())},
+                          {"cancelled", static_cast<int64_t>(requests_cancelled.value())},
+                          {"rejected", static_cast<int64_t>(requests_rejected.value())},
+                          {"running", static_cast<int64_t>(st.scheduler.running)},
+                          {"waiting", static_cast<int64_t>(st.scheduler.waiting)}}},
+      {"tokens", Object{{"generation_per_s", st.generation_tok_s},
+                        {"prefill_per_s", st.prefill_tok_s},
+                        {"generated", static_cast<int64_t>(st.scheduler.tokens_generated)},
+                        {"prompt", static_cast<int64_t>(prompt_tokens.value())}}},
+      {"latency_ms", Object{{"ttft", latency(ttft_ms)}, {"per_token", latency(tpot_ms)}, {"request", latency(e2e_ms)}}},
+      {"kv_cache", Object{{"used_blocks", static_cast<int64_t>(st.kv_blocks_used)},
+                          {"total_blocks", static_cast<int64_t>(st.kv_blocks_total)},
+                          {"capacity_tokens", engine.kv_capacity_tokens()},
+                          {"bytes", engine.kv_bytes()},
+                          {"prefix_hit_rate", st.prefix.hit_rate()}}},
+      {"memory", Object{{"process_bytes", dynacore::process_rss_bytes()},
+                        {"process_peak_bytes", dynacore::process_peak_rss_bytes()},
+                        {"system_total_bytes", mem.total_bytes},
+                        {"system_available_bytes", mem.available_bytes}}},
+      {"cpu_seconds", dynacore::process_cpu_seconds()},
+      {"experts", experts},
+  };
+  return json::dump(out);
+}
+
+// GET /v1/studio/models: the GGUF files in the model store (and ./models),
+// with the one this server runs marked, and the registry's names for
+// `dynalm pull`. File names only: directories are never reported.
+std::string Server::Impl::models_json() const {
+  namespace fs = std::filesystem;
+  const fs::path running = fs::path(engine.model().path).filename();
+  json::Array local;
+  std::error_code ec;
+  for (const std::string& dir : model_search_dirs()) {
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+      if (!it->is_regular_file(ec) || it->path().extension() != ".gguf") continue;
+      const std::string file = it->path().filename().string();
+      // Later parts of a split model are loaded with the first one.
+      if (file.find("-of-") != std::string::npos && file.find("-00001-of-") == std::string::npos) continue;
+      const RegistryEntry* e = registry_entry_for_file(file);
+      local.push_back(json::Object{{"file", file},
+                                   {"name", e != nullptr ? std::string(e->name) : std::string()},
+                                   {"size_bytes", static_cast<int64_t>(it->file_size(ec))},
+                                   {"running", it->path().filename() == running}});
+    }
+  }
+  json::Array catalog;
+  for (const RegistryEntry& e : registry_entries()) {
+    bool have = false;
+    for (const json::Value& m : local) have |= m.find("file")->as_string() == e.file();
+    catalog.push_back(json::Object{{"name", std::string(e.name)},
+                                   {"note", std::string(e.note)},
+                                   {"quantization", std::string(e.quant)},
+                                   {"size_bytes", e.size_bytes},
+                                   {"downloaded", have}});
+  }
+  return json::dump(json::Object{{"running", running.string()}, {"local", local}, {"catalog", catalog}});
 }
 
 Server::Server(Engine& engine, ServerOptions options) : impl_(std::make_unique<Impl>(engine, std::move(options))) {
