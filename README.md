@@ -29,6 +29,11 @@
   <a href="#faq"><b>FAQ</b></a>
 </p>
 
+<p align="center">
+  <a href="public/dynalm-demo.mp4"><img src="public/dynalm-demo.gif" alt="DynaLM in 30 seconds: start a server with one command, chat with the model in DynaLM Studio, and watch speed, memory and requests live" width="820"></a>
+  <br><sub>DynaLM in 30 seconds: one command, then chat and live stats in DynaLM Studio. <a href="public/dynalm-demo.mp4">Video (MP4)</a></sub>
+</p>
+
 </div>
 
 ---
