@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+DynaLM Studio, a web page in `dynalm serve` to chat with the model and watch the server; DeepSeek-V2
+and V3 and Qwen3-Next models on the CPU, with Qwen3-Next-80B running on a 24 GB Mac. All three are
+in development.
+
 ### Added
 - DynaLM Studio (in development): `dynalm serve` shows a web page at `/studio` to chat with the
   model, watch the server live (generation speed, memory, requests, latency, KV cache, expert
