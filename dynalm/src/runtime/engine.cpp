@@ -290,20 +290,28 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   // (no prefault): they are read into the cache instead.
   int64_t resident_bytes = e->model_->weight_bytes;
   if (opts.expert_cache_bytes != 0) {
-    int64_t expert_bytes = 0;
+    int64_t expert_bytes = 0, layer_max = 0;
     for (int l = 0; l < c.num_layers; ++l) {
+      int64_t layer = 0;
       for (TensorRole r : {TensorRole::kFfnGateExperts, TensorRole::kFfnUpExperts, TensorRole::kFfnDownExperts}) {
-        if (const Tensor* t = e->model_->weights.find(r, l)) expert_bytes += t->view().span_bytes();
+        if (const Tensor* t = e->model_->weights.find(r, l)) layer += t->view().span_bytes();
       }
+      expert_bytes += layer;
+      layer_max = std::max(layer_max, layer);
     }
     if (expert_bytes == 0) return InvalidArgument("--experts-from-disk: this is not a mixture-of-experts model");
     const int64_t other = e->model_->weight_bytes - expert_bytes;
     if (opts.expert_cache_bytes < 0) {
-      // Auto: three quarters of RAM, minus the other weights and 2 GiB for
-      // the KV cache and scratch; ExpertCache::create reports a minimum
-      // above this.
-      const int64_t ram = memory_info().total_bytes;
-      opts.expert_cache_bytes = std::max<int64_t>(ram / 4 * 3 - other - (int64_t{2} << 30), int64_t{256} << 20);
+      // Auto: a third of RAM minus the other weights, at least two layers'
+      // experts (ExpertCache::create needs one). Fixed by RAM, not by what is
+      // free at load, so the size does not change from run to run. Larger
+      // caches push the rest of the system into swap: on a 24 GB M4 Pro,
+      // Qwen3-Next-80B ran 9.0-9.9 tok/s with 4 GB and 7.7-8.8 with 8 GB, and
+      // 5.8-8.3 with the earlier default (three quarters of RAM, 14.5 GB);
+      // Qwen3-30B-A3B ran faster with 8 GB than with 4 GB.
+      opts.expert_cache_bytes = std::max(memory_info().total_bytes / 3 - other, 2 * layer_max);
+      LOG_INFO("Expert cache: {} MiB (auto: a third of RAM minus the other weights; --expert-cache sets it)",
+               opts.expert_cache_bytes >> 20);
     }
     opts.expert_cache_bytes = std::min(opts.expert_cache_bytes, expert_bytes);
     // More draft rows mean more distinct experts to read: size drafts by

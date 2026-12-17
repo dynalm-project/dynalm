@@ -22,6 +22,10 @@
 - The DeepSeek-V2 Chat template (`User:` / `Assistant:`).
 
 ### Changed
+- `--experts-from-disk` without `--expert-cache`: the expert cache is a third of RAM minus the other
+  weights (was three quarters of RAM minus the other weights and 2 GiB). Larger caches pushed the
+  rest of the system into swap: on a 24 GB Apple M4 Pro, Qwen3-Next-80B ran 9.0-9.9 tokens/s with a
+  4 GB cache and 5.8-8.3 with the earlier default (14.5 GB).
 - `dynalm run -p` without `-n` answers until the model stops or the context is full (it stopped
   at 128 tokens). Interactive chat keeps 2048 tokens per reply.
 - Mixture-of-experts down projections use int16 activations, as dense ones do (they ran on the
