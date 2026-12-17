@@ -19,6 +19,7 @@
 #include "common/version.h"
 #include "logging/log.h"
 #include "metrics/metrics.h"
+#include "registry/model_registry.h"
 #include "server/studio_files.h"
 #include "common/core.h"
 
@@ -241,6 +242,7 @@ struct Server::Impl {
   void completions(const httplib::Request& req, httplib::Response& res, bool chat);
   std::string render_metrics() const;
   std::string status_json() const;
+  std::string models_json() const;
 };
 
 void Server::Impl::setup() {
@@ -302,6 +304,10 @@ void Server::Impl::setup() {
     http.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) {
       res.set_header("Cache-Control", "no-store");
       res.set_content(status_json(), "application/json");
+    });
+    http.Get("/v1/studio/models", [this](const httplib::Request&, httplib::Response& res) {
+      res.set_header("Cache-Control", "no-store");
+      res.set_content(models_json(), "application/json");
     });
     http.Get(R"(/studio(/[A-Za-z0-9._-]*)?)", [](const httplib::Request& req, httplib::Response& res) {
       const studio::File* f = studio_file(req.path);
@@ -627,6 +633,40 @@ std::string Server::Impl::status_json() const {
       {"experts", experts},
   };
   return json::dump(out);
+}
+
+// GET /v1/studio/models: the GGUF files in the model store (and ./models),
+// with the one this server runs marked, and the registry's names for
+// `dynalm pull`. File names only: directories are never reported.
+std::string Server::Impl::models_json() const {
+  namespace fs = std::filesystem;
+  const fs::path running = fs::path(engine.model().path).filename();
+  json::Array local;
+  std::error_code ec;
+  for (const std::string& dir : model_search_dirs()) {
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+      if (!it->is_regular_file(ec) || it->path().extension() != ".gguf") continue;
+      const std::string file = it->path().filename().string();
+      // Later parts of a split model are loaded with the first one.
+      if (file.find("-of-") != std::string::npos && file.find("-00001-of-") == std::string::npos) continue;
+      const RegistryEntry* e = registry_entry_for_file(file);
+      local.push_back(json::Object{{"file", file},
+                                   {"name", e != nullptr ? std::string(e->name) : std::string()},
+                                   {"size_bytes", static_cast<int64_t>(it->file_size(ec))},
+                                   {"running", it->path().filename() == running}});
+    }
+  }
+  json::Array catalog;
+  for (const RegistryEntry& e : registry_entries()) {
+    bool have = false;
+    for (const json::Value& m : local) have |= m.find("file")->as_string() == e.file();
+    catalog.push_back(json::Object{{"name", std::string(e.name)},
+                                   {"note", std::string(e.note)},
+                                   {"quantization", std::string(e.quant)},
+                                   {"size_bytes", e.size_bytes},
+                                   {"downloaded", have}});
+  }
+  return json::dump(json::Object{{"running", running.string()}, {"local", local}, {"catalog", catalog}});
 }
 
 Server::Server(Engine& engine, ServerOptions options) : impl_(std::make_unique<Impl>(engine, std::move(options))) {

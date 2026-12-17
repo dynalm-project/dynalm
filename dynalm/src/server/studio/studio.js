@@ -22,7 +22,7 @@ const ICONS = {
   copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.5"/>',
 };
 const svg = (name) => `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
-const RAIL_ICON = { home: 'home', chat: 'chat', dashboard: 'pulse', api: 'plug' };
+const RAIL_ICON = { home: 'home', chat: 'chat', dashboard: 'pulse', models: 'box', benchmarks: 'gauge', api: 'plug' };
 document.querySelectorAll('.rail-btn[data-view]').forEach((el) => { el.innerHTML = svg(RAIL_ICON[el.dataset.view]); });
 $('#health').innerHTML = svg('chip');
 $('#open-settings').innerHTML = svg('settings');
@@ -79,7 +79,7 @@ function authHeaders(extra = {}) {
 }
 
 // ---------------------------------------------------------------- routing
-const TITLES = { home: 'Home', chat: 'Chat', dashboard: 'Dashboard', api: 'Connect an app' };
+const TITLES = { home: 'Home', chat: 'Chat', dashboard: 'Dashboard', models: 'Models', benchmarks: 'Benchmarks', api: 'Connect an app' };
 function route() {
   const view = (location.hash.slice(1) || 'home').split('/')[0];
   const name = TITLES[view] ? view : 'home';
@@ -92,6 +92,8 @@ function route() {
   document.title = `${TITLES[name]} · DynaLM Studio`;
   if (name === 'chat') setTimeout(() => $('#prompt').focus(), 0);
   if (name === 'dashboard') renderDashboard();
+  if (name === 'models') loadModels();
+  if (name === 'benchmarks') renderBench();
 }
 addEventListener('hashchange', route);
 
@@ -125,6 +127,7 @@ async function poll() {
     renderHeader();
     renderHome();
     if (!$('#view-dashboard').hidden) renderDashboard();
+    if (!$('#view-benchmarks').hidden && !bench.running) renderBench();
   } catch {
     state.ok = false;
     updateHealth('Not reachable');
@@ -549,6 +552,177 @@ function bindOpts() {
   for (const e of [sys, temp, topp, max]) e.addEventListener('input', save);
   show();
 }
+
+// ---------------------------------------------------------------- models
+async function loadModels() {
+  let m;
+  try {
+    const r = await fetch('/v1/studio/models', { headers: authHeaders(), cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status === 401 ? 'This server needs an API key: open Settings.' : `HTTP ${r.status}`);
+    m = await r.json();
+  } catch (e) {
+    $('#models-local').replaceChildren(el('tr', { class: 'empty-row' }, el('td', { text: e.message })));
+    return;
+  }
+  const copyBtn = (cmd) => el('button', { class: 'copy-cmd', type: 'button', title: 'Copy', text: cmd,
+    onclick: async () => { try { await navigator.clipboard.writeText(cmd); toast('Copied'); } catch { toast('Copy failed: select the text instead'); } } });
+  const head = (...cols) => el('tr', {}, ...cols.map(([t, cls]) => el('th', { text: t, class: cls || '' })));
+
+  const rows = m.local.map((f) => {
+    const ref = f.name || f.file;
+    return el('tr', {},
+      el('td', {}, el('div', { class: 'strong', text: f.name || f.file }), f.name ? el('div', { class: 'muted small', text: f.file }) : null),
+      el('td', { class: 'num', text: fmtBytes(f.size_bytes) }),
+      el('td', {}, f.running ? el('span', { class: 'tag tag-run', text: 'Running' }) : copyBtn(`dynalm serve ${ref}`)));
+  });
+  $('#models-local').replaceChildren(head(['Model'], ['Size', 'num'], ['']),
+    ...(rows.length ? rows : [el('tr', { class: 'empty-row' }, el('td', { colspan: '3', text: 'No models in the model store yet.' }))]));
+  $('#models-note').textContent = rows.length ? 'Models in the model store (~/.dynalm/models, or DYNALM_MODELS_DIR) and ./models. To run another one, stop this server and start it with the command shown.' : '';
+
+  $('#models-catalog').replaceChildren(head(['Name'], ['About'], ['Size', 'num'], ['']),
+    ...m.catalog.map((c) => el('tr', {},
+      el('td', {}, el('code', { text: c.name })),
+      el('td', { text: c.note }),
+      el('td', { class: 'num', text: fmtBytes(c.size_bytes) }),
+      el('td', {}, c.downloaded ? el('span', { class: 'tag tag-have', text: 'Downloaded' }) : copyBtn(`dynalm pull ${c.name}`)))));
+}
+
+// ---------------------------------------------------------------- benchmarks
+// A fixed workload, so runs compare: the same prompt, 128 output tokens (end of text ignored),
+// greedy, 1 user and then 4 users at once. A short warm-up request is not counted.
+const BENCH_PROMPT = 'The history of computing is a story of machines that became smaller, faster and more personal. ' +
+  'Early computers filled rooms and needed teams to run them; later, minicomputers served departments, and personal ' +
+  'computers brought computing to homes and schools. Phones then put a computer in every pocket. Today, language ' +
+  'models can run on a laptop without a network connection. Write a detailed essay about what this change means for ' +
+  'privacy, education and work, with examples from the past and ideas for the future.';
+const BENCH_OUT = 128;
+const bench = { runs: store.get('dynalm.bench', []), running: false, fresh: null };
+
+async function benchRequest(maxTokens) {
+  const t0 = performance.now();
+  let tFirst = 0, usage = null;
+  const r = await fetch('/v1/completions', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ prompt: BENCH_PROMPT, max_tokens: maxTokens, temperature: 0, ignore_eos: true,
+      stream: true, stream_options: { include_usage: true } }),
+  });
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch { /* not JSON */ }
+    throw new Error(msg);
+  }
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let cut;
+    while ((cut = buf.indexOf('\n\n')) >= 0) {
+      const evt = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      for (const line of evt.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        let j;
+        try { j = JSON.parse(data); } catch { continue; }
+        if (j.error) throw new Error(j.error.message || 'error');
+        if (j.usage) usage = j.usage;
+        if (!tFirst && j.choices && j.choices[0] && j.choices[0].text) tFirst = performance.now();
+      }
+    }
+  }
+  const t1 = performance.now();
+  const n = usage ? usage.completion_tokens : 0;
+  return { ttft: tFirst - t0, total: t1 - t0, tokens: n, prompt: usage ? usage.prompt_tokens : 0,
+           speed: n > 1 && t1 > tFirst ? (n - 1) / ((t1 - tFirst) / 1000) : 0 };
+}
+
+async function benchRound(users) {
+  const t0 = performance.now();
+  const res = await Promise.all(Array.from({ length: users }, () => benchRequest(BENCH_OUT)));
+  const wall = (performance.now() - t0) / 1000;
+  const avg = (k) => res.reduce((a, r) => a + r[k], 0) / res.length;
+  return { users, ttft: avg('ttft'), speed: avg('speed'), total: res.reduce((a, r) => a + r.tokens, 0) / wall,
+           prompt: res[0].prompt, tokens: res[0].tokens };
+}
+
+async function runBench() {
+  if (bench.running) return;
+  const s = state.status;
+  bench.running = true;
+  $('#bench-start').disabled = true;
+  const progress = $('#bench-progress');
+  try {
+    progress.textContent = 'Warming up…';
+    await benchRequest(8);
+    progress.textContent = '1 user…';
+    const one = await benchRound(1);
+    progress.textContent = '4 users at once…';
+    const four = await benchRound(4);
+    const run = {
+      id: Date.now(), date: new Date().toISOString(),
+      model: s ? s.model.id : '', quant: s ? s.model.quantization : '',
+      device: s ? `${deviceShort(s.device.name)}, ${s.device.threads} threads` : '',
+      version: s ? s.version : '', prompt: one.prompt, out: one.tokens, one, four,
+    };
+    bench.runs.unshift(run);
+    bench.runs = bench.runs.slice(0, 50);
+    bench.fresh = run.id;
+    store.set('dynalm.bench', bench.runs);
+    progress.textContent = 'Done';
+    toast('Speed test done');
+  } catch (e) {
+    progress.textContent = '';
+    toast(`Speed test failed: ${e.message}`);
+  } finally {
+    bench.running = false;
+    $('#bench-start').disabled = false;
+    renderBench();
+  }
+}
+
+function renderBench() {
+  const s = state.status;
+  const busy = s && s.requests.active > 0 && !bench.running;
+  const warn = $('#bench-warn');
+  warn.hidden = !busy;
+  warn.textContent = busy ? `${s.requests.active} other request(s) are running now: results will be slower than this server can do.` : '';
+  const head = el('tr', {}, ...[['When'], ['Model'], ['First token', 'num'], ['1 user', 'num'], ['4 users, each', 'num'], ['4 users, total', 'num'], ['']]
+    .map(([t, cls]) => el('th', { text: t, class: cls || '' })));
+  const tps = (v) => `${v.toFixed(1)} tok/s`;
+  const rows = bench.runs.map((r) => {
+    const del = el('button', { class: 'bench-del', type: 'button', 'aria-label': 'Delete this result', title: 'Delete' });
+    del.innerHTML = svg('trash');
+    del.addEventListener('click', () => {
+      bench.runs = bench.runs.filter((x) => x !== r);
+      store.set('dynalm.bench', bench.runs);
+      renderBench();
+    });
+    const when = new Date(r.date);
+    return el('tr', { class: r.id === bench.fresh ? 'is-new' : '' },
+      el('td', {}, el('div', { text: when.toLocaleDateString() }), el('div', { class: 'muted small', text: when.toLocaleTimeString() })),
+      el('td', {}, el('div', { class: 'strong', text: `${r.model} (${r.quant})` }), el('div', { class: 'muted small', text: `${r.device} · DynaLM ${r.version} · ${r.prompt} prompt tokens` })),
+      el('td', { class: 'num', text: fmtMs(r.one.ttft) }),
+      el('td', { class: 'num', text: tps(r.one.speed) }),
+      el('td', { class: 'num', text: tps(r.four.speed) }),
+      el('td', { class: 'num', text: tps(r.four.total) }),
+      el('td', {}, del));
+  });
+  $('#bench-table').replaceChildren(head, ...(rows.length ? rows : [el('tr', { class: 'empty-row' }, el('td', { colspan: '7', text: 'No results yet. Run a speed test.' }))]));
+  $('#bench-count').textContent = rows.length ? `${rows.length} result${rows.length === 1 ? '' : 's'} in this browser` : '';
+  $('#bench-clear').hidden = !rows.length;
+}
+$('#bench-start').addEventListener('click', runBench);
+$('#bench-clear').addEventListener('click', () => {
+  if (!confirm('Delete all speed test results kept in this browser?')) return;
+  bench.runs = [];
+  store.set('dynalm.bench', bench.runs);
+  renderBench();
+});
 
 // ---------------------------------------------------------------- API page
 function renderApi() {

@@ -139,6 +139,10 @@ void test_open_server(const std::string& model) {
   CHECK(r && r->status == 200 && r->body.find("\"tokens\"") != std::string::npos &&
         r->body.find("\"generated\":") != std::string::npos && r->body.find("\"status\":\"ok\"") != std::string::npos);
   CHECK(r->body.find(model) == std::string::npos);  // no local path
+  r = c.Get("/v1/studio/models");
+  CHECK(r && r->status == 200 && r->body.find("\"catalog\":[") != std::string::npos &&
+        r->body.find("qwen3:4b") != std::string::npos);
+  CHECK(r->body.find(std::filesystem::path(model).parent_path().string()) == std::string::npos);  // no directories
 
   r = c.Get("/nope");
   CHECK(r && r->status == 404);
@@ -209,6 +213,8 @@ void test_api_key(const std::string& model) {
   CHECK(r && r->status == 401);
   r = c.Get("/v1/status");
   CHECK(r && r->status == 401);
+  r = c.Get("/v1/studio/models");
+  CHECK(r && r->status == 401);
   r = c.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer wrong-key-0123456789abc"}});
   CHECK(r && r->status == 401);
   r = c.Get("/v1/models", httplib::Headers{{"Authorization", "Basic dGVzdA=="}});
@@ -239,6 +245,8 @@ void test_metrics_disabled(const std::string& model) {
   r = c.Get("/studio");
   CHECK(r && r->status == 404);
   r = c.Get("/v1/status");
+  CHECK(r && r->status == 404);
+  r = c.Get("/v1/studio/models");
   CHECK(r && r->status == 404);
   r = c.Get("/health");
   CHECK(r && r->status == 200);

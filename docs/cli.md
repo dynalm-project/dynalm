@@ -277,7 +277,7 @@ dynalm serve <model> [options]
 | `--api-key-file FILE` | Require `Authorization: Bearer <key>` on every endpoint except `GET /health`; the key is the first line of FILE (or set `DYNALM_API_KEY`), at least 16 characters |
 | `--api-keys-file FILE` | Accept several keys, one per line (blank lines and lines starting with `#` are skipped; each at least 16 characters). Give each user or app its own key; to revoke one, delete its line and restart. Combines with `--api-key-file` and `DYNALM_API_KEY` |
 | `--disable-metrics` | Turn off `GET /metrics` (404) |
-| `--disable-studio` | Turn off DynaLM Studio (`GET /studio`) and `GET /v1/status` (404) |
+| `--disable-studio` | Turn off DynaLM Studio (`GET /studio`, `GET /v1/status`, `GET /v1/studio/models`; 404) |
 | `--allow-unauthenticated` | Allow a non-loopback `--host` without a key (only behind an authenticating gateway; [deployment.md](deployment.md)) |
 | `--spec ngram\|DRAFT` | Speculative decoding for every stream, same output as without it. `ngram`: drafts from text already in the conversation (good for summaries, code edits, extraction). `DRAFT`: a small model with the same vocabulary, a file or a name (for a Qwen2.5 target, `qwen2.5:0.5b`); it drafts for all streams in a few batched passes on the same device. A stream whose drafts keep failing stops drafting for a while. `/metrics`: `dynalm_spec_drafted_tokens_total`, `dynalm_spec_accepted_tokens_total` |
 | `--spec-k K` | With `--spec` or `--spec-eagle`: most drafted tokens per stream and step (default 4) |

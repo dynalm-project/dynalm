@@ -20,6 +20,8 @@
     <a class="rail-btn" href="#home" data-view="home" aria-label="Home" title="Home"></a>
     <a class="rail-btn" href="#chat" data-view="chat" aria-label="Chat" title="Chat"></a>
     <a class="rail-btn" href="#dashboard" data-view="dashboard" aria-label="Dashboard" title="Dashboard"></a>
+    <a class="rail-btn" href="#models" data-view="models" aria-label="Models" title="Models"></a>
+    <a class="rail-btn" href="#benchmarks" data-view="benchmarks" aria-label="Benchmarks" title="Benchmarks"></a>
     <span class="rail-sep"></span>
     <a class="rail-btn" href="#api" data-view="api" aria-label="Connect an app" title="Connect an app"></a>
     <span class="rail-grow"></span>
@@ -65,8 +67,8 @@
         <h2 class="section-title">Workspaces</h2>
         <div class="workspaces">
           <div class="ws ws-soon"><span class="ws-icon" data-icon="list"></span><span><strong>Requests</strong><small>Every request with its speed and result.</small></span><em>Coming next</em></div>
-          <div class="ws ws-soon"><span class="ws-icon" data-icon="box"></span><span><strong>Models</strong><small>Downloaded models, pull and switch.</small></span><em>Coming next</em></div>
-          <div class="ws ws-soon"><span class="ws-icon" data-icon="gauge"></span><span><strong>Benchmarks</strong><small>Measure this machine and keep the history.</small></span><em>Coming next</em></div>
+          <a class="ws" href="#models"><span class="ws-icon" data-icon="box"></span><span><strong>Models</strong><small>The models on this computer and the ones to download.</small></span><span class="start-arrow" data-icon="arrow"></span></a>
+          <a class="ws" href="#benchmarks"><span class="ws-icon" data-icon="gauge"></span><span><strong>Benchmarks</strong><small>Measure this server's speed and keep the history.</small></span><span class="start-arrow" data-icon="arrow"></span></a>
           <div class="ws ws-soon"><span class="ws-icon" data-icon="file"></span><span><strong>Logs</strong><small>The server log as it happens.</small></span><em>Coming next</em></div>
         </div>
 
@@ -139,6 +141,38 @@
       </div>
     </section>
 
+    <!-- Models -->
+    <section class="view" id="view-models" hidden>
+      <div class="page">
+        <h2 class="section-title">On this computer</h2>
+        <div class="panel panel-flush"><table class="table table-models" id="models-local"></table></div>
+        <p class="muted small" id="models-note"></p>
+        <h2 class="section-title">Ready to download</h2>
+        <p class="lead">Download one with <code>dynalm pull NAME</code>, then serve it with <code>dynalm serve NAME</code>. Switching and downloading from this page come next.</p>
+        <div class="panel panel-flush"><table class="table table-models" id="models-catalog"></table></div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section class="view" id="view-benchmarks" hidden>
+      <div class="page">
+        <div class="panel bench-run">
+          <div class="bench-copy">
+            <h3>Speed test</h3>
+            <p class="muted">Sends the same requests every time through this server's API: a fixed prompt of about 100 words and 128 output tokens, first for 1 user, then for 4 users at once. Measured in this browser; the history stays in this browser.</p>
+            <p class="bench-warn" id="bench-warn" hidden></p>
+          </div>
+          <div class="bench-actions">
+            <button class="btn btn-primary" id="bench-start" type="button">Run speed test</button>
+            <span class="muted small" id="bench-progress"></span>
+          </div>
+        </div>
+        <h2 class="section-title">Results</h2>
+        <div class="panel panel-flush"><table class="table table-bench" id="bench-table"></table></div>
+        <div class="bench-foot"><span class="muted small" id="bench-count"></span><button class="btn btn-ghost btn-sm" id="bench-clear" type="button" hidden>Clear history</button></div>
+      </div>
+    </section>
+
     <!-- API -->
     <section class="view" id="view-api" hidden>
       <div class="page">
@@ -152,6 +186,7 @@
             <tr><td><code>POST /v1/completions</code></td><td>Plain text completion</td></tr>
             <tr><td><code>GET /v1/models</code></td><td>The model this server runs</td></tr>
             <tr><td><code>GET /v1/status</code></td><td>Live state as JSON (this page uses it)</td></tr>
+            <tr><td><code>GET /v1/studio/models</code></td><td>Local models and the download list (this page uses it)</td></tr>
             <tr><td><code>GET /metrics</code></td><td>Prometheus metrics</td></tr>
             <tr><td><code>GET /health</code></td><td>Ready check</td></tr>
           </table>

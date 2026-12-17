@@ -4,9 +4,11 @@
 
 ### Added
 - DynaLM Studio (in development): `dynalm serve` shows a web page at `/studio` to chat with the
-  model and watch the server live (generation speed, memory, requests, latency, KV cache, expert
-  cache), and how to connect apps. Built into the binary; works offline. `GET /v1/status` returns
-  the same live state as JSON. `--disable-studio` turns both off.
+  model, watch the server live (generation speed, memory, requests, latency, KV cache, expert
+  cache), see the local and downloadable models, run a speed test with a fixed workload, and
+  connect apps. Built into the binary with the dynalm.in theme; works offline. `GET /v1/status`
+  returns the live state as JSON and `GET /v1/studio/models` the model lists. `--disable-studio`
+  turns them off.
 - DeepSeek-V2, V2-Lite and V3 models (GGUF architecture `deepseek2`): multi-head latent
   attention (MLA), leading dense layers, and DeepSeek-V3's sigmoid routing with selection bias.
   CPU only. Group-limited routing (`expert_group_count` > 1) is refused at load.

@@ -88,7 +88,7 @@ void usage() {
                "  --api-keys-file FILE    accept several keys, one per line ('#' comments); a key can be\n"
                "                          revoked by deleting its line and restarting\n"
                "  --disable-metrics       turn off GET /metrics\n"
-               "  --disable-studio        turn off DynaLM Studio (GET /studio) and GET /v1/status\n"
+               "  --disable-studio        turn off DynaLM Studio (GET /studio, /v1/status, /v1/studio/models)\n"
                "  --allow-unauthenticated bind a non-loopback --host without an API key (trusted networks\n"
                "                          behind an authenticating gateway only; see docs/security.md)\n"
                "Every option can also be set as DYNALM_<OPTION> (e.g. DYNALM_HTTP_THREADS=32)\n"
