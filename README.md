@@ -195,6 +195,23 @@ dynalm models --available                                                       
 - **Not supported yet:** the other i-quants (IQ1_M, IQ2_XS, IQ2_S, IQ3_XXS),
   TQ1_0 / TQ2_0 and MXFP4. Such a file is refused at load with the tensor and type named.
 
+**Mixture-of-experts models larger than RAM** (CPU, in development): `--experts-from-disk` keeps
+only the experts in use in a RAM cache and reads the rest from the model file. Measured on an
+Apple M4 Pro with a 4 GB expert cache, three models run within 8 GB:
+
+| Model (Q4_K_M) | File | Peak memory | 1 user |
+|---|---:|---:|---:|
+| DeepSeek-V2-Lite | 10.4 GB | 4.8 GiB | 16.2 tok/s |
+| Qwen3-30B-A3B | 18.6 GB | 5.1 GiB | 12.4 tok/s |
+| Qwen3-Next-80B-A3B | 48.4 GB | 5.6 GiB | 9.2 tok/s |
+
+```bash
+dynalm run Qwen3-30B-A3B-Q4_K_M.gguf --experts-from-disk --expert-cache 4GB
+```
+
+Larger models (Mixtral 8x7B with 12 GB, Qwen3-235B with 16 GB) are being measured. A test on a
+real 8 GB laptop is still to come. Details and first results: [docs/perf/moe-ssd-plan.md](docs/perf/moe-ssd-plan.md#small-memory-budgets-2026-12-18).
+
 ---
 
 ## Speed
