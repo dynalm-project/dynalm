@@ -30,7 +30,7 @@ models:
   - name: DynaLM (qwen2.5:1.5b)
     provider: openai
     model: qwen2.5:1.5b
-    apiBase: [http://127.0.0.1:8000/v1](http://127.0.0.1:8000/v1)
+    apiBase: http://127.0.0.1:8000/v1
     apiKey: dynalm-local
     defaultCompletionOptions:
       contextLength: 4096
@@ -52,7 +52,7 @@ Save the file (`Ctrl+S`). Continue reloads `config.yaml` automatically.
 ## Troubleshooting
 
 ### `prompt + max_new_tokens exceeds the KV cache capacity`
-Continue sends a large default token budget that can exceed DynaLM's default 2048-token KV cache. To fix this:
+Continue sends a large default token budget that can exceed DynaLM's default 4096-token KV cache (`--ctx N|auto`). To fix this:
 - Start `dynalm serve` with `--ctx 4096` or `--ctx 8192` and `--kv q8_0` (which halves KV cache memory).
 - Set `defaultCompletionOptions` (`contextLength` and `maxTokens`) in `config.yaml`.
 
