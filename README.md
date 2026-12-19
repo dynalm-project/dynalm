@@ -61,7 +61,7 @@ CPU and on your GPU, and it needs no internet once the model is downloaded.
 
 ```bash
 # 1. Install (Linux and macOS)
-curl -fsSL https://raw.githubusercontent.com/dynalm-project/dynalm/main/scripts/install.sh | sh
+curl -fsSL [https://raw.githubusercontent.com/dynalm-project/dynalm/main/scripts/install.sh](https://raw.githubusercontent.com/dynalm-project/dynalm/main/scripts/install.sh) | sh
 
 # 2. Download a model and chat with it
 dynalm pull qwen2.5:1.5b
@@ -310,7 +310,7 @@ All commands and options: [docs/cli.md](docs/cli.md).
 ## API server
 
 ```bash
-dynalm serve qwen2.5:1.5b          # http://127.0.0.1:8000/v1
+dynalm serve qwen2.5:1.5b          # [http://127.0.0.1:8000/v1](http://127.0.0.1:8000/v1)
 ```
 
 Open http://127.0.0.1:8000/studio for DynaLM Studio (in development): chat with the model and watch
@@ -319,7 +319,7 @@ speed, memory and requests live, in the browser. Details: [docs/api.md](docs/api
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+client = OpenAI(base_url="[http://127.0.0.1:8000/v1](http://127.0.0.1:8000/v1)", api_key="local")
 reply = client.chat.completions.create(
     model="qwen2.5:1.5b",
     messages=[{"role": "user", "content": "Give me three tips for clean code."}],
@@ -335,8 +335,9 @@ print(reply.choices[0].message.content)
 | `GET /health` | health check |
 | `GET /metrics` | Prometheus metrics |
 
-**Connect your tools:** in Open WebUI, LangChain, LlamaIndex, LiteLLM, Continue.dev or Cursor,
-set the OpenAI base URL to `http://127.0.0.1:8000/v1`.
+**Connect your tools:**
+- [Continue (VS Code)](docs/continue-vscode.md) — set the OpenAI base URL to `http://127.0.0.1:8000/v1`
+- Open WebUI, LangChain, LlamaIndex, LiteLLM, or Cursor — set the OpenAI base URL to `http://127.0.0.1:8000/v1`
 
 **Sharing on a network:**
 
@@ -448,7 +449,7 @@ plain fp32 CPU kernels, for debugging. `dynalm autotune` shows what each mode ru
 ## Build from source
 
 ```bash
-git clone https://github.com/dynalm-project/dynalm.git && cd dynalm
+git clone [https://github.com/dynalm-project/dynalm.git](https://github.com/dynalm-project/dynalm.git) && cd dynalm
 cmake --preset linux-release   # or macos-release, msvc-release, macos-metal, linux-vulkan, linux-cuda
 cmake --build --preset linux-release
 bash tools/ci/run_tests.sh build/linux-release
@@ -470,6 +471,7 @@ All options: [docs/build.md](docs/build.md).
 | [GPU guide](docs/gpu.md) | Metal, Vulkan, CUDA: setup and status |
 | [Command line](docs/cli.md) | every command and option |
 | [API](docs/api.md) | the OpenAI-compatible server |
+| [Continue (VS Code)](docs/continue-vscode.md) | setup and troubleshooting for Continue.dev |
 | [Configuration](docs/configuration.md) | `config.yaml` and environment variables |
 | [Deployment](docs/deployment.md) | running a server safely |
 | [Security](docs/security.md) | threat model and protections |
