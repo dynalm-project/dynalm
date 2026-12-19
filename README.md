@@ -335,8 +335,9 @@ print(reply.choices[0].message.content)
 | `GET /health` | health check |
 | `GET /metrics` | Prometheus metrics |
 
-**Connect your tools:** in Open WebUI, LangChain, LlamaIndex, LiteLLM, Continue.dev or Cursor,
-set the OpenAI base URL to `http://127.0.0.1:8000/v1`.
+**Connect your tools:**
+- [Continue (VS Code)](docs/continue-vscode.md) — set the OpenAI base URL to `http://127.0.0.1:8000/v1`
+- Open WebUI, LangChain, LlamaIndex, LiteLLM, or Cursor — set the OpenAI base URL to `http://127.0.0.1:8000/v1`
 
 **Sharing on a network:**
 
@@ -470,6 +471,7 @@ All options: [docs/build.md](docs/build.md).
 | [GPU guide](docs/gpu.md) | Metal, Vulkan, CUDA: setup and status |
 | [Command line](docs/cli.md) | every command and option |
 | [API](docs/api.md) | the OpenAI-compatible server |
+| [Continue (VS Code)](docs/continue-vscode.md) | setup and troubleshooting for Continue.dev |
 | [Configuration](docs/configuration.md) | `config.yaml` and environment variables |
 | [Deployment](docs/deployment.md) | running a server safely |
 | [Security](docs/security.md) | threat model and protections |
