@@ -53,7 +53,7 @@ Save the file (`Ctrl+S`). Continue reloads `config.yaml` automatically.
 
 ### `prompt + max_new_tokens exceeds the KV cache capacity`
 Continue sends a large default token budget that can exceed DynaLM's default 4096-token KV cache (`--ctx N|auto`). To fix this:
-- Start `dynalm serve` with `--ctx 4096` or `--ctx 8192` and `--kv q8_0` (which halves KV cache memory).
+- Start `dynalm serve` with a larger context, `--ctx 8192` or `--ctx auto` (sized from free RAM), and `--kv q8_0` (which halves KV cache memory).
 - Set `defaultCompletionOptions` (`contextLength` and `maxTokens`) in `config.yaml`.
 
 ### Changes to `--ctx` do not take effect

@@ -211,7 +211,7 @@ dynalm run <model> -p <prompt> [options]
 | `-t, --threads N` | Compute threads (default: physical cores; performance cores on hybrid CPUs) |
 | `-c, --ctx N` | Context / KV cache size in tokens (default 4096) |
 | `--batch N` | Max tokens per forward pass (default 256) |
-| `--kv f16\|f32` | KV cache precision (default f16) |
+| `--kv f16\|f32\|q8_0` | KV cache precision (default f16; `q8_0` halves its memory) |
 | `--int8-decode N` | DynaLM's CPU kernels (`--mode exact` on the CPU): int8 activations for matmuls of ≤ N rows (default 4, 64 on ARM64; 0 = off, making output independent of batching) |
 | `--gpu` / `--cpu` | Use the GPU (the default when it can run the model) / use the CPU. Same as `--backend gpu` / `--backend cpu` |
 | `--backend auto\|gpu\|cpu\|metal\|vulkan\|cuda` | Compute backend. `auto` (default): a GPU built into this binary (CUDA, then Metal, then Vulkan) when it starts and runs the model, else the CPU (the reason is logged). Each GPU needs its build option (`-DENABLE_METAL/VULKAN/CUDA=ON`); see [gpu.md](gpu.md). `DYNACORE_GPU_INDEX=N` picks the N-th GPU of that kind |
@@ -264,7 +264,7 @@ dynalm serve <model> [options]
 | `-t, --threads N\|auto` | Compute threads |
 | `-c, --ctx N\|auto` | KV cache capacity in tokens (auto: sized from free RAM) |
 | `--batch N\|auto` | Max tokens per forward pass |
-| `--kv f16\|f32` | KV cache precision |
+| `--kv f16\|f32\|q8_0` | KV cache precision (default f16; `q8_0` halves its memory) |
 | `--int8-decode N` | int8 activations for matmuls of ≤ N rows (default 4; 0 = off) |
 | `--max-active N` | Concurrent requests before answering 503 (default 64). The scheduler generates for at most 64 at once; above 64, the others wait in its queue until a stream finishes |
 | `--policy P` | `balanced` (default), `latency` (smooth streaming, slower first token under load) or `throughput` (fast first token, burstier streaming) |
