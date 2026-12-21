@@ -437,9 +437,12 @@ void test_device_plan() {
   CHECK((plan_devices(dense, cpu, metal, true).candidates == std::vector<K>{K::kGgmlCpu}));
   p = plan_devices(dense, cpu, none, false);
   CHECK(p.candidates.empty() && p.native_cpu_last && p.note.find("ENABLE_GGML_CPU") != std::string::npos);
-  ModelConfig yarn = dense;
+  ModelConfig yarn = dense;  // YaRN runs on ggml's rope_yarn too
   yarn.rope.scaling = RopeScaling::kYarn;
-  p = plan_devices(yarn, cpu, metal, true);
+  CHECK((plan_devices(yarn, cpu, metal, true).candidates == std::vector<K>{K::kGgmlCpu}));
+  ModelConfig llama3_rope = dense;  // Llama 3 RoPE scaling: DynaLM's kernels only
+  llama3_rope.rope.scaling = RopeScaling::kLlama3;
+  p = plan_devices(llama3_rope, cpu, metal, true);
   CHECK(p.candidates.empty() && p.native_cpu_last);
   DeviceRequest native;
   p = plan_devices(dense, native, metal, true);
@@ -828,7 +831,9 @@ void test_device_selection(const std::string& dir, bool gpu_usable, DeviceKind g
   c = base;
   c.rope.scaling = RopeScaling::kLinear;
   CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
-  c.rope.scaling = RopeScaling::kYarn;
+  c.rope.scaling = RopeScaling::kYarn;  // ggml's rope_yarn
+  CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
+  c.rope.scaling = RopeScaling::kLlama3;
   CHECK(!gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
   c = base;
   c.has_rope_local = true;

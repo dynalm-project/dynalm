@@ -29,9 +29,8 @@ class QwenArchitecture final : public ModelArchitecture {
     c.attn_qk_norm = c.architecture == "qwen3" || c.architecture == "qwen3moe";
     c.moe.normalize_topk = c.architecture == "qwen3moe";  // Qwen2-MoE: norm_topk_prob = false
     c.tied_embeddings = !w.has(TensorRole::kOutput);
-    if (c.rope.scaling == RopeScaling::kYarn) {
-      return Unsupported("Qwen with YaRN RoPE scaling is not supported yet");
-    }
+    // YaRN (e.g. DeepSeek-R1-0528-Qwen3-8B: factor 4 over 32768) runs on the
+    // generic RoPE: the CPU kernel and the GPU graph both implement ggml's rope_yarn.
     return Status::Ok();
   }
 };
