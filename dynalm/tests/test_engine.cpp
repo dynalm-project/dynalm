@@ -1259,6 +1259,20 @@ void test_deepseek_pretokenizers() {
   CHECK(split(llm, "a\nb") == (V{"a", "\n", "b"}));
   CHECK(split(llm, "x, y") == (V{"x", ",", " y"}));
   CHECK(split(llm, "end  ") == (V{"end", "  "}));                   // \s+$
+  // deepseek-coder, seed-coder, tekken (token IDs also checked against llama-tokenize
+  // on a 168 KB mixed text with the real vocabularies); granite-docling, minicpm5 mapped.
+  const auto coder = PreTokenizer::kDeepSeekCoder, seed = PreTokenizer::kSeedCoder, tek = PreTokenizer::kTekken;
+  CHECK(*pretokenizer_from_name("deepseek-coder") == coder && *pretokenizer_from_name("seed-coder") == seed &&
+        *pretokenizer_from_name("tekken") == tek);
+  CHECK(*pretokenizer_from_name("granite-docling") == PreTokenizer::kGpt2);
+  CHECK(*pretokenizer_from_name("minicpm5") == PreTokenizer::kLlama3);
+  CHECK(split(coder, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(coder, "x123") == (V{"x", "1", "2", "3"}));             // \p{N} single digits
+  CHECK(split(coder, "a, b\nc") == (V{"a", ",", " b", "\n", "c"}));
+  CHECK(split(seed, "x.\n\ny") == (V{"x", ".", "\n\n", "y"}));      // no [\r\n]* after punctuation
+  CHECK(split(seed, "12") == (V{"1", "2"}));
+  CHECK(split(tek, "I'm XMLHttp") == (V{"I", "'m", " XMLHttp"}));    // no contraction suffix
+  CHECK(split(tek, "a123") == (V{"a", "1", "2", "3"}));
 }
 
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
@@ -1315,7 +1329,8 @@ void test_tokenizer_support(const std::filesystem::path& dir) {
   CHECK(gguf::check_tokenizer_kind("gpt2", "qwen2").ok());
   CHECK(gguf::check_tokenizer_kind("gpt2", "").ok());  // no pre key: the GPT-2 split
   CHECK(gguf::check_tokenizer_kind("llama", "").ok());
-  CHECK(!gguf::check_tokenizer_kind("gpt2", "deepseek-coder").ok());
+  CHECK(gguf::check_tokenizer_kind("gpt2", "deepseek-coder").ok());
+  CHECK(!gguf::check_tokenizer_kind("gpt2", "jais").ok());
   CHECK(!gguf::check_tokenizer_kind("rwkv", "").ok());
 
   // GGUF header peek: architecture and tokenizer keys, and what a short read misses.
@@ -1328,7 +1343,7 @@ void test_tokenizer_support(const std::filesystem::path& dir) {
 
   // A GGUF with an unknown pre-tokenizer: supported architecture, unsupported tokenizer.
   test::TinyModelSpec bad;
-  bad.pre = "deepseek-coder";
+  bad.pre = "jais";
   const std::string bad_path = (dir / "tiny-badpre.gguf").string();
   CHECK(test::write_file(bad_path, test::tiny_model_gguf(bad)));
   auto bf = gguf::GgufFile::open(bad_path);
