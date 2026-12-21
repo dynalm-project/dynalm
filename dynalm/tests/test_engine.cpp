@@ -1071,6 +1071,16 @@ void test_chat_templates() {
   CHECK(*dsv2->apply(msgs, true) == "User: hi\n\nAssistant: hello<｜end▁of▁sentence｜>User: sum\n\nAssistant:");
   CHECK(*dsv2->apply(with_sys, false) == "Be brief.\n\nUser: x\n\n");
 
+  // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
+  auto gcode = ChatTemplate::from_jinja(
+      "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
+      "{% elif message['role'] == 'system' %}\n{{ 'System:\n' + message['content'] + '\n\n' }}"
+      "{% elif message['role'] == 'assistant' %}{{ 'Answer:\n'  + message['content'] + '\n\n' }}{% endif %}\n"
+      "{% if loop.last and add_generation_prompt %}\n{{ 'Answer:\n' }}{% endif %}{% endfor %}");
+  CHECK(gcode.ok() && gcode->format() == ChatFormat::kGraniteCode);
+  CHECK(*gcode->apply(with_sys, true) == "System:\nBe brief.\n\nQuestion:\nx\n\nAnswer:\n");
+  CHECK(*gcode->apply(msgs, false) == "Question:\nhi\n\nAnswer:\nhello\n\nQuestion:\nsum\n\n");
+
   // Phi-4-mini: the tag is built from the role, no newlines.
   auto phi4 = ChatTemplate::from_jinja(
       "{% for message in messages %}{% if message['role'] == 'system' and 'tools' in message %}"
