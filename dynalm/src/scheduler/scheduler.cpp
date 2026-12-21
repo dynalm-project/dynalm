@@ -1,5 +1,7 @@
 #include "scheduler/scheduler.h"
 
+#include <chrono>
+
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -41,7 +43,8 @@ bool parse_scheduler_policy(std::string_view s, SchedulerPolicy& out) {
   return true;
 }
 
-int32_t choose_draft_length(double accept, int32_t k_max, std::span<const double> step_ms, int32_t base_rows) {
+int32_t choose_draft_length(double accept, int32_t k_max, std::span<const double> step_ms, int32_t base_rows,
+                            double draft_ms) {
   if (k_max <= 0) return 0;
   // Known points (rows, ms).
   std::vector<std::pair<double, double>> known;
@@ -67,7 +70,7 @@ int32_t choose_draft_length(double accept, int32_t k_max, std::span<const double
   for (int32_t k = 0; k <= k_max; ++k) {
     tokens += term;  // expected tokens with k drafts: 1 + a + ... + a^k
     term *= a;
-    const double rate = tokens / cost(base_rows + 1 + k);
+    const double rate = tokens / (cost(base_rows + 1 + k) + draft_ms * k);
     if (rate > best_rate * (1 + 1e-9)) {
       best_rate = rate;
       best = k;
@@ -841,16 +844,35 @@ void Scheduler::draft_with_eagle(uint64_t step_no) {
 
 void Scheduler::draft_with_model(uint64_t step_no) {
   std::vector<BatchDrafter::Request> reqs;
+  int32_t decode_rows = 0;
+  for (const Entry& e : running_) {
+    decode_rows += !is_terminal(e.seq->status()) && e.seq->status() == SequenceStatus::kDecode && e.seq->pending() == 1;
+  }
   for (Entry& e : running_) {
     e.spec_model_drafts.clear();
     if (is_terminal(e.seq->status()) || e.seq->status() != SequenceStatus::kDecode || e.seq->pending() != 1) continue;
     if (step_no < e.spec_resume_step || e.constraint) continue;
     const int32_t left = e.seq->stop().max_new_tokens - e.seq->generated() - 1;
-    const int32_t k = std::min(config_.spec_k, left);
+    int32_t k = std::min(config_.spec_k, left);
+    if (k > 0 && config_.spec_cost_aware) {
+      // Draft only what pays for itself: each draft costs a pass of the draft
+      // model on top of the extra verified row (acceptance stays as measured).
+      if (e.spec_accept_ema < 0.25) e.spec_accept_ema = 0.5;  // probing again after a pause
+      k = choose_draft_length(e.spec_accept_ema, k, decode_ms_by_rows_, decode_rows - 1, draft_pass_ema_ms_);
+    }
     if (k <= 0) continue;
     reqs.push_back({e.id, e.seq->tokens(), k, &e.spec_model_drafts});
   }
+  if (reqs.empty()) return;
+  const int64_t passes0 = draft_->forward_passes();
+  const auto t0 = std::chrono::steady_clock::now();
   draft_->propose(reqs);
+  const int64_t passes = draft_->forward_passes() - passes0;
+  if (passes > 0) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+                      static_cast<double>(passes);
+    draft_pass_ema_ms_ = draft_pass_ema_ms_ == 0 ? ms : 0.8 * draft_pass_ema_ms_ + 0.2 * ms;
+  }
 }
 
 std::vector<StepTrace> Scheduler::take_step_trace() {

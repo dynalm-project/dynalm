@@ -511,6 +511,9 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     ENGINE_ASSIGN_OR_RETURN(e->drafter_, BatchDrafter::create(*e->draft_transformer_, *e->draft_kv_,
                                                               *e->draft_model_->tokenizer, *e->model_->tokenizer));
     if (opts.scheduler.spec_k <= 0) opts.scheduler.spec_k = 4;
+    // Draft length from measured costs, the draft model's passes included: with a
+    // fixed k a low-acceptance stream paid k draft passes per step for nothing.
+    opts.scheduler.spec_cost_aware = true;
     LOG_INFO("Speculative decoding: draft model {} ({}), up to {} drafts per stream",
              dc.name.empty() ? dc.architecture : dc.name, e->draft_model_->quantization, opts.scheduler.spec_k);
   }

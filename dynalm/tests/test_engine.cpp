@@ -2140,6 +2140,9 @@ void test_choose_draft_length() {
   CHECK(choose_draft_length(0.0, 8, mild, 0) == 0);  // nothing accepted: drafts only cost
   CHECK(choose_draft_length(0.7, 2, mild, 0) == 2);  // capped by k_max
   CHECK(choose_draft_length(0.7, 0, mild, 0) == 0);
+  // A draft model's passes count too: free extra rows but a 20 ms draft pass.
+  CHECK(choose_draft_length(0.3, 6, flat, 0, 20.0) == 0);  // 1.3 tokens / 70 ms < 1 / 50 ms
+  CHECK(choose_draft_length(0.9, 6, flat, 0, 20.0) == 4);  // 4.095 tokens / 130 ms is the best rate
 }
 
 void test_cpu_report() {

@@ -62,7 +62,8 @@ class NgramDrafter final : public Drafter {
 
 class ModelDrafter final : public Drafter {
  public:
-  // The draft model must use the target's vocabulary (same token texts).
+  // The draft model must use the target's vocabulary (same token texts; up to 128
+  // padding ids more or fewer are allowed).
   static Result<std::unique_ptr<ModelDrafter>> create(Transformer& draft, KvBlockPool& cache,
                                                       const Tokenizer& draft_tokenizer,
                                                       const Tokenizer& target_tokenizer);
@@ -71,11 +72,12 @@ class ModelDrafter final : public Drafter {
   Status status() const { return status_; }
 
  private:
-  ModelDrafter(Transformer& draft, KvBlockPool& cache);
+  ModelDrafter(Transformer& draft, KvBlockPool& cache, int32_t shared_vocab);
   Status feed(std::span<const TokenId> tokens, TokenId& next);
 
   Transformer& model_;
   KvBlockTable kv_;
+  int32_t shared_vocab_;           // ids valid in both models
   std::vector<TokenId> computed_;  // tokens whose K/V is in kv_
   std::vector<float> logits_;
   std::vector<int32_t> positions_;
@@ -93,7 +95,8 @@ class ModelDrafter final : public Drafter {
 // never fails a request. Greedy drafts; verification (Scheduler) is exact.
 class BatchDrafter {
  public:
-  // `draft` must use the target's vocabulary (same token texts).
+  // `draft` must use the target's vocabulary (same token texts; up to 128 padding
+  // ids more or fewer are allowed).
   static Result<std::unique_ptr<BatchDrafter>> create(Transformer& draft, KvBlockPool& cache,
                                                       const Tokenizer& draft_tokenizer, const Tokenizer& target_tokenizer);
   struct Request {
@@ -108,7 +111,8 @@ class BatchDrafter {
   int64_t forward_passes() const { return passes_; }
 
  private:
-  BatchDrafter(Transformer& draft, KvBlockPool& cache) : model_(draft), cache_(cache) {}
+  BatchDrafter(Transformer& draft, KvBlockPool& cache, int32_t shared_vocab)
+      : model_(draft), cache_(cache), shared_vocab_(shared_vocab) {}
   struct Stream {
     explicit Stream(KvBlockPool& pool) : kv(pool) {}
     KvBlockTable kv;
@@ -119,6 +123,7 @@ class BatchDrafter {
 
   Transformer& model_;
   KvBlockPool& cache_;
+  int32_t shared_vocab_;  // ids valid in both models
   std::unordered_map<uint64_t, std::unique_ptr<Stream>> streams_;
   std::vector<float> logits_;
   Status status_;

@@ -66,11 +66,13 @@ void usage() {
                "  --top-k K, --top-p P, --min-p P\n"
                "  --repeat-penalty R, --presence-penalty P, --frequency-penalty F, --repeat-last-n N\n"
                "  --seed S              RNG seed (reproducible output)\n"
-               "speculative decoding (single sequence, DD-044):\n"
-               "  --spec ngram|DRAFT    prompt-lookup drafter, or a draft model sharing the vocabulary\n"
+               "speculative decoding (DD-044):\n"
+               "  --spec ngram|DRAFT    prompt-lookup drafter, or a draft model sharing the vocabulary; runs\n"
+               "                        on the device that runs the model (GPU first), drafting only as\n"
+               "                        much as pays off by measured step and draft costs\n"
                "  --spec-k K            most tokens drafted per step (default 4)\n"
-               "  --spec-fixed          always draft K; by default k is chosen from {0, 3, K} by measured\n"
-               "                        tokens/s, and speculation turns off when it is slower (DD-062)\n");
+               "  --spec-fixed          CPU path: always draft K; by default k is chosen from {0, 3, K} by\n"
+               "                        measured tokens/s, and speculation turns off when it is slower (DD-062)\n");
 }
 
 bool parse_int(std::string_view s, int& out) {
@@ -340,10 +342,18 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     return 1;
   }
 
-  if (!spec.empty()) {
+  // The single-sequence speculative path runs on the CPU only. When the GPU may
+  // run the model (--backend auto/gpu), speculate in the Engine instead, as
+  // `dynalm serve --spec` does: same drafters, on the device that runs the model.
+  const bool engine_spec = !spec.empty() && !spec_fixed && (opts.backend_auto || opts.backend != DeviceKind::kCpu);
+  if (!spec.empty() && !engine_spec) {
     params.max_tokens = max_tokens;
     return run_speculative(path, spec, spec_k, !spec_fixed, prompt, system, chat, stream, threads, ctx, batch > 0 ? batch : 256,
                            opts, params);
+  }
+  if (engine_spec) {
+    opts.scheduler.spec_k = spec_k;
+    if (spec != "ngram") opts.draft_model_path = spec;
   }
 
   const Stopwatch load_timer;
