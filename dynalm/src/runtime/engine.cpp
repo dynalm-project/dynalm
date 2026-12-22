@@ -367,6 +367,7 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   if (gpu_device && opts.device_scheduler_defaults && opts.scheduler.policy == SchedulerPolicy::kBalanced) {
     opts.scheduler.prefill_token_budget = kGpuMixedPrefillBudget;
     opts.scheduler.max_prefill_chunk = kGpuMaxPrefillChunk;
+    opts.scheduler.decode_protect = kGpuDecodeProtect;
     opts.scheduler.decode_latency_target = kGpuDecodeLatencyTarget;
     opts.scheduler.decode_protect_predictive = kGpuDecodePredictive;
     opts.scheduler.protected_prefill_min = kGpuProtectedPrefillMin;
