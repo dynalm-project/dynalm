@@ -202,6 +202,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUp, l, L.w_up));
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateUp, l, L.w_gate_up));
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDown, l, L.w_down));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnGateBias, l, L.b_gate));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnUpBias, l, L.b_up));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnDownBias, l, L.b_down));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm, l, L.post_ffn_norm));
@@ -1133,7 +1134,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       } else {
         gate = cols_of(ff_a, 0, ff);
         up = ff_b;
-        backend_.matmul(xn, L.w_gate, nullptr, gate);
+        backend_.matmul(xn, L.w_gate, present(L.b_gate) ? &L.b_gate : nullptr, gate);
         backend_.matmul(xn, L.w_up, present(L.b_up) ? &L.b_up : nullptr, up);
       }
       mark(ForwardOp::kMlpUp);

@@ -252,6 +252,7 @@ constexpr NameRole kLayer[] = {
     {"ffn_down.weight", TensorRole::kFfnDown},
     {"ffn_up.bias", TensorRole::kFfnUpBias},
     {"ffn_down.bias", TensorRole::kFfnDownBias},
+    {"ffn_gate.bias", TensorRole::kFfnGateBias},
     {"post_ffw_norm.weight", TensorRole::kPostFfnNorm},
     {"ffn_gate_inp.weight", TensorRole::kFfnRouter},
     {"ffn_gate_exps.weight", TensorRole::kFfnGateExperts},

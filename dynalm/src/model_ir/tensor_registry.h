@@ -58,6 +58,7 @@ enum class TensorRole : uint8_t {
   kFfnDown,
   kFfnUpBias,
   kFfnDownBias,
+  kFfnGateBias,
   kPostFfnNorm,
 
   // Per layer: MoE (Phase 25). Expert tensors are 3-D [experts, rows, cols].

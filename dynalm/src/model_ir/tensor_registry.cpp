@@ -13,7 +13,7 @@ std::string_view tensor_role_name(TensorRole r) {
       "attn_q_bias", "attn_k_bias", "attn_v_bias", "attn_qkv_bias", "attn_output",
       "attn_output_bias", "attn_q_norm", "attn_k_norm", "post_attn_norm",
       "ffn_norm", "ffn_norm_bias", "ffn_gate", "ffn_up", "ffn_gate_up", "ffn_down",
-      "ffn_up_bias", "ffn_down_bias", "post_ffn_norm",
+      "ffn_up_bias", "ffn_down_bias", "ffn_gate_bias", "post_ffn_norm",
       "ffn_router", "ffn_gate_experts", "ffn_up_experts", "ffn_down_experts",
       "ffn_shared_router", "ffn_gate_shared", "ffn_up_shared", "ffn_down_shared",
       "attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a", "attn_kv_a_norm", "attn_kv_b", "attn_k_b", "attn_v_b",
