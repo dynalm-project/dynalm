@@ -315,6 +315,79 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
 
 inline std::vector<uint8_t> tiny_model_gguf(const TinyModelSpec& m = {}) { return tiny_model_writer(m).bytes(); }
 
+// A tiny synthetic EmbeddingGemma GGUF (arch gemma-embedding): 2 layers,
+// hidden 128, 4 query heads / 2 KV heads of 32, FFN 256, non-causal attention,
+// mean pooling, sandwich norms, QK-norm, and two dense projection heads
+// (128 -> 256 -> 64) for testing pooled embeddings and /v1/embeddings offline.
+inline std::vector<uint8_t> tiny_gemma_embedding_gguf(bool with_dense = true, uint32_t seed = 13) {
+  GgufWriter w;
+  const std::string a = "gemma-embedding";
+  constexpr int32_t kLayers = 2, kHidden = 128, kHeads = 4, kKvHeads = 2, kFfn = 256, kMid = 256, kOut = 64;
+  constexpr int32_t kHd = kHidden / kHeads, kKvd = kHd * kKvHeads;
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-gemma-embedding");
+  w.kv_u32(a + ".block_count", kLayers);
+  w.kv_u32(a + ".context_length", 1024);
+  w.kv_u32(a + ".embedding_length", kHidden);
+  w.kv_u32(a + ".feed_forward_length", kFfn);
+  w.kv_u32(a + ".attention.head_count", kHeads);
+  w.kv_u32(a + ".attention.head_count_kv", kKvHeads);
+  w.kv_u32(a + ".attention.sliding_window", 64);
+  w.kv_f32(a + ".rope.freq_base", 1000000.0f);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  w.kv_bool(a + ".attention.causal", false);
+  w.kv_u32(a + ".pooling_type", 1);  // mean pooling
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto vocab = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "qwen2");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(vocab - 1));
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);
+
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("token_embd.weight", 8, {kHidden, vocab}, q8_0_bytes(rnd(kHidden * vocab, 0.5f)));
+  w.tensor("output_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+  if (with_dense) {
+    w.tensor("dense_2.weight", 8, {kHidden, kMid}, q8_0_bytes(rnd(kHidden * kMid, 0.1f)));
+    w.tensor("dense_3.weight", 8, {kMid, kOut}, q8_0_bytes(rnd(kMid * kOut, 0.1f)));
+  }
+  for (int l = 0; l < kLayers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+    w.tensor(p + "attn_q.weight", 8, {kHidden, kHidden}, q8_0_bytes(rnd(kHidden * kHidden, 0.15f)));
+    w.tensor(p + "attn_k.weight", 8, {kHidden, kKvd}, q8_0_bytes(rnd(kHidden * kKvd, 0.15f)));
+    w.tensor(p + "attn_v.weight", 8, {kHidden, kKvd}, q8_0_bytes(rnd(kHidden * kKvd, 0.15f)));
+    w.tensor(p + "attn_q_norm.weight", 0, {kHd}, f32_bytes(ones(kHd)));
+    w.tensor(p + "attn_k_norm.weight", 0, {kHd}, f32_bytes(ones(kHd)));
+    w.tensor(p + "attn_output.weight", 8, {kHidden, kHidden}, q8_0_bytes(rnd(kHidden * kHidden, 0.1f)));
+    w.tensor(p + "post_attention_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+    w.tensor(p + "ffn_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+    w.tensor(p + "ffn_gate.weight", 8, {kHidden, kFfn}, q8_0_bytes(rnd(kHidden * kFfn, 0.12f)));
+    w.tensor(p + "ffn_up.weight", 8, {kHidden, kFfn}, q8_0_bytes(rnd(kHidden * kFfn, 0.12f)));
+    w.tensor(p + "ffn_down.weight", 8, {kFfn, kHidden}, q8_0_bytes(rnd(kFfn * kHidden, 0.08f)));
+    w.tensor(p + "post_ffw_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+  }
+  return w.bytes();
+}
+
 // A tiny synthetic DeepSeek-V2/V3 GGUF (arch deepseek2): 3 layers, hidden 128,
 // 4 heads, multi-head latent attention (q_lora 64, kv_lora 64, nope 32, rope 16,
 // v 32), YaRN (factor 4), one dense layer, then 8 routed experts (2 used) and

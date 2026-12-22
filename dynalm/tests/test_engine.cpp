@@ -782,7 +782,7 @@ void test_attn_prescale_q() {
     CHECK(a != nullptr);
     if (!a->configure(c, w).ok()) continue;  // needs tensors to configure
     ++configured;
-    const bool gemma = id == "gemma" || id == "gemma2" || id == "gemma3";
+    const bool gemma = id == "gemma" || id == "gemma2" || id == "gemma3" || id == "gemma-embedding";
     if (c.attn_prescale_q != gemma) std::fprintf(stderr, "attn_prescale_q wrong for %.*s\n", static_cast<int>(id.size()), id.data());
     CHECK(c.attn_prescale_q == gemma);
   }

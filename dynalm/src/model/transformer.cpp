@@ -154,6 +154,17 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   ENGINE_RETURN_IF_ERROR(vec(TensorRole::kOutputNormBias, -1, output_norm_b_));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kOutput, -1, lm_head_));
   if (!present(lm_head_)) lm_head_ = tok_embd_;  // tied embeddings
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense2Out, -1, dense2_out_));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense3Out, -1, dense3_out_));
+  if (c.is_embedding() && (present(dense2_out_) || present(dense3_out_))) {
+    ENGINE_ASSIGN_OR_RETURN(embed_pool_dev_, device_scratch(1, c.hidden_size));
+    if (present(dense2_out_)) {
+      ENGINE_ASSIGN_OR_RETURN(dense2_dev_, device_scratch(1, dense2_out_.dim(0)));
+    }
+    if (present(dense3_out_)) {
+      ENGINE_ASSIGN_OR_RETURN(dense3_dev_, device_scratch(1, dense3_out_.dim(0)));
+    }
+  }
   // LongRoPE picks its factors by context once, as llama.cpp does: the long
   // ones when a sequence can exceed the original training context.
   const Tensor* long_f = w.find(TensorRole::kRopeFreqsLong);
@@ -881,11 +892,32 @@ Status Transformer::forward(std::span<const TokenId> tokens, std::span<const int
 
 Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
                                   const ExecutionPlan* plan) {
+  return forward_impl(seqs, cache, logits, {}, plan);
+}
+
+Status Transformer::forward_embed(std::span<const TokenId> tokens, KvBlockPool& cache,
+                                  std::span<const int32_t> block_table, std::span<float> out) {
+  if (!config_.is_embedding()) {
+    return Unsupported("model is not an embedding model (no pooling_type configured)");
+  }
+  if (tokens.empty()) return InvalidArgument("embed: empty token list");
+  const auto dim = static_cast<size_t>(config_.embedding_dim());
+  if (out.size() != dim) {
+    return InvalidArgument("embed: output buffer must have length " + std::to_string(dim));
+  }
+  const SeqBatch one{tokens, 0, block_table, /*want_logits=*/false};
+  return forward_impl({&one, 1}, cache, {}, out, nullptr);
+}
+
+Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
+                                 std::span<float> embed_out, const ExecutionPlan* plan) {
   const ModelConfig& c = config_;
+  const bool do_embed = !embed_out.empty();
   // --- validate and flatten the batch ---
   batch_tokens_.clear();
   batch_pos_.clear();
   batch_seq_.clear();
+  batch_seq_len_.clear();
   logit_rows_.clear();
   const int32_t bs = cache.geometry().block_size;
   for (size_t si = 0; si < seqs.size(); ++si) {
@@ -905,7 +937,8 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
       batch_pos_.push_back(sb.start_pos + static_cast<int32_t>(i));
       batch_seq_.push_back(static_cast<int32_t>(si));
     }
-    if (sb.want_logits) {
+    batch_seq_len_.push_back(static_cast<int32_t>(sb.tokens.size()));
+    if (sb.want_logits && !do_embed) {
       if (sb.logits_last < 1 || static_cast<size_t>(sb.logits_last) > sb.tokens.size()) {
         return InvalidArgument("forward: logits_last must be in [1, tokens]");
       }
@@ -915,7 +948,7 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
   }
   if (batch_tokens_.empty()) return InvalidArgument("forward: empty batch");
   if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
-  if (logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
+  if (!do_embed && logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
     return InvalidArgument("forward: logits buffer must hold " + std::to_string(logit_rows_.size()) + " rows");
   }
   const auto m = static_cast<int64_t>(batch_tokens_.size());
@@ -1053,6 +1086,10 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
       ap.prescale_q = c.attn_prescale_q;
       ap.softcap = c.attn_logit_softcap;
       ap.sliding_window = c.layer_uses_sliding_window(l) ? c.sliding_window : 0;
+      if (do_embed) {
+        ap.causal = c.causal_attention;
+        ap.seq_len = batch_seq_len_;
+      }
       backend_.attention(ap);
       mark(ForwardOp::kAttention);
       if (c.attn_output_gate) {
@@ -1115,6 +1152,97 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
     if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
     backend_.add(x, o, x);
     mark(ForwardOp::kMlpDown);
+  }
+
+  // Embedding path: output norm over all rows, pool, optional dense heads, L2 norm.
+  if (do_embed) {
+    norm(x, output_norm_, output_norm_b_, xn);
+    Status dev_error = moe_error_.ok() ? backend_.take_error() : Status::Ok();
+    if (!moe_error_.ok()) {
+      Status st = moe_error_;
+      moe_error_ = Status::Ok();
+      (void)backend_.take_error();
+      return st;
+    }
+    if (!dev_error.ok()) return dev_error;
+
+    const int64_t h = c.hidden_size;
+    embed_host_.resize(static_cast<size_t>(m * h));
+    if (backend_.host_accessible()) {
+      for (int64_t r = 0; r < m; ++r) {
+        const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(xn.data()) + r * xn.stride(0));
+        std::copy_n(src, h, embed_host_.data() + r * h);
+      }
+    } else {
+      backend_.download(xn, embed_host_);
+    }
+
+    // Pool into the first `h` floats (either embed_out directly or temp buffer for dense heads).
+    const bool has_dense = present(dense2_out_);
+    std::vector<float> pooled_tmp;
+    float* pooled = nullptr;
+    if (has_dense) {
+      pooled_tmp.assign(static_cast<size_t>(h), 0.0f);
+      pooled = pooled_tmp.data();
+    } else {
+      std::fill(embed_out.begin(), embed_out.end(), 0.0f);
+      pooled = embed_out.data();
+    }
+    switch (c.pooling) {
+      case PoolingType::kMean: {
+        const float inv = 1.0f / static_cast<float>(m);
+        for (int64_t r = 0; r < m; ++r) {
+          const float* row = embed_host_.data() + r * h;
+          for (int64_t i = 0; i < h; ++i) pooled[i] += row[i];
+        }
+        for (int64_t i = 0; i < h; ++i) pooled[i] *= inv;
+        break;
+      }
+      case PoolingType::kCls:
+        std::copy_n(embed_host_.data(), h, pooled);
+        break;
+      case PoolingType::kLast:
+        std::copy_n(embed_host_.data() + (m - 1) * h, h, pooled);
+        break;
+      case PoolingType::kNone:
+        return Internal("embed called with PoolingType::kNone");
+    }
+
+    if (has_dense) {
+      TensorView in_v = rows_of(embed_pool_dev_, 1);
+      Tensor up_keep;
+      if (backend_.host_accessible()) {
+        std::copy_n(pooled, h, static_cast<float*>(in_v.data()));
+      } else {
+        ENGINE_ASSIGN_OR_RETURN(Tensor host_in, Tensor::empty(DType::kF32, TensorShape{1, h}));
+        std::copy_n(pooled, h, static_cast<float*>(host_in.data()));
+        ENGINE_ASSIGN_OR_RETURN(up_keep, backend_.upload(host_in));
+        in_v = up_keep.view();
+      }
+      TensorView out_v = rows_of(dense2_dev_, 1);
+      backend_.matmul(in_v, dense2_out_, nullptr, out_v);
+      if (present(dense3_out_)) {
+        const TensorView out3 = rows_of(dense3_dev_, 1);
+        backend_.matmul(out_v, dense3_out_, nullptr, out3);
+        out_v = out3;
+      }
+      Status proj_err = backend_.take_error();
+      if (!proj_err.ok()) return proj_err;
+      if (backend_.host_accessible()) {
+        std::copy_n(static_cast<const float*>(out_v.data()), embed_out.size(), embed_out.data());
+      } else {
+        backend_.download(out_v, embed_out);
+      }
+    }
+
+    // L2 normalize so cosine similarity equals dot product.
+    double sq = 0.0;
+    for (float val : embed_out) sq += static_cast<double>(val) * static_cast<double>(val);
+    const float norm_val = static_cast<float>(std::sqrt(sq));
+    const float inv_norm = norm_val > 1e-12f ? 1.0f / norm_val : 0.0f;
+    for (float& val : embed_out) val *= inv_norm;
+    batch_rec_.clear();
+    return Status::Ok();
   }
 
   // Logits only for requested rows: gather them into contiguous scratch,

@@ -47,6 +47,13 @@ struct AttentionParams {
   // rounds Q to fp16 and accumulates QK in fp16 on ARM, so the order changes
   // the low bits. Neither order is more accurate.
   bool prescale_q = false;
+  // True for autoregressive causal masking (keys <= pos). False for
+  // bidirectional encoder attention (embedding models): each query row attends
+  // to all keys in [0, seq_len[row_seq[r]]), narrowed symmetrically when
+  // sliding_window > 0 (|t - pos| < sliding_window).
+  bool causal = true;
+  // Valid token count per sequence when causal == false (ignored if causal).
+  std::span<const int32_t> seq_len;
 };
 
 // A routed mixture-of-experts feed-forward block in one op (devices that

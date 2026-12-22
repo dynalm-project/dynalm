@@ -121,4 +121,14 @@ std::string_view rope_style_name(RopeStyle r) {
   return "?";
 }
 
+std::string_view pooling_type_name(PoolingType p) {
+  switch (p) {
+    case PoolingType::kNone: return "none";
+    case PoolingType::kMean: return "mean";
+    case PoolingType::kCls: return "cls";
+    case PoolingType::kLast: return "last";
+  }
+  return "?";
+}
+
 }  // namespace dynalm

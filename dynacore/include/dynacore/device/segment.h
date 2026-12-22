@@ -52,7 +52,7 @@ struct DeviceCall {
   Activation act{};
   RopeConfig rope{};
   const float* freq = nullptr;
-  std::vector<int32_t> ints0, ints1;
+  std::vector<int32_t> ints0, ints1, ints2;
   std::vector<float> floats;
   std::vector<std::vector<int32_t>> tables;
   std::vector<KvLayerView> kv;
@@ -71,6 +71,7 @@ struct DeviceCall {
     freq = nullptr;
     ints0.clear();
     ints1.clear();
+    ints2.clear();
     floats.clear();
     kv.clear();
     jobs.clear();

@@ -29,6 +29,8 @@ enum class TensorRole : uint8_t {
   kOutput,  // lm_head (absent when embeddings are tied)
   kRopeFreqs,  // precomputed per-dim RoPE frequency factors (Llama3; LongRoPE short factors)
   kRopeFreqsLong,  // LongRoPE factors for contexts beyond rope.original_context (Phi-3)
+  kDense2Out,      // Sentence-Transformers 2_Dense projection (EmbeddingGemma)
+  kDense3Out,      // Sentence-Transformers 3_Dense projection (EmbeddingGemma)
 
   // Per layer: attention
   kAttnNorm,

@@ -76,6 +76,13 @@ class Transformer {
   Status forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
                        const ExecutionPlan* plan = nullptr);
 
+  // Embedding models (config().is_embedding()): runs all layers with the
+  // model's attention causality (bidirectional for gemma-embedding), applies
+  // output norm, pooling, optional dense projection heads, and L2
+  // normalization. `out` must have length config().embedding_dim().
+  Status forward_embed(std::span<const TokenId> tokens, KvBlockPool& cache,
+                       std::span<const int32_t> block_table, std::span<float> out);
+
   // Plans batches for this model on this backend (DD-051).
   const BatchPlanner& planner() const { return *planner_; }
   // Replaces the planner's base kernel settings (before serving starts).
@@ -149,6 +156,9 @@ class Transformer {
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
+  Status forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
+                      std::span<float> embed_out, const ExecutionPlan* plan);
+
   Transformer(const ModelConfig& c, Device& b) : config_(c), backend_(b) {}
   Status init(const TensorRegistry& weights, int32_t max_batch);
   // fp32 copy of a small vector weight (norms, biases), owned by the model.
@@ -165,6 +175,7 @@ class Transformer {
   KernelPlan kernels_;  // applied for the current forward pass
 
   TensorView tok_embd_, output_norm_, output_norm_b_, lm_head_;
+  TensorView dense2_out_, dense3_out_;  // optional EmbeddingGemma dense projection heads
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
   std::vector<Layer> layers_;
@@ -221,9 +232,11 @@ class Transformer {
   std::vector<int32_t> capture_layers_;
   std::vector<float> captured_, capture_row_;
   Tensor logits_dev_;                // device logits rows (non-host-accessible backends)
+  Tensor embed_pool_dev_, dense2_dev_, dense3_dev_;  // scratch for embedding pooling/projection
+  std::vector<float> embed_host_;
   // Per-call batch metadata (reused, capacity max_batch).
   std::vector<TokenId> batch_tokens_;
-  std::vector<int32_t> batch_pos_, batch_seq_, logit_rows_;
+  std::vector<int32_t> batch_pos_, batch_seq_, batch_seq_len_, logit_rows_;
   std::vector<KvLayerView> kv_views_;
 
   void mark(ForwardOp op);

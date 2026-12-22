@@ -304,6 +304,13 @@ class Engine {
   Result<std::shared_ptr<RequestStream>> generate_chat(std::span<const ChatMessage> messages,
                                                        const GenerateParams& params);
 
+  struct EmbeddingResult {
+    std::vector<std::vector<float>> embeddings;
+    int32_t prompt_tokens = 0;
+  };
+  // Computes L2-normalized embeddings for each input string (embedding models only).
+  Result<EmbeddingResult> embed(std::span<const std::string> inputs);
+
   const LoadedModel& model() const { return *model_; }
   std::string backend_name() const { return std::string(compiled_ ? compiled_->name() : backend_->name()); }
   // Interleaved weight copies made at load (DD-078).
@@ -375,6 +382,7 @@ class Engine {
 
   std::thread thread_;
   std::mutex wake_mu_;
+  std::mutex embed_mu_;  // serializes embedding forward passes on embedding models
   std::condition_variable wake_cv_;
   bool stop_ = false;
   std::vector<std::weak_ptr<RequestStream>> live_;  // open streams (guarded by wake_mu_), ended at shutdown

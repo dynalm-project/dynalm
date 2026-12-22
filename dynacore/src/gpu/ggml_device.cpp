@@ -72,12 +72,14 @@ Status GgmlDevice::fill_inputs(Prepared& g, std::span<const DeviceCall* const> c
         auto* mask = reinterpret_cast<ggml_fp16_t*>(host_in_.data());
         const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
         const int32_t win = c.ap.sliding_window;
+        const int32_t seq_len = !c.ap.causal && !c.ap.seq_len.empty() ? c.ap.seq_len[static_cast<size_t>(in.seq)] : in.span;
         for (int32_t i = 0; i < in.n; ++i) {
           const int32_t pos = c.ap.positions[static_cast<size_t>(in.r0 + i)];
           const int32_t lo = win > 0 ? std::max(0, pos - win + 1) : 0;
+          const int32_t hi = c.ap.causal ? (pos + 1) : (win > 0 ? std::min(seq_len, pos + win) : seq_len);
           for (int32_t t = 0; t < in.span; ++t) {
             mask[static_cast<size_t>(i) * static_cast<size_t>(in.span) + static_cast<size_t>(t)] =
-                t >= lo && t <= pos ? zero : ninf;
+                t >= lo && t < hi ? zero : ninf;
           }
         }
         break;
@@ -88,12 +90,15 @@ Status GgmlDevice::fill_inputs(Prepared& g, std::span<const DeviceCall* const> c
         std::fill(mask, mask + static_cast<size_t>(in.n) * static_cast<size_t>(in.span), ninf);
         const int32_t win = c.ap.sliding_window;
         for (int32_t i = 0; i < in.n; ++i) {
-          const KvLayerView& kv = c.ap.kv[static_cast<size_t>(c.ap.row_seq[static_cast<size_t>(i)])];
+          const auto seq_idx = static_cast<size_t>(c.ap.row_seq[static_cast<size_t>(i)]);
+          const KvLayerView& kv = c.ap.kv[seq_idx];
           const int32_t bs = kv.geom->block_size;
           const int32_t pos = c.ap.positions[static_cast<size_t>(i)];
           const int32_t lo = win > 0 ? std::max(0, pos - win + 1) : 0;
+          const int32_t seq_len = !c.ap.causal && !c.ap.seq_len.empty() ? c.ap.seq_len[seq_idx] : in.n;
+          const int32_t hi = c.ap.causal ? (pos + 1) : (win > 0 ? std::min(seq_len, pos + win) : seq_len);
           ggml_fp16_t* row = mask + static_cast<size_t>(i) * static_cast<size_t>(in.span);
-          for (int32_t t = lo; t <= pos; ++t) {
+          for (int32_t t = lo; t < hi; ++t) {
             const int64_t cell = static_cast<int64_t>(kv.block_table[static_cast<size_t>(t / bs)]) * bs + t % bs;
             if (cell >= in.span) return Internal("paged attention: cell outside its span");
             row[cell] = zero;

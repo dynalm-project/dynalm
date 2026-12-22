@@ -166,6 +166,7 @@ void RecordingDevice::sign(const Call& c) {
     s.push_back(static_cast<uint64_t>(c.ap.num_heads) | float_word(c.ap.scale) << 32);
     s.push_back(float_word(c.ap.softcap) | static_cast<uint64_t>(static_cast<uint32_t>(c.ap.sliding_window)) << 32);
     if (c.ap.prescale_q) s.push_back(1);
+    if (!c.ap.causal) s.push_back(2);
   }
   if (c.m == Call::M::kMoeFfn) {
     for (const TensorView* t : {&c.moe.x, &c.moe.router, &c.moe.gate, &c.moe.up, &c.moe.down, &c.moe.sh_gate,
@@ -343,6 +344,7 @@ int32_t RecordingDevice::build_ir(const Call& c) {
       if (g.head_dim_v != g.head_dim) a["head_dim_v"] = static_cast<int64_t>(g.head_dim_v);
       if (c.ap.softcap != 0) a["softcap"] = static_cast<double>(c.ap.softcap);
       if (c.ap.sliding_window != 0) a["window"] = static_cast<int64_t>(c.ap.sliding_window);
+      if (!c.ap.causal) a["causal"] = static_cast<int64_t>(0);
       record_op(&c, c.ap.num_heads != g.num_kv_heads ? OpKind::kGqa : OpKind::kAttention, {qv, cache, pv, sv},
                 std::move(a), c.ap.out, false);
       break;
@@ -713,10 +715,12 @@ void RecordingDevice::attention(const AttentionParams& p) {
   Call& c = next_call(static_cast<int>(Call::M::kAttention));
   c.ints0.assign(p.positions.begin(), p.positions.end());
   c.ints1.assign(p.row_seq.begin(), p.row_seq.end());
+  c.ints2.assign(p.seq_len.begin(), p.seq_len.end());
   c.copy_kv(p.kv);
   c.ap = p;
   c.ap.positions = c.ints0;
   c.ap.row_seq = c.ints1;
+  c.ap.seq_len = c.ints2;
   c.ap.kv = c.kv;
   submit(c);
 }
