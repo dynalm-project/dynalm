@@ -15,6 +15,7 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | :--- | :---: | :--- |
 | `POST /v1/chat/completions` | Inference | OpenAI-compliant chat completions with the model's chat template; `"stream": true` provides Server-Sent Events (SSE) chunk streaming. |
 | `POST /v1/completions` | Inference | Plain-text raw prompt completion with sampling controls. |
+| `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (currently `gemma-embedding`), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
 | `GET /metrics` | Observability | Prometheus text-format metrics covering TTFT, tokens/sec, KV cache blocks, and process RSS memory. |
@@ -190,6 +191,27 @@ When `"stream": true` is requested:
 1. The server transmits `data: {chat.completion.chunk}` events containing incremental token updates in `choices[0].delta.content`.
 2. The terminating chunk provides `finish_reason` (`stop`, `length`), followed by `data: [DONE]\n\n`.
 3. **Mid-stream cancellation:** If the client disconnects before generation finishes, DynaLM immediately halts token generation and recycles the assigned paged KV cache blocks back to the memory pool.
+
+---
+
+## Embeddings (`POST /v1/embeddings`)
+
+For embedding models (currently `gemma-embedding`, e.g. `ggml-org/embeddinggemma-300M-GGUF`),
+`POST /v1/embeddings` accepts `input` as a single string or an array of strings and returns
+L2-normalized vectors in OpenAI's response format:
+
+```bash
+curl http://127.0.0.1:8000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": ["How do I bake bread?", "Recipe for making homemade bread"]
+  }'
+```
+
+**Current limits:**
+- Only `encoding_format: "float"` is supported; `dimensions` truncation is refused with `400`.
+- Calling `/v1/embeddings` on a generative-only model, or `/v1/chat/completions` /
+  `/v1/completions` on an embedding-only model, returns `400`.
 
 ---
 
