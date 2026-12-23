@@ -236,6 +236,10 @@ Above 1× means DynaLM is faster.
 - **2.7–2.9× less memory** than llama.cpp: 1,508 MiB for Qwen2.5-1.5B and 3,944 MiB for Qwen3-4B.
 - **1.53× Ollama** on the Qwen3-4B workloads.
 - **Same answers:** on these models DynaLM picks the same next token as llama.cpp at every position.
+- **111 models at least 1.2× faster per request** than llama.cpp, with 1 user and with 4 users
+  (medians: 1.43× with 1 user, 1.64× with 4 users). First token 2.05× sooner, gap between tokens
+  1.07× (1 user) and 1.20× (4 users), 1.93× less memory
+  ([docs/perf/cpu-model-sweep-2026-12.md](docs/perf/cpu-model-sweep-2026-12.md)).
 - **Across 19 model shapes** (architecture, size and quantization): first token on a 2,048-token
   prompt 1.9× faster, 4 users 1.5× faster, one user 1.2× faster, with 2.5× less memory
   ([docs/perf/cpu-model-sweep.md](docs/perf/cpu-model-sweep.md)).

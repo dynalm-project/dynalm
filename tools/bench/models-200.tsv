@@ -1,0 +1,206 @@
+# DynaLM short-name candidates (research 2026-12-19): one GGUF per name, the default quantization.
+# Read by tools/bench/model_sweep.py. arch: the Hugging Face model_type. kind: dense or moe. size_gb: the default file.
+short_name	gguf_repo	quant	size_gb	arch	kind	hf_model	status
+smollm2:135m	bartowski/SmolLM2-135M-Instruct-GGUF	Q4_K_M	0.1	llama	dense	HuggingFaceTB/SmolLM2-135M-Instruct	smoke test
+smollm2:135m-base	ggml-org/SmolLM2-135M-GGUF	Q4_K_M	0.1	llama	dense	HuggingFaceTB/SmolLM2-135M	smoke test
+smollm:135m	second-state/SmolLM-135M-Instruct-GGUF	Q4_K_M	0.1	llama	dense	HuggingFaceTB/SmolLM-135M-Instruct	smoke test
+smollm:135m-base	QuantFactory/SmolLM-135M-GGUF	Q4_K_M	0.1	llama	dense	HuggingFaceTB/SmolLM-135M	smoke test
+functiongemma:270m	unsloth/functiongemma-270m-it-GGUF	Q4_K_M	0.3	gemma3_text	dense	google/functiongemma-270m-it	smoke test
+gemma3:270m	unsloth/gemma-3-270m-it-GGUF	Q4_K_M	0.3	gemma3_text	dense	google/gemma-3-270m-it	smoke test
+smollm2:360m	bartowski/SmolLM2-360M-Instruct-GGUF	Q4_K_M	0.3	llama	dense	HuggingFaceTB/SmolLM2-360M-Instruct	smoke test
+smollm2:360m-base	QuantFactory/SmolLM2-360M-GGUF	Q4_K_M	0.3	llama	dense	HuggingFaceTB/SmolLM2-360M	smoke test
+qwen2.5-coder:0.5b	bartowski/Qwen2.5-Coder-0.5B-Instruct-GGUF	Q4_K_M	0.4	qwen2	dense	Qwen/Qwen2.5-Coder-0.5B-Instruct	smoke test
+qwen2.5:0.5b	bartowski/Qwen2.5-0.5B-Instruct-GGUF	Q4_K_M	0.4	qwen2	dense	Qwen/Qwen2.5-0.5B-Instruct	smoke test
+qwen2.5:0.5b-base	mradermacher/Qwen2.5-0.5B-GGUF	Q4_K_M	0.4	qwen2	dense	Qwen/Qwen2.5-0.5B	smoke test
+qwen2:0.5b	Qwen/Qwen2-0.5B-Instruct-GGUF	Q4_K_M	0.4	qwen2	dense	Qwen/Qwen2-0.5B-Instruct	smoke test
+qwen3:0.6b	unsloth/Qwen3-0.6B-GGUF	Q4_K_M	0.4	qwen3	dense	Qwen/Qwen3-0.6B	smoke test
+gemma3:270m-base	gguf-org/gemma-3-270m-gguf	Q4_K_M	0.5	gemma3_text	dense	google/gemma-3-270m	smoke test
+tinyllama:1.1b	QuantFactory/TinyLlama-1.1B-Chat-v1.0-GGUF	Q4_K_M	0.7	llama	dense	TinyLlama/TinyLlama-1.1B-Chat-v1.0	smoke test
+gemma3:1b	ggml-org/gemma-3-1b-it-GGUF	Q4_K_M	0.8	gemma3_text	dense	google/gemma-3-1b-it	smoke test
+gemma3:1b-base	mradermacher/gemma-3-1b-pt-GGUF	Q4_K_M	0.8	gemma3_text	dense	google/gemma-3-1b-pt	smoke test
+granite3.1-moe:1b	bartowski/granite-3.1-1b-a400m-instruct-GGUF	Q4_K_M	0.8	granitemoe	moe	ibm-granite/granite-3.1-1b-a400m-instruct	smoke test
+llama3.2:1b	unsloth/Llama-3.2-1B-Instruct-GGUF	Q4_K_M	0.8	llama	dense	meta-llama/Llama-3.2-1B-Instruct	smoke test
+deepseek-coder:1.3b	mradermacher/deepseek-coder-1.3b-instruct-i1-GGUF	Q4_K_M	0.9	llama	dense	deepseek-ai/deepseek-coder-1.3b-instruct	smoke test
+openreasoning-nemotron:1.5b	lmstudio-community/OpenReasoning-Nemotron-1.5B-GGUF	Q4_K_M	1.0	qwen2	dense	nvidia/OpenReasoning-Nemotron-1.5B	smoke test
+qwen2.5-coder:1.5b	bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF	Q4_K_M	1.0	qwen2	dense	Qwen/Qwen2.5-Coder-1.5B-Instruct	smoke test
+qwen2.5-coder:1.5b-base	QuantFactory/Qwen2.5-Coder-1.5B-GGUF	Q4_K_M	1.0	qwen2	dense	Qwen/Qwen2.5-Coder-1.5B	smoke test
+qwen2.5-math:1.5b	bartowski/Qwen2.5-Math-1.5B-Instruct-GGUF	Q4_K_M	1.0	qwen2	dense	Qwen/Qwen2.5-Math-1.5B-Instruct	smoke test
+qwen2.5-math:1.5b-base	QuantFactory/Qwen2.5-Math-1.5B-GGUF	Q4_K_M	1.0	qwen2	dense	Qwen/Qwen2.5-Math-1.5B	smoke test
+qwen2.5:1.5b	bartowski/Qwen2.5-1.5B-Instruct-GGUF	Q4_K_M	1.0	qwen2	dense	Qwen/Qwen2.5-1.5B-Instruct	smoke test
+qwen2:1.5b	Qwen/Qwen2-1.5B-Instruct-GGUF	Q4_K_M	1.0	qwen2	dense	Qwen/Qwen2-1.5B-Instruct	smoke test
+aceinstruct:1.5b	lmstudio-community/AceInstruct-1.5B-GGUF	Q4_K_M	1.1	qwen2	dense	nvidia/AceInstruct-1.5B	smoke test
+deepscaler:1.5b	QuantFactory/DeepScaleR-1.5B-Preview-GGUF	Q4_K_M	1.1	qwen2	dense	agentica-org/DeepScaleR-1.5B-Preview	smoke test
+deepseek-r1:1.5b	bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF	Q4_K_M	1.1	qwen2	dense	deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B	smoke test
+falcon3:1b	bartowski/Falcon3-1B-Instruct-GGUF	Q4_K_M	1.1	llama	dense	tiiuae/Falcon3-1B-Instruct	smoke test
+smollm2:1.7b	bartowski/SmolLM2-1.7B-Instruct-GGUF	Q4_K_M	1.1	llama	dense	HuggingFaceTB/SmolLM2-1.7B-Instruct	smoke test
+smollm:1.7b	QuantFactory/SmolLM-1.7B-Instruct-GGUF	Q4_K_M	1.1	llama	dense	HuggingFaceTB/SmolLM-1.7B-Instruct	smoke test
+qwen3:1.7b	ggml-org/Qwen3-1.7B-GGUF	Q4_K_M	1.3	qwen3	dense	Qwen/Qwen3-1.7B	smoke test
+granite3.1-dense:2b	bartowski/granite-3.1-2b-instruct-GGUF	Q4_K_M	1.5	granite	dense	ibm-granite/granite-3.1-2b-instruct	smoke test
+granite3.2:2b	lmstudio-community/granite-3.2-2b-instruct-GGUF	Q4_K_M	1.5	granite	dense	ibm-granite/granite-3.2-2b-instruct	smoke test
+granite3.3:2b	unsloth/granite-3.3-2b-instruct-GGUF	Q4_K_M	1.5	granite	dense	ibm-granite/granite-3.3-2b-instruct	smoke test
+codegemma:2b-code	bartowski/codegemma-2b-GGUF	Q4_K_M	1.6	gemma	dense	google/codegemma-2b	smoke test
+gemma:2b	lmstudio-community/gemma-1.1-2b-it-GGUF	Q4_K_M	1.6	gemma	dense	google/gemma-1.1-2b-it	smoke test
+minicpm5:2b	bartowski/MiniCPM5-2B-GGUF	Q4_K_M	1.6	llama	dense	openbmb/MiniCPM5-2B	smoke test
+gemma2:2b	bartowski/gemma-2-2b-it-GGUF	Q4_K_M	1.7	gemma2	dense	google/gemma-2-2b-it	smoke test
+qwen2.5-coder:3b	unsloth/Qwen2.5-Coder-3B-Instruct-GGUF	Q4_K_M	1.9	qwen2	dense	Qwen/Qwen2.5-Coder-3B-Instruct	smoke test
+qwen2.5-coder:3b-base	bartowski/Qwen2.5-Coder-3B-GGUF	Q4_K_M	1.9	qwen2	dense	Qwen/Qwen2.5-Coder-3B	smoke test
+qwen2.5:3b	bartowski/Qwen2.5-3B-Instruct-GGUF	Q4_K_M	1.9	qwen2	dense	Qwen/Qwen2.5-3B-Instruct	smoke test
+qwen2.5:3b-base	bartowski/Qwen2.5-3B-GGUF	Q4_K_M	1.9	qwen2	dense	Qwen/Qwen2.5-3B	smoke test
+falcon3:3b	bartowski/Falcon3-3B-Instruct-GGUF	Q4_K_M	2.0	llama	dense	tiiuae/Falcon3-3B-Instruct	smoke test
+granite3.1-moe:3b	bartowski/granite-3.1-3b-a800m-instruct-GGUF	Q4_K_M	2.0	granitemoe	moe	ibm-granite/granite-3.1-3b-a800m-instruct	smoke test
+llama3.2:3b	unsloth/Llama-3.2-3B-Instruct-GGUF	Q4_K_M	2.0	llama	dense	meta-llama/Llama-3.2-3B-Instruct	smoke test
+llama3.2:3b-base	Xylolabs/Llama-3.2-3B-GGUF	Q4_K_M	2.0	llama	dense	meta-llama/Llama-3.2-3B	smoke test
+granite-code:3b	mradermacher/granite-3b-code-instruct-2k-i1-GGUF	Q4_K_M	2.1	llama	dense	ibm-granite/granite-3b-code-instruct-2k	smoke test
+granite4.1:3b	lmstudio-community/granite-4.1-3b-GGUF	Q4_K_M	2.1	granite	dense	ibm-granite/granite-4.1-3b	smoke test
+granite4.2:3b	bartowski/granite-4.2-3b-GGUF	Q4_K_M	2.3	granite	dense	ibm-granite/granite-4.2-3b	smoke test
+phi3.5:3.8b	bartowski/Phi-3.5-mini-instruct-GGUF	Q4_K_M	2.4	phi3	dense	microsoft/Phi-3.5-mini-instruct	smoke test
+phi3:3.8b	bartowski/Phi-3-mini-4k-instruct-GGUF	Q4_K_M	2.4	phi3	dense	microsoft/Phi-3-mini-4k-instruct	smoke test
+gemma3:4b	ggml-org/gemma-3-4b-it-GGUF	Q4_K_M	2.5	gemma3	dense	google/gemma-3-4b-it	smoke test
+gemma3:4b-base	mradermacher/gemma-3-4b-pt-GGUF	Q4_K_M	2.5	gemma3	dense	google/gemma-3-4b-pt	smoke test
+medgemma1.5:4b	unsloth/medgemma-1.5-4b-it-GGUF	Q4_K_M	2.5	gemma3	dense	google/medgemma-1.5-4b-it	smoke test
+medgemma:4b	lmstudio-community/medgemma-4b-it-GGUF	Q4_K_M	2.5	gemma3	dense	google/medgemma-4b-it	smoke test
+phi4-mini-reasoning:3.8b	lmstudio-community/Phi-4-mini-reasoning-GGUF	Q4_K_M	2.5	phi3	dense	microsoft/Phi-4-mini-reasoning	smoke test
+phi4-mini:3.8b	lmstudio-community/Phi-4-mini-instruct-GGUF	Q4_K_M	2.5	phi3	dense	microsoft/Phi-4-mini-instruct	smoke test
+qwen3:4b	ggml-org/Qwen3-4B-GGUF	Q4_K_M	2.5	qwen3	dense	Qwen/Qwen3-4B	smoke test
+qwen3:4b-instruct-2507	lmstudio-community/Qwen3-4B-Instruct-2507-GGUF	Q4_K_M	2.5	qwen3	dense	Qwen/Qwen3-4B-Instruct-2507	smoke test
+qwen3:4b-thinking-2507	lmstudio-community/Qwen3-4B-Thinking-2507-GGUF	Q4_K_M	2.5	qwen3	dense	Qwen/Qwen3-4B-Thinking-2507	smoke test
+nemotron-nano:4b	lmstudio-community/Llama-3.1-Nemotron-Nano-4B-v1.1-GGUF	Q4_K_M	2.8	llama	dense	nvidia/Llama-3.1-Nemotron-Nano-4B-v1.1	smoke test
+codellama:7b	QuantFactory/CodeLlama-7b-Instruct-hf-GGUF	Q4_K_M	4.1	llama	dense	meta-llama/CodeLlama-7b-Instruct-hf	smoke test
+deepseek-coder:6.7b	QuantFactory/deepseek-coder-6.7b-instruct-GGUF	Q4_K_M	4.1	llama	dense	deepseek-ai/deepseek-coder-6.7b-instruct	smoke test
+llama2:7b	QuantFactory/Llama-2-7b-chat-hf-GGUF	Q4_K_M	4.1	llama	dense	meta-llama/Llama-2-7b-chat-hf	smoke test
+orca2:7b	mradermacher/Orca-2-7b-i1-GGUF	Q4_K_M	4.1	llama	dense	microsoft/Orca-2-7b	smoke test
+vicuna:7b	QuantFactory/vicuna-7b-v1.5-GGUF	Q4_K_M	4.1	llama	dense	lmsys/vicuna-7b-v1.5	smoke test
+deepseek-llm:7b	mradermacher/deepseek-llm-7b-chat-GGUF	Q4_K_M	4.2	llama	dense	deepseek-ai/deepseek-llm-7b-chat	smoke test
+mathstral:7b	bartowski/mathstral-7B-v0.1-GGUF	Q4_K_M	4.4	mistral	dense	mistralai/Mathstral-7B-v0.1	smoke test
+mistral:7b	bartowski/Mistral-7B-Instruct-v0.3-GGUF	Q4_K_M	4.4	mistral	dense	mistralai/Mistral-7B-Instruct-v0.3	smoke test
+mistral:7b-v0.2	mradermacher/Mistral-7B-Instruct-v0.2-i1-GGUF	Q4_K_M	4.4	mistral	dense	mistralai/Mistral-7B-Instruct-v0.2	smoke test
+openchat:7b	mradermacher/openchat-3.5-0106-i1-GGUF	Q4_K_M	4.4	mistral	dense	openchat/openchat-3.5-0106	smoke test
+openhermes:7b	QuantFactory/OpenHermes-2.5-Mistral-7B-GGUF	Q4_K_M	4.4	mistral	dense	teknium/OpenHermes-2.5-Mistral-7B	smoke test
+starling-lm:7b	bartowski/Starling-LM-7B-beta-GGUF	Q4_K_M	4.4	mistral	dense	Nexusflow/Starling-LM-7B-beta	smoke test
+zephyr:7b	QuantFactory/zephyr-7b-beta-GGUF	Q4_K_M	4.4	mistral	dense	HuggingFaceH4/zephyr-7b-beta	smoke test
+falcon3:7b	bartowski/Falcon3-7B-Instruct-GGUF	Q4_K_M	4.6	llama	dense	tiiuae/Falcon3-7B-Instruct	smoke test
+acereason-nemotron:7b	lmstudio-community/AceReason-Nemotron-7B-GGUF	Q4_K_M	4.7	qwen2	dense	nvidia/AceReason-Nemotron-7B	smoke test
+acereason-nemotron:7b-1.1	lmstudio-community/AceReason-Nemotron-1.1-7B-GGUF	Q4_K_M	4.7	qwen2	dense	nvidia/AceReason-Nemotron-1.1-7B	smoke test
+bespoke-stratos:7b	mradermacher/Bespoke-Stratos-7B-i1-GGUF	Q4_K_M	4.7	qwen2	dense	bespokelabs/Bespoke-Stratos-7B	smoke test
+deepseek-r1:7b	bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF	Q4_K_M	4.7	qwen2	dense	deepseek-ai/DeepSeek-R1-Distill-Qwen-7B	smoke test
+openthinker:7b	bartowski/OpenThinker-7B-GGUF	Q4_K_M	4.7	qwen2	dense	open-thoughts/OpenThinker-7B	smoke test
+qwen2.5-coder:7b	unsloth/Qwen2.5-Coder-7B-Instruct-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2.5-Coder-7B-Instruct	smoke test
+qwen2.5-coder:7b-base	QuantFactory/Qwen2.5-Coder-7B-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2.5-Coder-7B	smoke test
+qwen2.5-math:7b	bartowski/Qwen2.5-Math-7B-Instruct-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2.5-Math-7B-Instruct	smoke test
+qwen2.5-math:7b-base	QuantFactory/Qwen2.5-Math-7B-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2.5-Math-7B	smoke test
+qwen2.5:7b	bartowski/Qwen2.5-7B-Instruct-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2.5-7B-Instruct	smoke test
+qwen2.5:7b-1m	bartowski/Qwen2.5-7B-Instruct-1M-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2.5-7B-Instruct-1M	smoke test
+qwen2:7b	bartowski/Qwen2-7B-Instruct-GGUF	Q4_K_M	4.7	qwen2	dense	Qwen/Qwen2-7B-Instruct	smoke test
+qwen:7b	bartowski/Qwen1.5-7B-Chat-GGUF	Q4_K_M	4.8	qwen2	dense	Qwen/Qwen1.5-7B-Chat	smoke test
+cogito:8b	lmstudio-community/cogito-v1-preview-llama-8B-GGUF	Q4_K_M	4.9	llama	dense	deepcogito/cogito-v1-preview-llama-8B	smoke test
+deephermes3:8b	QuantFactory/DeepHermes-3-Llama-3-8B-Preview-GGUF	Q4_K_M	4.9	llama	dense	NousResearch/DeepHermes-3-Llama-3-8B-Preview	smoke test
+deepseek-r1:8b	bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF	Q4_K_M	4.9	llama	dense	deepseek-ai/DeepSeek-R1-Distill-Llama-8B	smoke test
+dolphin3:8b	bartowski/Dolphin3.0-Llama3.1-8B-GGUF	Q4_K_M	4.9	llama	dense	cognitivecomputations/Dolphin3.0-Llama3.1-8B	smoke test
+granite-code:8b	QuantFactory/granite-8b-code-instruct-4k-GGUF	Q4_K_M	4.9	llama	dense	ibm-granite/granite-8b-code-instruct-4k	smoke test
+granite3.1-dense:8b	bartowski/granite-3.1-8b-instruct-GGUF	Q4_K_M	4.9	granite	dense	ibm-granite/granite-3.1-8b-instruct	smoke test
+granite3.2:8b	lmstudio-community/granite-3.2-8b-instruct-GGUF	Q4_K_M	4.9	granite	dense	ibm-granite/granite-3.2-8b-instruct	smoke test
+granite3.3:8b	unsloth/granite-3.3-8b-instruct-GGUF	Q4_K_M	4.9	granite	dense	ibm-granite/granite-3.3-8b-instruct	smoke test
+hermes3:8b	bartowski/Hermes-3-Llama-3.1-8B-GGUF	Q4_K_M	4.9	llama	dense	NousResearch/Hermes-3-Llama-3.1-8B	smoke test
+llama3.1:8b	unsloth/Llama-3.1-8B-Instruct-GGUF	Q4_K_M	4.9	llama	dense	meta-llama/Llama-3.1-8B-Instruct	smoke test
+llama3:8b	bartowski/Meta-Llama-3-8B-Instruct-GGUF	Q4_K_M	4.9	llama	dense	meta-llama/Meta-Llama-3-8B-Instruct	smoke test
+ministral:8b	bartowski/Ministral-8B-Instruct-2410-GGUF	Q4_K_M	4.9	mistral	dense	mistralai/Ministral-8B-Instruct-2410	smoke test
+nemotron-nano:8b	unsloth/Llama-3.1-Nemotron-Nano-8B-v1-GGUF	Q4_K_M	4.9	llama	dense	nvidia/Llama-3.1-Nemotron-Nano-8B-v1	smoke test
+tulu3.1:8b	lmstudio-community/Llama-3.1-Tulu-3.1-8B-GGUF	Q4_K_M	4.9	llama	dense	allenai/Llama-3.1-Tulu-3.1-8B	smoke test
+tulu3:8b	unsloth/Llama-3.1-Tulu-3-8B-GGUF	Q4_K_M	4.9	llama	dense	allenai/Llama-3.1-Tulu-3-8B	smoke test
+deepseek-r1:8b-0528-qwen3	lmstudio-community/DeepSeek-R1-0528-Qwen3-8B-GGUF	Q4_K_M	5.0	qwen3	dense	deepseek-ai/DeepSeek-R1-0528-Qwen3-8B	smoke test
+januscoder:8b	unsloth/JanusCoder-8B-GGUF	Q4_K_M	5.0	qwen3	dense	internlm/JanusCoder-8B	smoke test
+qwen3:8b	unsloth/Qwen3-8B-GGUF	Q4_K_M	5.0	qwen3	dense	Qwen/Qwen3-8B	smoke test
+mistral-nemo-minitron:8b	bartowski/Mistral-NeMo-Minitron-8B-Instruct-GGUF	Q4_K_M	5.1	mistral	dense	nvidia/Mistral-NeMo-Minitron-8B-Instruct	smoke test
+seed-coder:8b	unsloth/Seed-Coder-8B-Instruct-GGUF	Q4_K_M	5.1	llama	dense	ByteDance-Seed/Seed-Coder-8B-Instruct	smoke test
+seed-coder:8b-reasoning	unsloth/Seed-Coder-8B-Reasoning-GGUF	Q4_K_M	5.1	llama	dense	ByteDance-Seed/Seed-Coder-8B-Reasoning	smoke test
+codegemma:7b	lmstudio-community/codegemma-7b-it-GGUF	Q4_K_M	5.3	gemma	dense	google/codegemma-7b-it	smoke test
+codegemma:7b-code	lmstudio-community/codegemma-7b-GGUF	Q4_K_M	5.3	gemma	dense	google/codegemma-7b	smoke test
+gemma:7b	bartowski/gemma-1.1-7b-it-GGUF	Q4_K_M	5.3	gemma	dense	google/gemma-1.1-7b-it	smoke test
+gemma:7b-base	MaziyarPanahi/gemma-7b-GGUF	Q4_K_M	5.3	gemma	dense	google/gemma-7b	smoke test
+granite4.1:8b	lmstudio-community/granite-4.1-8b-GGUF	Q4_K_M	5.3	granite	dense	ibm-granite/granite-4.1-8b	smoke test
+yi:9b	bartowski/Yi-1.5-9B-Chat-GGUF	Q4_K_M	5.3	llama	dense	01-ai/Yi-1.5-9B-Chat	smoke test
+granite4.2:8b	bartowski/granite-4.2-8b-GGUF	Q4_K_M	5.5	granite	dense	ibm-granite/granite-4.2-8b	smoke test
+gemma2:9b	bartowski/gemma-2-9b-it-GGUF	Q4_K_M	5.8	gemma2	dense	google/gemma-2-9b-it	smoke test
+gemma2:9b-base	fedric95/gemma-2-9b-GGUF	Q4_K_M	5.8	gemma2	dense	google/gemma-2-9b	smoke test
+falcon3:10b	bartowski/Falcon3-10B-Instruct-GGUF	Q4_K_M	6.3	llama	dense	tiiuae/Falcon3-10B-Instruct	smoke test
+virtuoso-lite:10b	bartowski/Virtuoso-Lite-GGUF	Q4_K_M	6.3	llama	dense	arcee-ai/Virtuoso-Lite	smoke test
+solar:10.7b	QuantFactory/SOLAR-10.7B-Instruct-v1.0-GGUF	Q4_K_M	6.5	llama	dense	upstage/SOLAR-10.7B-Instruct-v1.0	smoke test
+gemma3:12b	ggml-org/gemma-3-12b-it-GGUF	Q4_K_M	7.3	gemma3	dense	google/gemma-3-12b-it	smoke test
+gemma3:12b-base	mradermacher/gemma-3-12b-pt-GGUF	Q4_K_M	7.3	gemma3	dense	google/gemma-3-12b-pt	smoke test
+mistral-nemo:12b	unsloth/Mistral-Nemo-Instruct-2407-GGUF	Q4_K_M	7.5	mistral	dense	mistralai/Mistral-Nemo-Instruct-2407	smoke test
+codellama:13b	mradermacher/CodeLlama-13b-Instruct-hf-GGUF	Q4_K_M	7.9	llama	dense	meta-llama/CodeLlama-13b-Instruct-hf	smoke test
+llama2:13b	QuantFactory/Llama-2-13b-chat-hf-GGUF	Q4_K_M	7.9	llama	dense	meta-llama/Llama-2-13b-chat-hf	smoke test
+wizardlm:13b	mradermacher/WizardLM-13B-V1.2-i1-GGUF	Q4_K_M	7.9	llama	dense	WizardLMTeam/WizardLM-13B-V1.2	smoke test
+phi3:14b	bartowski/Phi-3-medium-4k-instruct-GGUF	Q4_K_M	8.6	phi3	dense	microsoft/Phi-3-medium-4k-instruct	smoke test
+phi3:14b-128k	bartowski/Phi-3-medium-128k-instruct-GGUF	Q4_K_M	8.6	phi3	dense	microsoft/Phi-3-medium-128k-instruct	smoke test
+deepseek-r1:14b	bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF	Q4_K_M	9.0	qwen2	dense	deepseek-ai/DeepSeek-R1-Distill-Qwen-14B	smoke test
+januscoder:14b	unsloth/JanusCoder-14B-GGUF	Q4_K_M	9.0	qwen3	dense	internlm/JanusCoder-14B	smoke test
+openreasoning-nemotron:14b	lmstudio-community/OpenReasoning-Nemotron-14B-GGUF	Q4_K_M	9.0	qwen2	dense	nvidia/OpenReasoning-Nemotron-14B	smoke test
+qwen2.5-coder:14b	bartowski/Qwen2.5-Coder-14B-Instruct-GGUF	Q4_K_M	9.0	qwen2	dense	Qwen/Qwen2.5-Coder-14B-Instruct	smoke test
+qwen2.5-coder:14b-base	bartowski/Qwen2.5-Coder-14B-GGUF	Q4_K_M	9.0	qwen2	dense	Qwen/Qwen2.5-Coder-14B	smoke test
+qwen2.5:14b	bartowski/Qwen2.5-14B-Instruct-GGUF	Q4_K_M	9.0	qwen2	dense	Qwen/Qwen2.5-14B-Instruct	smoke test
+qwen2.5:14b-1m	bartowski/Qwen2.5-14B-Instruct-1M-GGUF	Q4_K_M	9.0	qwen2	dense	Qwen/Qwen2.5-14B-Instruct-1M	smoke test
+qwen3:14b	ggml-org/Qwen3-14B-GGUF	Q4_K_M	9.0	qwen3	dense	Qwen/Qwen3-14B	smoke test
+apriel-thinker:15b	lmstudio-community/Apriel-Nemotron-15b-Thinker-GGUF	Q4_K_M	9.1	mistral	dense	ServiceNow-AI/Apriel-Nemotron-15b-Thinker	smoke test
+phi4-reasoning:14b	unsloth/Phi-4-reasoning-GGUF	Q4_K_M	9.1	phi3	dense	microsoft/Phi-4-reasoning	smoke test
+phi4-reasoning:14b-plus	unsloth/Phi-4-reasoning-plus-GGUF	Q4_K_M	9.1	phi3	dense	microsoft/Phi-4-reasoning-plus	smoke test
+phi4:14b	bartowski/phi-4-GGUF	Q4_K_M	9.1	phi3	dense	microsoft/phi-4	smoke test
+qwen:14b	mradermacher/Qwen1.5-14B-Chat-i1-GGUF	Q4_K_M	9.2	qwen2	dense	Qwen/Qwen1.5-14B-Chat	smoke test
+deepseek-coder-v2:16b	bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF	Q4_K_M	10.4	deepseek_v2	moe	deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct	smoke test
+codestral:22b	bartowski/Codestral-22B-v0.1-GGUF	Q4_K_M	13.3	mistral	dense	mistralai/Codestral-22B-v0.1	smoke test
+devstral:24b	unsloth/Devstral-Small-2505-GGUF	Q4_K_M	14.3	mistral	dense	mistralai/Devstral-Small-2505	smoke test
+magistral:24b	unsloth/Magistral-Small-2506-GGUF	Q4_K_M	14.3	mistral	dense	mistralai/Magistral-Small-2506	smoke test
+mistral-small:24b	unsloth/Mistral-Small-24B-Instruct-2501-GGUF	Q4_K_M	14.3	mistral	dense	mistralai/Mistral-Small-24B-Instruct-2501	smoke test
+gemma3:27b	ggml-org/gemma-3-27b-it-GGUF	Q4_K_M	16.5	gemma3	dense	google/gemma-3-27b-it	smoke test
+gemma3:27b-base	mradermacher/gemma-3-27b-pt-GGUF	Q4_K_M	16.5	gemma3	dense	google/gemma-3-27b-pt	smoke test
+medgemma:27b	unsloth/medgemma-27b-it-GGUF	Q4_K_M	16.5	gemma3	dense	google/medgemma-27b-it	smoke test
+medgemma:27b-text	lmstudio-community/medgemma-27b-text-it-GGUF	Q4_K_M	16.5	gemma3_text	dense	google/medgemma-27b-text-it	smoke test
+gemma2:27b	bartowski/gemma-2-27b-it-GGUF	Q4_K_M	16.6	gemma2	dense	google/gemma-2-27b-it	smoke test
+granite4.1:30b	unsloth/granite-4.1-30b-GGUF	Q4_K_M	17.5	granite	dense	ibm-granite/granite-4.1-30b	smoke test
+granite4.2:30b	bartowski/granite-4.2-30b-GGUF	Q4_K_M	18.0	granite	dense	ibm-granite/granite-4.2-30b	smoke test
+qwen3-coder:30b	ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF	Q4_K_M	18.0	qwen3_moe	moe	Qwen/Qwen3-Coder-30B-A3B-Instruct	smoke test
+glm-4.7-flash:30b	ggml-org/GLM-4.7-Flash-GGUF	Q4_K	18.2	glm4_moe_lite	moe	zai-org/GLM-4.7-Flash	test: may load (deepseek2 GGUF)
+qwen3:30b-a3b	ggml-org/Qwen3-30B-A3B-GGUF	Q4_K_M	18.6	qwen3_moe	moe	Qwen/Qwen3-30B-A3B	smoke test
+qwen3:30b-a3b-instruct-2507	lmstudio-community/Qwen3-30B-A3B-Instruct-2507-GGUF	Q4_K_M	18.6	qwen3_moe	moe	Qwen/Qwen3-30B-A3B-Instruct-2507	smoke test
+qwen3:30b-a3b-thinking-2507	lmstudio-community/Qwen3-30B-A3B-Thinking-2507-GGUF	Q4_K_M	18.6	qwen3_moe	moe	Qwen/Qwen3-30B-A3B-Thinking-2507	smoke test
+qwen:32b	lmstudio-community/Qwen1.5-32B-Chat-GGUF	Q4_K_M	19.7	qwen2	dense	Qwen/Qwen1.5-32B-Chat	smoke test
+qwen3:32b	ggml-org/Qwen3-32B-GGUF	Q4_K_M	19.8	qwen3	dense	Qwen/Qwen3-32B	smoke test
+deepseek-coder:33b	mradermacher/deepseek-coder-33b-instruct-i1-GGUF	Q4_K_M	19.9	llama	dense	deepseek-ai/deepseek-coder-33b-instruct	smoke test
+deepseek-r1:32b	unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF	Q4_K_M	19.9	qwen2	dense	deepseek-ai/DeepSeek-R1-Distill-Qwen-32B	smoke test
+qwen2.5-coder:32b	bartowski/Qwen2.5-Coder-32B-Instruct-GGUF	Q4_K_M	19.9	qwen2	dense	Qwen/Qwen2.5-Coder-32B-Instruct	smoke test
+qwen2.5:32b	bartowski/Qwen2.5-32B-Instruct-GGUF	Q4_K_M	19.9	qwen2	dense	Qwen/Qwen2.5-32B-Instruct	smoke test
+qwq:32b	unsloth/QwQ-32B-GGUF	Q4_K_M	19.9	qwen2	dense	Qwen/QwQ-32B	smoke test
+qwq:32b-preview	unsloth/QwQ-32B-Preview-GGUF	Q4_K_M	19.9	qwen2	dense	Qwen/QwQ-32B-Preview	smoke test
+codellama:34b	mradermacher/CodeLlama-34b-Instruct-hf-i1-GGUF	Q4_K_M	20.2	llama	dense	meta-llama/CodeLlama-34b-Instruct-hf	smoke test
+yi:34b	bartowski/Yi-1.5-34B-Chat-GGUF	Q4_K_M	20.7	llama	dense	01-ai/Yi-1.5-34B-Chat	smoke test
+mixtral:8x7b	mradermacher/Mixtral-8x7B-Instruct-v0.1-GGUF	Q4_K_M	28.4	mixtral	moe	mistralai/Mixtral-8x7B-Instruct-v0.1	smoke test
+qwen2:57b-a14b	mradermacher/Qwen2-57B-A14B-Instruct-i1-GGUF	Q4_K_M	34.9	qwen2_moe	moe	Qwen/Qwen2-57B-A14B-Instruct	smoke test
+deepseek-r1:70b	unsloth/DeepSeek-R1-Distill-Llama-70B-GGUF	Q4_K_M	42.5	llama	dense	deepseek-ai/DeepSeek-R1-Distill-Llama-70B	needs >40 GB RAM
+llama3.3:70b	unsloth/Llama-3.3-70B-Instruct-GGUF	Q4_K_M	42.5	llama	dense	meta-llama/Llama-3.3-70B-Instruct	needs >40 GB RAM
+llama3:70b	bartowski/Meta-Llama-3-70B-Instruct-GGUF	Q4_K_M	42.5	llama	dense	meta-llama/Meta-Llama-3-70B-Instruct	needs >40 GB RAM
+nemotron:70b	lmstudio-community/Llama-3.1-Nemotron-70B-Instruct-HF-GGUF	Q4_K_M	42.5	llama	dense	nvidia/Llama-3.1-Nemotron-70B-Instruct-HF	needs >40 GB RAM
+tulu3:70b	unsloth/Llama-3.1-Tulu-3-70B-GGUF	Q4_K_M	42.5	llama	dense	allenai/Llama-3.1-Tulu-3-70B	needs >40 GB RAM
+kimi-dev:72b	mradermacher/Kimi-Dev-72B-i1-GGUF	Q4_K_M	47.4	qwen2	dense	moonshotai/Kimi-Dev-72B	needs >40 GB RAM
+qwen2.5:72b	bartowski/Qwen2.5-72B-Instruct-GGUF	Q4_K_M	47.4	qwen2	dense	Qwen/Qwen2.5-72B-Instruct	needs >40 GB RAM
+qwen2:72b	second-state/Qwen2-72B-Instruct-GGUF	Q4_K_M	47.4	qwen2	dense	Qwen/Qwen2-72B-Instruct	needs >40 GB RAM
+qwen3-coder-next:80b	unsloth/Qwen3-Coder-Next-GGUF	Q4_K_M	48.5	qwen3_next	moe	Qwen/Qwen3-Coder-Next	experts-from-disk
+qwen3-next:80b	unsloth/Qwen3-Next-80B-A3B-Instruct-GGUF	Q4_K_M	48.5	qwen3_next	moe	Qwen/Qwen3-Next-80B-A3B-Instruct	experts-from-disk
+qwen3-next:80b-thinking	unsloth/Qwen3-Next-80B-A3B-Thinking-GGUF	Q4_K_M	48.5	qwen3_next	moe	Qwen/Qwen3-Next-80B-A3B-Thinking	experts-from-disk
+mixtral:8x22b	MaziyarPanahi/Mixtral-8x22B-Instruct-v0.1-GGUF	Q4_K_M	85.6	mixtral	moe	mistralai/Mixtral-8x22B-Instruct-v0.1	experts-from-disk
+qwen3:235b-a22b	ggml-org/Qwen3-235B-A22B-GGUF	Q4_K_M	142.2	qwen3_moe	moe	Qwen/Qwen3-235B-A22B	experts-from-disk
+qwen3:235b-a22b-instruct-2507	unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF	Q4_K_M	142.2	qwen3_moe	moe	Qwen/Qwen3-235B-A22B-Instruct-2507	experts-from-disk
+qwen3:235b-a22b-thinking-2507	unsloth/Qwen3-235B-A22B-Thinking-2507-GGUF	Q4_K_M	142.2	qwen3_moe	moe	Qwen/Qwen3-235B-A22B-Thinking-2507	experts-from-disk
+deepseek-coder-v2:236b	lmstudio-community/DeepSeek-Coder-V2-Instruct-0724-GGUF	Q4_K_M	142.5	deepseek_v2	moe	deepseek-ai/DeepSeek-Coder-V2-Instruct-0724	experts-from-disk
+deepseek-v2.5:236b	bartowski/DeepSeek-V2.5-1210-GGUF	Q4_K_M	142.5	deepseek_v2	moe	deepseek-ai/DeepSeek-V2.5-1210	experts-from-disk
+qwen3-coder:480b	unsloth/Qwen3-Coder-480B-A35B-Instruct-GGUF	Q4_K_M	290.1	qwen3_moe	moe	Qwen/Qwen3-Coder-480B-A35B-Instruct	experts-from-disk
+deepseek-r1:671b	bartowski/DeepSeek-R1-GGUF	Q4_K_M	404.4	deepseek_v3	moe	deepseek-ai/DeepSeek-R1	experts-from-disk
+deepseek-v3:671b	unsloth/DeepSeek-V3-GGUF	Q4_K_M	404.4	deepseek_v3	moe	deepseek-ai/DeepSeek-V3	experts-from-disk
+deepseek-v3:671b-0324	unsloth/DeepSeek-V3-0324-GGUF	Q4_K_M	404.4	deepseek_v3	moe	deepseek-ai/DeepSeek-V3-0324	experts-from-disk
+deepseek-v3.1:671b	unsloth/DeepSeek-V3.1-GGUF	Q4_K_M	405.4	deepseek_v3	moe	deepseek-ai/DeepSeek-V3.1	experts-from-disk
+deepseek-v3.1:671b-terminus	unsloth/DeepSeek-V3.1-Terminus-GGUF	Q4_K_M	405.4	deepseek_v3	moe	deepseek-ai/DeepSeek-V3.1-Terminus	experts-from-disk
+deepseek-v3.2:671b	unsloth/DeepSeek-V3.2-GGUF	Q4_K_M	405.4	deepseek_v32	moe	deepseek-ai/DeepSeek-V3.2	test: may load (deepseek2 GGUF)
+deepseek-r1:671b-0528	lmstudio-community/DeepSeek-R1-0528-GGUF	Q4_K_M	409.2	deepseek_v3	moe	deepseek-ai/DeepSeek-R1-0528	experts-from-disk
+kimi-k2:1t	unsloth/Kimi-K2-Instruct-GGUF	Q4_K_M	620.8	kimi_k2	moe	moonshotai/Kimi-K2-Instruct	test: may load (deepseek2 GGUF)
+kimi-k2-thinking:1t	unsloth/Kimi-K2-Thinking-GGUF	Q4_K_M	621.2	kimi_k2	moe	moonshotai/Kimi-K2-Thinking	test: may load (deepseek2 GGUF)
+kimi-k2.5:1t	unsloth/Kimi-K2.5-GGUF	Q4_K_M	621.2	kimi_k25	moe	moonshotai/Kimi-K2.5	test: may load (deepseek2 GGUF)
+kimi-k2:1t-0905	unsloth/Kimi-K2-Instruct-0905-GGUF	Q4_K_M	621.2	kimi_k2	moe	moonshotai/Kimi-K2-Instruct-0905	test: may load (deepseek2 GGUF)
