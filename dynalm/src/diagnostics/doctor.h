@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,9 @@ struct DoctorReport {
   bool ready = true;
 };
 
+// Combines a GPU vendor and device name without duplicating the vendor prefix
+// (case-insensitive, e.g. "NVIDIA" + "NVIDIA GeForce RTX 3060").
+std::string format_gpu_name(std::string_view vendor, std::string_view name);
 DoctorReport collect_doctor_report();
 std::string format_doctor_text(const DoctorReport& r);
 std::string format_doctor_json(const DoctorReport& r);

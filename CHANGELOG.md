@@ -10,6 +10,10 @@
   projection heads. Verified against `llama.cpp` b13633 on `embeddinggemma-300M-Q8_0.gguf`
   (cosine similarity 0.9996–0.9997 across five prompts).
 
+### Fixed
+- `dynalm doctor` no longer duplicates the GPU vendor prefix when the reported device name already
+  starts with it (for example `NVIDIA NVIDIA GeForce RTX 3060 ...` on Windows). (#59)
+
 ## [0.7.0] - 2026-12-17
 
 DynaLM Studio, a web page in `dynalm serve` to chat with the model and watch the server; DeepSeek-V2
