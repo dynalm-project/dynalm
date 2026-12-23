@@ -108,6 +108,7 @@ std::string_view chat_format_name(ChatFormat f) {
     case ChatFormat::kGranite: return "granite";
     case ChatFormat::kDeepSeekCoder: return "deepseek-coder";
     case ChatFormat::kDeepSeekChat: return "deepseek-chat";
+    case ChatFormat::kGraniteCode: return "granite-code";
   }
   return "?";
 }
@@ -115,7 +116,7 @@ std::string_view chat_format_name(ChatFormat f) {
 Result<ChatFormat> parse_chat_format(std::string_view name) {
   for (ChatFormat f : {ChatFormat::kChatMl, ChatFormat::kLlama3, ChatFormat::kLlama2, ChatFormat::kMistral,
                        ChatFormat::kGemma, ChatFormat::kPhi3, ChatFormat::kPhi4, ChatFormat::kDeepSeek2, ChatFormat::kGranite, ChatFormat::kDeepSeekCoder,
-                       ChatFormat::kDeepSeekChat}) {
+                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode}) {
     if (chat_format_name(f) == name) return f;
   }
   return InvalidArgument("unknown chat template '" + std::string(name) + "'");
@@ -138,6 +139,8 @@ Result<ChatTemplate> ChatTemplate::from_jinja(std::string_view j) {
   if (contains(j, "'User: ' + message['content']") && contains(j, "'Assistant:'")) {
     return ChatTemplate(ChatFormat::kDeepSeekChat);
   }
+  // Granite Code instruct: 'Question:\n' / 'Answer:\n' turns, 'System:\n' for a system prompt.
+  if (contains(j, "'Question:") && contains(j, "'Answer:")) return ChatTemplate(ChatFormat::kGraniteCode);
   if (contains(j, "### Instruction:") && contains(j, "### Response:")) {
     return ChatTemplate(ChatFormat::kDeepSeekCoder, deepseek_coder_default_system(j));
   }
@@ -274,6 +277,15 @@ Result<std::string> ChatTemplate::apply(std::span<const ChatMessage> msgs, bool 
         }
       }
       if (gen) out += "Assistant:";
+      break;
+
+    case ChatFormat::kGraniteCode:
+      // As transformers renders the template (trim_blocks: the newlines after
+      // the block tags are dropped).
+      for (const ChatMessage& m : msgs) {
+        out += (m.role == "user" ? "Question:\n" : m.role == "system" ? "System:\n" : "Answer:\n") + m.content + "\n\n";
+      }
+      if (gen) out += "Answer:\n";
       break;
 
     case ChatFormat::kDeepSeek2:

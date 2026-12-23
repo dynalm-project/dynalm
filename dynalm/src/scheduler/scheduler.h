@@ -254,8 +254,11 @@ int32_t predict_mixed_prefill_budget(double decode_ms, double row_ms, double tar
 // `step_ms[r]` is the measured decode-step time with r rows (0 = unknown)
 // and the step already has `base_rows` rows besides this stream's.
 // Unknown times are interpolated / extrapolated linearly from known ones;
-// with fewer than two known, k_max (measure first).
-int32_t choose_draft_length(double accept, int32_t k_max, std::span<const double> step_ms, int32_t base_rows);
+// with fewer than two known, k_max (measure first). `draft_ms` is the time of
+// one draft-model pass (0 for drafters that cost nothing, such as prompt lookup):
+// k drafts add k passes.
+int32_t choose_draft_length(double accept, int32_t k_max, std::span<const double> step_ms, int32_t base_rows,
+                            double draft_ms = 0);
 
 struct SchedulerStats {
   uint64_t steps = 0;
@@ -396,6 +399,8 @@ class Scheduler {
   double decode_step_ema_ms_ = 0;
   // spec_cost_aware: decode-only step time (EMA, ms) by decode rows.
   std::vector<double> decode_ms_by_rows_;
+  // spec_cost_aware with a draft model: time of one draft-model pass (EMA, ms).
+  double draft_pass_ema_ms_ = 0;
   double prefill_row_ema_ms_ = 0;  // predictive mode: cost of one prefill row in a mixed step
   int32_t mixed_prefill_budget_ = 0;
   // Trace (SchedulerConfig::trace), handed over by take_*_trace from any thread.

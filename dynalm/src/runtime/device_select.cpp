@@ -26,8 +26,9 @@ Status gpu_model_support(const ModelConfig& c, DType kv_dtype, DeviceKind kind) 
                        ": not yet)");
   }
   for (const RopeConfig* r : {&c.rope, c.has_rope_local ? &c.rope_local : nullptr}) {
-    if (r != nullptr && r->scaling != RopeScaling::kNone && r->scaling != RopeScaling::kLinear) {
-      return Unsupported("RoPE scaling other than none/linear (YaRN, Llama 3) is not supported on the GPU yet");
+    if (r != nullptr && r->scaling != RopeScaling::kNone && r->scaling != RopeScaling::kLinear &&
+        r->scaling != RopeScaling::kYarn) {
+      return Unsupported("RoPE scaling other than none/linear/YaRN (Llama 3) is not supported on the GPU yet");
     }
   }
   if (kv_dtype != DType::kF16 && kv_dtype != DType::kF32 && kv_dtype != DType::kQ8_0) {

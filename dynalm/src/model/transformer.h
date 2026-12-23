@@ -120,7 +120,7 @@ class Transformer {
     TensorView q_norm, k_norm, post_attn_norm;
     TensorView ffn_norm, ffn_norm_b;
     TensorView w_gate, w_up, w_gate_up, w_down;
-    TensorView b_up, b_down;
+    TensorView b_gate, b_up, b_down;
     TensorView post_ffn_norm;
     bool fused_qkv = false, fused_gate_up = false;
     // MoE: router [experts, hidden]; per-expert 2-D views of the 3-D expert

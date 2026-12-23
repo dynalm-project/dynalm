@@ -38,6 +38,7 @@ enum class ChatFormat {
   kGranite,    // <|start_of_role|>role<|end_of_role|>...<|end_of_text|>  (IBM Granite 3.x)
   kDeepSeekCoder,  // ### Instruction:\n...\n### Response:\n...<|EOT|>  (DeepSeek-Coder 1.x)
   kDeepSeekChat,   // User: ...\n\nAssistant: ...<｜end▁of▁sentence｜>  (DeepSeek-V2 / V2-Lite Chat)
+  kGraniteCode,    // Question:\n...\n\nAnswer:\n...  (IBM Granite Code instruct)
 };
 
 std::string_view chat_format_name(ChatFormat f);

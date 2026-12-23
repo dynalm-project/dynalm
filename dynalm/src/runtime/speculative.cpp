@@ -2,11 +2,62 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <numeric>
 #include <string>
 #include "common/core.h"
 
 namespace dynalm {
+
+// Ids usable for drafting: [0, shared) minus `blocked` (ascending).
+struct SharedVocab {
+  int32_t shared = 0;
+  std::vector<TokenId> blocked;
+};
+
+namespace {
+
+// GGUF files often pad the vocabulary to a round size, so a draft and a target of
+// one family can differ by a few unused ids (Qwen2.5 0.5B has 151936, 7B 152064).
+// That is accepted when the ids both have carry the same texts; the drafters then
+// never feed the draft an id it lacks and never propose one the target lacks.
+constexpr int32_t kMaxVocabPadding = 128;
+
+bool never_text(TokenType t) {
+  return t == TokenType::kControl || t == TokenType::kUnused || t == TokenType::kUndefined;
+}
+
+// The ids [0, shared) are valid, with the same texts, in both models, except
+// `blocked`: ids whose texts differ but that are control or unused tokens in
+// both (padding renamed by another converter, e.g. <|PAD_TOKEN|> / [PAD151665]),
+// which drafting never uses.
+Result<SharedVocab> shared_vocab(const Transformer& draft, const Tokenizer& draft_tok, const Tokenizer& target_tok) {
+  const int32_t nd = draft_tok.vocab_size(), nt = target_tok.vocab_size();
+  if (std::abs(nd - nt) > kMaxVocabPadding) {
+    return InvalidArgument("draft model vocabulary (" + std::to_string(nd) + ") differs from the target's (" +
+                           std::to_string(nt) + ")");
+  }
+  SharedVocab v;
+  v.shared = std::min({nd, nt, static_cast<int32_t>(draft.config().vocab_size)});
+  for (TokenId id = 0; id < v.shared; ++id) {
+    if (draft_tok.token_text(id) == target_tok.token_text(id)) continue;
+    if (!never_text(draft_tok.token_type(id)) || !never_text(target_tok.token_type(id))) {
+      return InvalidArgument("draft and target vocabularies differ at token " + std::to_string(id));
+    }
+    v.blocked.push_back(id);
+  }
+  return v;
+}
+
+bool usable(TokenId t, const SharedVocab& v) {
+  return t >= 0 && t < v.shared && !std::binary_search(v.blocked.begin(), v.blocked.end(), t);
+}
+
+bool all_usable(std::span<const TokenId> tokens, const SharedVocab& v) {
+  return std::all_of(tokens.begin(), tokens.end(), [&](TokenId t) { return usable(t, v); });
+}
+
+}  // namespace
 
 // --- NgramDrafter ---------------------------------------------------------------
 
@@ -28,22 +79,14 @@ void NgramDrafter::propose(std::span<const TokenId> ctx, int32_t k, std::vector<
 
 // --- ModelDrafter -----------------------------------------------------------------
 
-ModelDrafter::ModelDrafter(Transformer& draft, KvBlockPool& cache)
-    : model_(draft), kv_(cache), logits_(static_cast<size_t>(draft.config().vocab_size)),
+ModelDrafter::ModelDrafter(Transformer& draft, KvBlockPool& cache, SharedVocab vocab)
+    : model_(draft), kv_(cache), vocab_(std::make_unique<SharedVocab>(std::move(vocab))), logits_(static_cast<size_t>(draft.config().vocab_size)),
       positions_(static_cast<size_t>(draft.max_batch_tokens())) {}
 
 Result<std::unique_ptr<ModelDrafter>> ModelDrafter::create(Transformer& draft, KvBlockPool& cache,
                                                            const Tokenizer& draft_tok, const Tokenizer& target_tok) {
-  if (draft_tok.vocab_size() != target_tok.vocab_size()) {
-    return InvalidArgument("draft model vocabulary (" + std::to_string(draft_tok.vocab_size()) +
-                           ") differs from the target's (" + std::to_string(target_tok.vocab_size()) + ")");
-  }
-  for (TokenId id = 0; id < draft_tok.vocab_size(); ++id) {
-    if (draft_tok.token_text(id) != target_tok.token_text(id)) {
-      return InvalidArgument("draft and target vocabularies differ at token " + std::to_string(id));
-    }
-  }
-  return std::unique_ptr<ModelDrafter>(new ModelDrafter(draft, cache));
+  ENGINE_ASSIGN_OR_RETURN(SharedVocab shared, shared_vocab(draft, draft_tok, target_tok));
+  return std::unique_ptr<ModelDrafter>(new ModelDrafter(draft, cache, std::move(shared)));
 }
 
 // Computes K/V for `tokens` (appended after computed_) and returns the
@@ -76,12 +119,14 @@ void ModelDrafter::propose(std::span<const TokenId> ctx, int32_t k, std::vector<
   computed_.resize(common);
   kv_.truncate(static_cast<int64_t>(common));
   if (static_cast<int64_t>(ctx.size()) + k > model_.config().context_length) return;
+  if (!all_usable(ctx.subspan(common), *vocab_)) return;  // an id the draft cannot take
 
   TokenId next;
   if (Status s = feed(ctx.subspan(common), next); !s.ok()) {
     status_ = s;  // drafting is an optimization: stop proposing, never fail the request
     return;
   }
+  if (!usable(next, *vocab_)) return;
   out.push_back(next);
   while (static_cast<int32_t>(out.size()) < k) {
     const TokenId last = out.back();
@@ -89,24 +134,23 @@ void ModelDrafter::propose(std::span<const TokenId> ctx, int32_t k, std::vector<
       status_ = s;
       return;
     }
+    if (!usable(next, *vocab_)) return;
     out.push_back(next);
   }
 }
 
 // --- BatchDrafter --------------------------------------------------------------------
 
+BatchDrafter::BatchDrafter(Transformer& draft, KvBlockPool& cache, SharedVocab vocab)
+    : model_(draft), cache_(cache), vocab_(std::make_unique<SharedVocab>(std::move(vocab))) {}
+
+BatchDrafter::~BatchDrafter() = default;
+ModelDrafter::~ModelDrafter() = default;
+
 Result<std::unique_ptr<BatchDrafter>> BatchDrafter::create(Transformer& draft, KvBlockPool& cache,
                                                            const Tokenizer& draft_tok, const Tokenizer& target_tok) {
-  if (draft_tok.vocab_size() != target_tok.vocab_size()) {
-    return InvalidArgument("draft model vocabulary (" + std::to_string(draft_tok.vocab_size()) +
-                           ") differs from the target's (" + std::to_string(target_tok.vocab_size()) + ")");
-  }
-  for (TokenId id = 0; id < draft_tok.vocab_size(); ++id) {
-    if (draft_tok.token_text(id) != target_tok.token_text(id)) {
-      return InvalidArgument("draft and target vocabularies differ at token " + std::to_string(id));
-    }
-  }
-  return std::unique_ptr<BatchDrafter>(new BatchDrafter(draft, cache));
+  ENGINE_ASSIGN_OR_RETURN(SharedVocab shared, shared_vocab(draft, draft_tok, target_tok));
+  return std::unique_ptr<BatchDrafter>(new BatchDrafter(draft, cache, std::move(shared)));
 }
 
 BatchDrafter::Stream& BatchDrafter::stream(uint64_t id) {
@@ -131,7 +175,8 @@ void BatchDrafter::propose(std::span<const Request> requests) {
   struct Live {
     const Request* r;
     Stream* s;
-    size_t fed = 0;  // catch-up tokens of r->context already computed this round
+    size_t fed = 0;      // catch-up tokens of r->context already computed this round
+    bool stopped = false;  // drew an id the target cannot take
   };
   std::vector<Live> live;
   for (const Request& r : requests) {
@@ -143,6 +188,7 @@ void BatchDrafter::propose(std::span<const Request> requests) {
     size_t common = 0;
     while (common < s.computed.size() && common < r.context.size() && s.computed[common] == r.context[common]) ++common;
     common = std::min(common, r.context.size() - 1);  // keep >= 1 token to feed
+    if (!all_usable(r.context.subspan(common), *vocab_)) continue;  // an id the draft cannot take
     s.computed.resize(common);
     s.kv.truncate(static_cast<int64_t>(common));
     live.push_back({&r, &s, common});
@@ -179,7 +225,9 @@ void BatchDrafter::propose(std::span<const Request> requests) {
       Live& l = *owner[b];
       l.s->computed.insert(l.s->computed.end(), batch[b].tokens.begin(), batch[b].tokens.end());
       l.fed += batch[b].tokens.size();
-      if (batch[b].want_logits) l.r->out->push_back(sample_greedy({logits_.data() + li++ * vocab, vocab}));
+      if (!batch[b].want_logits) continue;
+      const TokenId t = sample_greedy({logits_.data() + li++ * vocab, vocab});
+      if (usable(t, *vocab_)) l.r->out->push_back(t);
     }
   }
   // Then one token per stream and pass until each has k drafts.
@@ -187,7 +235,7 @@ void BatchDrafter::propose(std::span<const Request> requests) {
     batch.clear();
     owner.clear();
     for (Live& l : live) {
-      if (l.r->out->empty() || static_cast<int32_t>(l.r->out->size()) >= l.r->k ||
+      if (l.stopped || l.r->out->empty() || static_cast<int32_t>(l.r->out->size()) >= l.r->k ||
           static_cast<int32_t>(batch.size()) >= cap) {
         continue;
       }
@@ -202,7 +250,12 @@ void BatchDrafter::propose(std::span<const Request> requests) {
     for (size_t b = 0; b < batch.size(); ++b) {
       Live& l = *owner[b];
       l.s->computed.push_back(batch[b].tokens[0]);
-      l.r->out->push_back(sample_greedy({logits_.data() + b * vocab, vocab}));
+      const TokenId t = sample_greedy({logits_.data() + b * vocab, vocab});
+      if (usable(t, *vocab_)) {
+        l.r->out->push_back(t);
+      } else {
+        l.stopped = true;
+      }
     }
   }
 }

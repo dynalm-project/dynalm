@@ -162,6 +162,16 @@ inline constexpr int32_t kGpuMaxPrefillChunk = 128;
 // targets trickle prompts into nearly every step: 6x and 4x tripled the ITL
 // p50 at 16 users (1.5B: 26 -> 76-89 ms; 8B at 4x, 2026-10-18: 80 -> 310 ms).
 inline constexpr float kGpuDecodeLatencyTarget = 12.0f;
+// DD-079 itself is off in the GPU's balanced profile: a new prompt is
+// prefilled in regular kGpuMaxPrefillChunk / kGpuMixedPrefillBudget steps
+// instead of being throttled to a share of the decode-step time. Measured
+// 2026-12-23 on an M4 Pro (AC), 512-token prompts x 128 tokens, 2 rounds,
+// Llama-3.2-3B / Qwen2.5-7B Q4_K_M: 4 users closed loop 88.5 -> 98.4 /
+// 37.4 -> 41.5 tok/s (llama.cpp 103.1 / 40.3), 16 users +16-18% / +11-15%
+// tok/s with lower TTFT, TPOT and E2E p99; 1 user unchanged. The cost is the
+// ITL tail (16 users p90 254 -> 404 ms / 521 -> 880 ms). --policy latency
+// and DYNALM_DECODE_PROTECT=1 keep the protected behaviour.
+inline constexpr bool kGpuDecodeProtect = false;
 inline constexpr bool kGpuDecodePredictive = false;
 inline constexpr int32_t kGpuProtectedPrefillMin = 64;
 // int8 activation rows on DynaCore's ARM64 CPU kernels when not configured

@@ -437,9 +437,12 @@ void test_device_plan() {
   CHECK((plan_devices(dense, cpu, metal, true).candidates == std::vector<K>{K::kGgmlCpu}));
   p = plan_devices(dense, cpu, none, false);
   CHECK(p.candidates.empty() && p.native_cpu_last && p.note.find("ENABLE_GGML_CPU") != std::string::npos);
-  ModelConfig yarn = dense;
+  ModelConfig yarn = dense;  // YaRN runs on ggml's rope_yarn too
   yarn.rope.scaling = RopeScaling::kYarn;
-  p = plan_devices(yarn, cpu, metal, true);
+  CHECK((plan_devices(yarn, cpu, metal, true).candidates == std::vector<K>{K::kGgmlCpu}));
+  ModelConfig llama3_rope = dense;  // Llama 3 RoPE scaling: DynaLM's kernels only
+  llama3_rope.rope.scaling = RopeScaling::kLlama3;
+  p = plan_devices(llama3_rope, cpu, metal, true);
   CHECK(p.candidates.empty() && p.native_cpu_last);
   DeviceRequest native;
   p = plan_devices(dense, native, metal, true);
@@ -828,7 +831,9 @@ void test_device_selection(const std::string& dir, bool gpu_usable, DeviceKind g
   c = base;
   c.rope.scaling = RopeScaling::kLinear;
   CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
-  c.rope.scaling = RopeScaling::kYarn;
+  c.rope.scaling = RopeScaling::kYarn;  // ggml's rope_yarn
+  CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
+  c.rope.scaling = RopeScaling::kLlama3;
   CHECK(!gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
   c = base;
   c.has_rope_local = true;
@@ -1066,6 +1071,16 @@ void test_chat_templates() {
   CHECK(*dsv2->apply(msgs, true) == "User: hi\n\nAssistant: hello<｜end▁of▁sentence｜>User: sum\n\nAssistant:");
   CHECK(*dsv2->apply(with_sys, false) == "Be brief.\n\nUser: x\n\n");
 
+  // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
+  auto gcode = ChatTemplate::from_jinja(
+      "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
+      "{% elif message['role'] == 'system' %}\n{{ 'System:\n' + message['content'] + '\n\n' }}"
+      "{% elif message['role'] == 'assistant' %}{{ 'Answer:\n'  + message['content'] + '\n\n' }}{% endif %}\n"
+      "{% if loop.last and add_generation_prompt %}\n{{ 'Answer:\n' }}{% endif %}{% endfor %}");
+  CHECK(gcode.ok() && gcode->format() == ChatFormat::kGraniteCode);
+  CHECK(*gcode->apply(with_sys, true) == "System:\nBe brief.\n\nQuestion:\nx\n\nAnswer:\n");
+  CHECK(*gcode->apply(msgs, false) == "Question:\nhi\n\nAnswer:\nhello\n\nQuestion:\nsum\n\n");
+
   // Phi-4-mini: the tag is built from the role, no newlines.
   auto phi4 = ChatTemplate::from_jinja(
       "{% for message in messages %}{% if message['role'] == 'system' and 'tools' in message %}"
@@ -1259,6 +1274,20 @@ void test_deepseek_pretokenizers() {
   CHECK(split(llm, "a\nb") == (V{"a", "\n", "b"}));
   CHECK(split(llm, "x, y") == (V{"x", ",", " y"}));
   CHECK(split(llm, "end  ") == (V{"end", "  "}));                   // \s+$
+  // deepseek-coder, seed-coder, tekken (token IDs also checked against llama-tokenize
+  // on a 168 KB mixed text with the real vocabularies); granite-docling, minicpm5 mapped.
+  const auto coder = PreTokenizer::kDeepSeekCoder, seed = PreTokenizer::kSeedCoder, tek = PreTokenizer::kTekken;
+  CHECK(*pretokenizer_from_name("deepseek-coder") == coder && *pretokenizer_from_name("seed-coder") == seed &&
+        *pretokenizer_from_name("tekken") == tek);
+  CHECK(*pretokenizer_from_name("granite-docling") == PreTokenizer::kGpt2);
+  CHECK(*pretokenizer_from_name("minicpm5") == PreTokenizer::kLlama3);
+  CHECK(split(coder, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(coder, "x123") == (V{"x", "1", "2", "3"}));             // \p{N} single digits
+  CHECK(split(coder, "a, b\nc") == (V{"a", ",", " b", "\n", "c"}));
+  CHECK(split(seed, "x.\n\ny") == (V{"x", ".", "\n\n", "y"}));      // no [\r\n]* after punctuation
+  CHECK(split(seed, "12") == (V{"1", "2"}));
+  CHECK(split(tek, "I'm XMLHttp") == (V{"I", "'m", " XMLHttp"}));    // no contraction suffix
+  CHECK(split(tek, "a123") == (V{"a", "1", "2", "3"}));
 }
 
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
@@ -1315,7 +1344,8 @@ void test_tokenizer_support(const std::filesystem::path& dir) {
   CHECK(gguf::check_tokenizer_kind("gpt2", "qwen2").ok());
   CHECK(gguf::check_tokenizer_kind("gpt2", "").ok());  // no pre key: the GPT-2 split
   CHECK(gguf::check_tokenizer_kind("llama", "").ok());
-  CHECK(!gguf::check_tokenizer_kind("gpt2", "deepseek-coder").ok());
+  CHECK(gguf::check_tokenizer_kind("gpt2", "deepseek-coder").ok());
+  CHECK(!gguf::check_tokenizer_kind("gpt2", "jais").ok());
   CHECK(!gguf::check_tokenizer_kind("rwkv", "").ok());
 
   // GGUF header peek: architecture and tokenizer keys, and what a short read misses.
@@ -1328,7 +1358,7 @@ void test_tokenizer_support(const std::filesystem::path& dir) {
 
   // A GGUF with an unknown pre-tokenizer: supported architecture, unsupported tokenizer.
   test::TinyModelSpec bad;
-  bad.pre = "deepseek-coder";
+  bad.pre = "jais";
   const std::string bad_path = (dir / "tiny-badpre.gguf").string();
   CHECK(test::write_file(bad_path, test::tiny_model_gguf(bad)));
   auto bf = gguf::GgufFile::open(bad_path);
@@ -2140,6 +2170,9 @@ void test_choose_draft_length() {
   CHECK(choose_draft_length(0.0, 8, mild, 0) == 0);  // nothing accepted: drafts only cost
   CHECK(choose_draft_length(0.7, 2, mild, 0) == 2);  // capped by k_max
   CHECK(choose_draft_length(0.7, 0, mild, 0) == 0);
+  // A draft model's passes count too: free extra rows but a 20 ms draft pass.
+  CHECK(choose_draft_length(0.3, 6, flat, 0, 20.0) == 0);  // 1.3 tokens / 70 ms < 1 / 50 ms
+  CHECK(choose_draft_length(0.9, 6, flat, 0, 20.0) == 4);  // 4.095 tokens / 130 ms is the best rate
 }
 
 void test_cpu_report() {

@@ -17,6 +17,10 @@
 //                ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
 //               with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}], W = [\p{Ll}\p{Lm}\p{Lo}\p{M}]
 //               (o200k: Phi-4-mini, Llama 4); as the HF regex, marks included
+//   kTekken:    as kGpt4o without the contraction suffixes and with \p{N} (Mistral tekken)
+//   kSeedCoder: as kQwen2 without the [\r\n]* after punctuation
+//   kDeepSeekLlm, kDeepSeek3, kDeepSeekCoder: llama.cpp's regex sequences (pretokenizer.cpp)
+// Also mapped: granite-docling to kGpt2, minicpm5 to kLlama3 (equivalent splits).
 
 #include <string_view>
 #include <vector>
@@ -26,7 +30,9 @@
 
 namespace dynalm {
 
-enum class PreTokenizer { kGpt2, kLlama3, kQwen2, kStarCoder, kGpt4o, kDeepSeekLlm, kDeepSeek3 };
+enum class PreTokenizer {
+  kGpt2, kLlama3, kQwen2, kStarCoder, kGpt4o, kDeepSeekLlm, kDeepSeek3, kDeepSeekCoder, kSeedCoder, kTekken
+};
 
 // Maps a GGUF `tokenizer.ggml.pre` id (e.g. "llama-bpe", "qwen2", "smollm").
 // Unknown ids are an error: silently using the wrong split changes token IDs.
