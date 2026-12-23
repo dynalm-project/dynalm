@@ -227,6 +227,10 @@ constexpr NameRole kGlobal[] = {
     // EmbeddingGemma dense projection heads (Sentence-Transformers modules).
     {"dense_2.weight", TensorRole::kDense2Out},
     {"dense_3.weight", TensorRole::kDense3Out},
+    // BERT / Nomic-BERT embedding additions and norm.
+    {"token_types.weight", TensorRole::kTokenTypes},
+    {"token_embd_norm.weight", TensorRole::kTokenEmbdNorm},
+    {"token_embd_norm.bias", TensorRole::kTokenEmbdNormBias},
 };
 
 constexpr NameRole kLayer[] = {
@@ -245,6 +249,10 @@ constexpr NameRole kLayer[] = {
     {"attn_q_norm.weight", TensorRole::kAttnQNorm},
     {"attn_k_norm.weight", TensorRole::kAttnKNorm},
     {"post_attention_norm.weight", TensorRole::kPostAttnNorm},
+    {"attn_output_norm.weight", TensorRole::kAttnOutputNorm},
+    {"attn_output_norm.bias", TensorRole::kAttnOutputNormBias},
+    {"layer_output_norm.weight", TensorRole::kLayerOutputNorm},
+    {"layer_output_norm.bias", TensorRole::kLayerOutputNormBias},
     {"ffn_norm.weight", TensorRole::kFfnNorm},
     {"ffn_norm.bias", TensorRole::kFfnNormBias},
     {"ffn_gate.weight", TensorRole::kFfnGate},

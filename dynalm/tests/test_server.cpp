@@ -317,6 +317,24 @@ void test_embeddings(const std::string& gen_model, const std::string& emb_model)
   std::printf("  embeddings: /v1/embeddings string + batch list, L2 norm = 1, clean 400s on mismatch/invalid input\n");
 }
 
+void test_nomic_bert(const std::string& nomic_model) {
+  Fixture f(nomic_model, ServerOptions{});
+  // Verify WordPiece tokenization: [CLS], "▁hello", "▁bak", "e", "▁?", "▁world", [SEP], plus [UNK].
+  auto ids = f.engine->model().tokenizer->encode("Hello bake? world unknownword", /*add_special=*/true);
+  CHECK((ids == std::vector<TokenId>{2, 4, 6, 7, 8, 5, 1, 3}));
+  auto c = f.client();
+  auto r = c.Post("/v1/embeddings", R"({"input":["hello world","bake?"]})", kJson);
+  CHECK(r && r->status == 200);
+  CHECK(r->body.find(R"("index":0)") != std::string::npos);
+  CHECK(r->body.find(R"("index":1)") != std::string::npos);
+  auto er = f.engine->embed(std::vector<std::string>{"hello world"});
+  CHECK(er.ok() && er->embeddings.size() == 1 && er->embeddings[0].size() == 128);
+  double sq = 0.0;
+  for (float v : er->embeddings[0]) sq += static_cast<double>(v) * static_cast<double>(v);
+  CHECK(std::abs(std::sqrt(sq) - 1.0) < 1e-4);
+  std::printf("  nomic-bert: BERT WordPiece tokenization, /v1/embeddings batch list, L2 norm = 1\n");
+}
+
 }  // namespace
 
 int main() {
@@ -324,13 +342,16 @@ int main() {
   std::filesystem::create_directories(dir);
   const std::string model = (dir / "tiny.gguf").string();
   const std::string emb_model = (dir / "tiny-emb.gguf").string();
+  const std::string nomic_model = (dir / "tiny-nomic.gguf").string();
   CHECK(test::write_file(model, test::tiny_model_gguf()));
   CHECK(test::write_file(emb_model, test::tiny_gemma_embedding_gguf()));
+  CHECK(test::write_file(nomic_model, test::tiny_nomic_bert_gguf()));
   test_open_server(model);
   test_api_key(model);
   test_metrics_disabled(model);
   test_key_loading(dir);
   test_embeddings(model, emb_model);
+  test_nomic_bert(nomic_model);
   std::filesystem::remove_all(dir);
   std::printf("all server tests passed (%d checks)\n", g_checks);
   return 0;

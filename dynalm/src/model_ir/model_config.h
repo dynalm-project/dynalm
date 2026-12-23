@@ -126,6 +126,8 @@ struct ModelConfig {
   bool attn_qk_norm = false;      // Qwen3 / Gemma3: RMSNorm on per-head Q and K
   bool post_attn_norm = false;    // Gemma2/3 sandwich norms
   bool post_ffn_norm = false;
+  bool post_norm = false;         // BERT/Nomic-BERT: LayerNorm after residual add (no pre-norm)
+  bool token_embd_norm = false;   // BERT/Nomic-BERT: LayerNorm after token (+ type) embedding
   bool tied_embeddings = false;   // lm_head shares token embedding
   // Embedding models (e.g. gemma-embedding): non-causal attention and pooled
   // output instead of lm_head logits.

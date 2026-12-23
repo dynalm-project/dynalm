@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- `nomic-bert` (`nomic-embed-text`) architecture support on CPU for `/v1/embeddings`:
+  BERT WordPiece tokenizer (`tokenizer.ggml.model = "bert"` with `▁` word-start prefixes),
+  `token_types` + `token_embd_norm`, post-LayerNorm (`attn_output_norm`, `layer_output_norm`),
+  fused QKV, NEOX RoPE, and SwiGLU FFN. Verified against `llama.cpp` b13633 on
+  `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
+
 ## [0.7.1] - 2026-12-23
 
 111 models now install by name, each measured against llama.cpp on the CPU; embedding models

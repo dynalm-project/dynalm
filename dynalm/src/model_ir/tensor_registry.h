@@ -31,6 +31,9 @@ enum class TensorRole : uint8_t {
   kRopeFreqsLong,  // LongRoPE factors for contexts beyond rope.original_context (Phi-3)
   kDense2Out,      // Sentence-Transformers 2_Dense projection (EmbeddingGemma)
   kDense3Out,      // Sentence-Transformers 3_Dense projection (EmbeddingGemma)
+  kTokenTypes,     // token type (segment) embeddings (BERT / Nomic-BERT)
+  kTokenEmbdNorm,      // LayerNorm after token (+ type) embedding (BERT / Nomic-BERT)
+  kTokenEmbdNormBias,
 
   // Per layer: attention
   kAttnNorm,
@@ -48,6 +51,10 @@ enum class TensorRole : uint8_t {
   kAttnQNorm,
   kAttnKNorm,
   kPostAttnNorm,
+  kAttnOutputNorm,      // post-attention LayerNorm(x + attn_out) (BERT / Nomic-BERT)
+  kAttnOutputNormBias,
+  kLayerOutputNorm,     // post-FFN LayerNorm(x + ffn_out) (BERT / Nomic-BERT)
+  kLayerOutputNormBias,
 
   // Per layer: MLP
   kFfnNorm,

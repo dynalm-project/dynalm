@@ -9,9 +9,11 @@ std::string_view tensor_role_name(TensorRole r) {
   static constexpr std::string_view kNames[] = {
       "token_embedding", "output_norm", "output_norm_bias", "output", "rope_freqs", "rope_freqs_long",
       "dense_2_out", "dense_3_out",
+      "token_types", "token_embd_norm", "token_embd_norm_bias",
       "attn_norm", "attn_norm_bias", "attn_q", "attn_k", "attn_v", "attn_qkv",
       "attn_q_bias", "attn_k_bias", "attn_v_bias", "attn_qkv_bias", "attn_output",
       "attn_output_bias", "attn_q_norm", "attn_k_norm", "post_attn_norm",
+      "attn_output_norm", "attn_output_norm_bias", "layer_output_norm", "layer_output_norm_bias",
       "ffn_norm", "ffn_norm_bias", "ffn_gate", "ffn_up", "ffn_gate_up", "ffn_down",
       "ffn_up_bias", "ffn_down_bias", "ffn_gate_bias", "post_ffn_norm",
       "ffn_router", "ffn_gate_experts", "ffn_up_experts", "ffn_down_experts",

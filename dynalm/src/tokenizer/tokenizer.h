@@ -7,6 +7,8 @@
 //   kBpe — byte-level BPE with merge ranks (GPT-2, Llama-3, Qwen2, SmolLM)
 //   kSpm — SentencePiece-style BPE by piece score, with byte fallback
 //          (Llama-2, Mistral, Gemma, Phi-3)
+//   kWpm — BERT WordPiece (ggml stores word starts with leading U+2581 '▁'
+//          and continuation pieces without prefix)
 //
 // Token IDs are never hard-coded: BOS/EOS/end-of-generation sets come from
 // model metadata.
@@ -39,7 +41,7 @@ enum class TokenType : uint8_t {
 };
 
 struct TokenizerData {
-  enum class Model { kBpe, kSpm };
+  enum class Model { kBpe, kSpm, kWpm };
   Model model = Model::kBpe;
   std::string pre = "default";  // BPE pre-tokenizer id
 

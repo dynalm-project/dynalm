@@ -408,11 +408,118 @@ class SpmTokenizer final : public Tokenizer {
   TokenId byte_token_[256];
 };
 
+// ===========================================================================
+// BERT WordPiece (llama.cpp WPM format: word-start tokens prefixed with '▁',
+// continuation subwords stored without prefix, lowercased).
+
+class WpmTokenizer final : public Tokenizer {
+ public:
+  explicit WpmTokenizer(TokenizerData data) : Tokenizer(std::move(data)) {}
+
+  Status init() { return init_common(); }
+
+ private:
+  static constexpr std::string_view kWordPrefix = "\xE2\x96\x81";  // U+2581 '▁'
+
+  static bool is_wpm_punct(uint32_t cp) {
+    if ((cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)) {
+      return true;
+    }
+    return unicode::is_punctuation(cp) || unicode::is_symbol(cp);
+  }
+
+  static bool is_cjk(uint32_t cp) {
+    return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x20000 && cp <= 0x2A6DF) ||
+           (cp >= 0x2A700 && cp <= 0x2B73F) || (cp >= 0x2B740 && cp <= 0x2B81F) || (cp >= 0x2B820 && cp <= 0x2CEAF) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x2F800 && cp <= 0x2FA1F);
+  }
+
+  void encode_word(std::string_view word, std::vector<TokenId>& out) const {
+    if (word.empty()) return;
+    std::string buf;
+    buf.reserve(kWordPrefix.size() + word.size());
+    buf.append(kWordPrefix);
+    buf.append(word);
+
+    // Collect UTF-8 codepoint boundaries inside `buf`.
+    std::vector<size_t> bounds;
+    bounds.reserve(buf.size() + 1);
+    size_t pos = 0;
+    bounds.push_back(0);
+    while (pos < buf.size()) {
+      (void)unicode::decode_utf8(buf, pos);
+      bounds.push_back(pos);
+    }
+
+    const size_t n_cp = bounds.size() - 1;
+    std::vector<TokenId> ids;
+    size_t start = 0;
+    while (start < n_cp) {
+      bool found = false;
+      for (size_t end = n_cp; end > start; --end) {
+        const std::string_view sub(buf.data() + bounds[start], bounds[end] - bounds[start]);
+        const TokenId id = find_token(sub);
+        if (id != kNoToken) {
+          ids.push_back(id);
+          start = end;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        if (data_.unk != kNoToken) out.push_back(data_.unk);
+        return;
+      }
+    }
+    out.insert(out.end(), ids.begin(), ids.end());
+  }
+
+  void encode_fragment(std::string_view text, bool /*at_start*/, std::vector<TokenId>& out) const override {
+    std::string word;
+    size_t i = 0;
+    while (i < text.size()) {
+      const uint32_t cp = unicode::decode_utf8(text, i);
+      if (cp == 0 || cp == 0xFFFD || unicode::is_whitespace(cp)) {
+        encode_word(word, out);
+        word.clear();
+        continue;
+      }
+      if (is_wpm_punct(cp) || is_cjk(cp)) {
+        encode_word(word, out);
+        word.clear();
+        std::string single;
+        unicode::append_utf8(cp, single);
+        encode_word(single, out);
+        continue;
+      }
+      // Lowercase ASCII (BERT uncased vocabularies store lowercase pieces).
+      const uint32_t lc = (cp >= 'A' && cp <= 'Z') ? (cp + 32) : cp;
+      unicode::append_utf8(lc, word);
+    }
+    encode_word(word, out);
+  }
+
+  void decode_normal(TokenId id, std::string& out) const override {
+    const std::string& t = data_.tokens[static_cast<size_t>(id)];
+    if (t.starts_with(kWordPrefix)) {
+      if (!out.empty()) out += ' ';
+      out.append(t.data() + kWordPrefix.size(), t.size() - kWordPrefix.size());
+    } else {
+      out += t;
+    }
+  }
+};
+
 }  // namespace
 
 Result<std::unique_ptr<Tokenizer>> Tokenizer::create(TokenizerData data) {
   if (data.model == TokenizerData::Model::kBpe) {
     auto t = std::make_unique<BpeTokenizer>(std::move(data));
+    ENGINE_RETURN_IF_ERROR(t->init());
+    return std::unique_ptr<Tokenizer>(std::move(t));
+  }
+  if (data.model == TokenizerData::Model::kWpm) {
+    auto t = std::make_unique<WpmTokenizer>(std::move(data));
     ENGINE_RETURN_IF_ERROR(t->init());
     return std::unique_ptr<Tokenizer>(std::move(t));
   }

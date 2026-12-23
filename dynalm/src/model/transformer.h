@@ -118,6 +118,8 @@ class Transformer {
     TensorView wq, wk, wv, wqkv, wo;
     TensorView bq, bk, bv, bqkv, bo;
     TensorView q_norm, k_norm, post_attn_norm;
+    TensorView attn_output_norm, attn_output_norm_b;
+    TensorView layer_output_norm, layer_output_norm_b;
     TensorView ffn_norm, ffn_norm_b;
     TensorView w_gate, w_up, w_gate_up, w_down;
     TensorView b_gate, b_up, b_down;
@@ -176,6 +178,8 @@ class Transformer {
 
   TensorView tok_embd_, output_norm_, output_norm_b_, lm_head_;
   TensorView dense2_out_, dense3_out_;  // optional EmbeddingGemma dense projection heads
+  TensorView token_types_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
+  std::vector<int32_t> token_type_zeros_;
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
   std::vector<Layer> layers_;
