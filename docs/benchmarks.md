@@ -24,6 +24,10 @@ DynaLM against llama.cpp's server on the same GGUF model files, measured with th
 | Qwen3-4B | 3,944 MiB | 2.89× |
 
 - Against Ollama: 1.53× on the Qwen3-4B workloads.
+- **111 models at least 1.2× faster per request** than llama.cpp, with 1 user and with 4 users
+  (medians: 1.43× with 1 user, 1.64× with 4 users). First token 2.05× sooner, gap between tokens
+  1.07× (1 user) and 1.20× (4 users), 1.93× less memory. One round per model:
+  [perf/cpu-model-sweep-2026-12.md](perf/cpu-model-sweep-2026-12.md).
 - Across 19 model shapes (architecture, size and quantization): first token on a 2,048-token
   prompt 1.9× faster, 4 users 1.5× faster, one user 1.2× faster, with 2.5× less memory
   ([perf/cpu-model-sweep.md](perf/cpu-model-sweep.md)).
