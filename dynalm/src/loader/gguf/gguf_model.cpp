@@ -193,6 +193,16 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   // Tied embeddings: no separate output projection.
   c.tied_embeddings = f.find_tensor("output.weight") == nullptr;
+
+  // Embedding models: attention causality and pooling type.
+  if (auto causal = f.get_bool(arch + ".attention.causal"); causal.ok()) {
+    c.causal_attention = *causal;
+  }
+  ENGINE_ASSIGN_OR_RETURN(int64_t pool, arch_int_or(f, arch, "pooling_type", 0));
+  if (pool < 0 || pool > 3) {
+    return Unsupported("pooling_type " + std::to_string(pool) + " is not supported");
+  }
+  c.pooling = static_cast<PoolingType>(pool);
   return c;
 }
 
@@ -214,6 +224,9 @@ constexpr NameRole kGlobal[] = {
     // Phi-3 LongRoPE: short factors up to the original context, long beyond it.
     {"rope_factors_short.weight", TensorRole::kRopeFreqs},
     {"rope_factors_long.weight", TensorRole::kRopeFreqsLong},
+    // EmbeddingGemma dense projection heads (Sentence-Transformers modules).
+    {"dense_2.weight", TensorRole::kDense2Out},
+    {"dense_3.weight", TensorRole::kDense3Out},
 };
 
 constexpr NameRole kLayer[] = {

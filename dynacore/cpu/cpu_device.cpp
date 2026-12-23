@@ -1433,7 +1433,7 @@ void CpuDevice::attend_group(const AttentionParams& p, size_t r, int32_t kvh, in
 void CpuDevice::attention(const AttentionParams& p) {
   const KvGeometry& g0 = *p.kv.front().geom;
   const size_t m = p.positions.size();
-  if (sme_ != nullptr && plan_.sme_attention_min_rows > 0 && m >= static_cast<size_t>(plan_.sme_attention_min_rows) &&
+  if (p.causal && sme_ != nullptr && plan_.sme_attention_min_rows > 0 && m >= static_cast<size_t>(plan_.sme_attention_min_rows) &&
       g0.head_dim_v % qmm::kSmePanel == 0 && (p.num_heads / g0.num_kv_heads) * qmm::kSmePanel <= 2048) {
     // Prompt chunks (runs of consecutive positions of one sequence) through
     // the SME tiles; every other row through the per-row path below.
@@ -1745,8 +1745,15 @@ void CpuDevice::attention_rows(const AttentionParams& p, std::span<const size_t>
   const size_t units = m * static_cast<size_t>(nkv);
   auto range_of = [&](size_t r, int64_t& lo, int64_t& hi) {  // r: a row of p (not an index into sel)
     const int64_t pos = p.positions[r];
-    lo = p.sliding_window > 0 ? std::max<int64_t>(0, pos - p.sliding_window + 1) : 0;
-    hi = pos + 1;
+    if (p.causal) {
+      lo = p.sliding_window > 0 ? std::max<int64_t>(0, pos - p.sliding_window + 1) : 0;
+      hi = pos + 1;
+    } else {
+      const int32_t seq = p.row_seq[r];
+      const int64_t len = !p.seq_len.empty() ? p.seq_len[seq] : static_cast<int64_t>(p.positions.size());
+      lo = p.sliding_window > 0 ? std::max<int64_t>(0, pos - p.sliding_window + 1) : 0;
+      hi = p.sliding_window > 0 ? std::min<int64_t>(len, pos + p.sliding_window) : len;
+    }
   };
   int64_t longest = 0;
   for (size_t i = 0; i < m; ++i) {

@@ -303,4 +303,63 @@ std::string models_json(const std::string& model_id, int64_t created) {
   return json::dump(o);
 }
 
+Result<EmbeddingRequest> parse_embedding_request(const json::Value& body) {
+  if (!body.is_object()) return bad("request body must be a JSON object");
+  EmbeddingRequest r;
+  if (const json::Value* m = body.find("model"); m && !m->is_null()) {
+    if (!m->is_string()) return bad("'model' must be a string");
+    r.model = m->as_string();
+  }
+  if (const json::Value* ef = body.find("encoding_format"); ef && !ef->is_null()) {
+    if (!ef->is_string() || ef->as_string() != "float") {
+      return bad("only encoding_format 'float' is supported");
+    }
+  }
+  if (const json::Value* dims = body.find("dimensions"); dims && !dims->is_null()) {
+    return bad("'dimensions' truncation is not supported yet");
+  }
+  const json::Value* in = body.find("input");
+  if (!in) return bad("missing required field 'input'");
+  if (in->is_string()) {
+    if (in->as_string().empty()) return bad("'input' must not be empty");
+    r.inputs.push_back(in->as_string());
+  } else if (in->is_array()) {
+    if (in->as_array().empty()) return bad("'input' must not be empty");
+    for (const json::Value& e : in->as_array()) {
+      if (!e.is_string() || e.as_string().empty()) {
+        return bad("'input' array entries must be non-empty strings");
+      }
+      r.inputs.push_back(e.as_string());
+    }
+  } else {
+    return bad("'input' must be a string or an array of strings");
+  }
+  return r;
+}
+
+std::string embedding_json(const std::string& model, const std::vector<std::vector<float>>& embeddings,
+                           int32_t prompt_tokens) {
+  json::Array data;
+  data.reserve(embeddings.size());
+  for (size_t i = 0; i < embeddings.size(); ++i) {
+    json::Array vec;
+    vec.reserve(embeddings[i].size());
+    for (float v : embeddings[i]) vec.emplace_back(static_cast<double>(v));
+    json::Object item;
+    item["object"] = "embedding";
+    item["index"] = static_cast<int64_t>(i);
+    item["embedding"] = std::move(vec);
+    data.emplace_back(std::move(item));
+  }
+  json::Object usage;
+  usage["prompt_tokens"] = static_cast<int64_t>(prompt_tokens);
+  usage["total_tokens"] = static_cast<int64_t>(prompt_tokens);
+  json::Object o;
+  o["object"] = "list";
+  o["data"] = std::move(data);
+  o["model"] = model;
+  o["usage"] = std::move(usage);
+  return json::dump(o);
+}
+
 }  // namespace dynalm::api

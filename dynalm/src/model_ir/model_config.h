@@ -25,6 +25,15 @@ enum class MlpType : uint8_t {
   kPlain,  // down(act(up(x)))
 };
 
+// How an embedding model collapses token hidden states [seq_len, hidden] into
+// one vector. Matches GGUF `<arch>.pooling_type` (llama.cpp convention).
+enum class PoolingType : uint8_t {
+  kNone = 0,  // generative decoder (no pooling)
+  kMean = 1,  // average across tokens
+  kCls = 2,   // first token
+  kLast = 3,  // last token
+};
+
 struct MoeConfig {
   int32_t num_experts = 0;  // 0 = dense model
   int32_t experts_per_token = 0;
@@ -118,6 +127,13 @@ struct ModelConfig {
   bool post_attn_norm = false;    // Gemma2/3 sandwich norms
   bool post_ffn_norm = false;
   bool tied_embeddings = false;   // lm_head shares token embedding
+  // Embedding models (e.g. gemma-embedding): non-causal attention and pooled
+  // output instead of lm_head logits.
+  bool causal_attention = true;
+  PoolingType pooling = PoolingType::kNone;
+  int64_t embedding_out_dim = 0;  // 0 = hidden_size; set when dense projection heads change dim
+  bool is_embedding() const { return pooling != PoolingType::kNone; }
+  int64_t embedding_dim() const { return embedding_out_dim > 0 ? embedding_out_dim : hidden_size; }
   // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
   // output is multiplied by sigmoid(gate) before the output projection.
   bool attn_output_gate = false;
@@ -173,5 +189,6 @@ MemoryEstimate estimate_memory(const ModelConfig& c, int64_t weight_bytes, int64
 std::string_view norm_type_name(NormType n);
 std::string_view activation_name(Activation a);
 std::string_view rope_style_name(RopeStyle r);
+std::string_view pooling_type_name(PoolingType p);
 
 }  // namespace dynalm

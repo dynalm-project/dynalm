@@ -752,6 +752,9 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
 
 Result<std::shared_ptr<RequestStream>> Engine::generate_text(std::string_view prompt, bool parse_special,
                                                              const GenerateParams& params) {
+  if (model_->config.is_embedding()) {
+    return Unsupported("embedding models do not support text generation; use /v1/embeddings");
+  }
   std::vector<TokenId> tokens;
   const int64_t t0 = now_ns();
   ENGINE_RETURN_IF_ERROR(model_->tokenizer->encode(prompt, /*add_special=*/true, parse_special, tokens));
@@ -762,9 +765,45 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_text(std::string_view pr
 
 Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const ChatMessage> messages,
                                                              const GenerateParams& params) {
+  if (model_->config.is_embedding()) {
+    return Unsupported("embedding models do not support chat completions; use /v1/embeddings");
+  }
   if (!model_->chat_template) return Unsupported("model has no recognized chat template");
   ENGINE_ASSIGN_OR_RETURN(std::string text, model_->chat_template->apply(messages, /*add_generation_prompt=*/true));
   return generate_text(text, /*parse_special=*/true, params);
+}
+
+Result<Engine::EmbeddingResult> Engine::embed(std::span<const std::string> inputs) {
+  if (!model_->config.is_embedding()) {
+    return Unsupported("this model does not support embeddings (no pooling_type configured)");
+  }
+  if (inputs.empty()) return InvalidArgument("'input' must not be empty");
+  const int64_t dim = model_->config.embedding_dim();
+  const int64_t max_toks = std::min<int64_t>(transformer_->max_batch_tokens(), model_->config.context_length);
+
+  EmbeddingResult res;
+  res.embeddings.reserve(inputs.size());
+  std::lock_guard<std::mutex> lock(embed_mu_);
+  for (const std::string& text : inputs) {
+    if (text.empty()) return InvalidArgument("'input' strings must not be empty");
+    std::vector<TokenId> tokens;
+    const int64_t t0 = now_ns();
+    ENGINE_RETURN_IF_ERROR(model_->tokenizer->encode(text, /*add_special=*/true, /*parse_special=*/false, tokens));
+    tokenize_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    tokenized_.fetch_add(1, std::memory_order_relaxed);
+    if (tokens.empty()) return InvalidArgument("'input' produced no tokens");
+    if (static_cast<int64_t>(tokens.size()) > max_toks) {
+      return InvalidArgument("embedding input has " + std::to_string(tokens.size()) +
+                             " tokens, exceeding limit " + std::to_string(max_toks));
+    }
+    KvBlockTable table(*kv_);
+    ENGINE_RETURN_IF_ERROR(table.reserve(static_cast<int64_t>(tokens.size())));
+    std::vector<float> vec(static_cast<size_t>(dim));
+    ENGINE_RETURN_IF_ERROR(transformer_->forward_embed(tokens, *kv_, table.block_table(), vec));
+    res.prompt_tokens += static_cast<int32_t>(tokens.size());
+    res.embeddings.push_back(std::move(vec));
+  }
+  return res;
 }
 
 }  // namespace dynalm

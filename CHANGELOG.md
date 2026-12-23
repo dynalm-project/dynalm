@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- `POST /v1/embeddings` endpoint (OpenAI-compatible) for embedding models, accepting `input` as
+  a string or array of strings and returning L2-normalized vectors (`encoding_format: "float"`).
+- `gemma-embedding` (EmbeddingGemma) architecture support on CPU: non-causal attention with
+  symmetric sliding window, mean/CLS/last pooling, and `dense_2.weight` / `dense_3.weight`
+  projection heads. Verified against `llama.cpp` b13633 on `embeddinggemma-300M-Q8_0.gguf`
+  (cosine similarity 0.9996–0.9997 across five prompts).
+
 ## [0.7.0] - 2026-12-17
 
 DynaLM Studio, a web page in `dynalm serve` to chat with the model and watch the server; DeepSeek-V2

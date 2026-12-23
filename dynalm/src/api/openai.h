@@ -65,4 +65,13 @@ std::string error_json(std::string_view message, std::string_view type, std::str
 
 std::string models_json(const std::string& model_id, int64_t created);
 
+struct EmbeddingRequest {
+  std::vector<std::string> inputs;
+  std::string model;
+};
+
+Result<EmbeddingRequest> parse_embedding_request(const json::Value& body);
+std::string embedding_json(const std::string& model, const std::vector<std::vector<float>>& embeddings,
+                           int32_t prompt_tokens);
+
 }  // namespace dynalm::api

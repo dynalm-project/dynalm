@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -278,17 +279,58 @@ void test_key_loading(const std::filesystem::path& dir) {
   std::printf("  API key loading (file, first line, >= 16 chars; multi-key file), loopback host classification\n");
 }
 
+void test_embeddings(const std::string& gen_model, const std::string& emb_model) {
+  {
+    Fixture f(gen_model, ServerOptions{});
+    auto c = f.client();
+    auto r = c.Post("/v1/embeddings", R"({"input":"hello"})", kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/embeddings", R"({})", kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/embeddings", R"({"input":""})", kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/embeddings", R"({"input":"hello","encoding_format":"base64"})", kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/embeddings", R"({"input":"hello","dimensions":16})", kJson);
+    CHECK(r && r->status == 400);
+  }
+  {
+    Fixture f(emb_model, ServerOptions{});
+    auto c = f.client();
+    auto r = c.Post("/v1/completions", kBody, kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/embeddings", R"({"input":"hello"})", kJson);
+    CHECK(r && r->status == 200);
+    CHECK(r->body.find(R"("object":"list")") != std::string::npos);
+    CHECK(r->body.find(R"("object":"embedding")") != std::string::npos);
+    CHECK(r->body.find(R"("prompt_tokens")") != std::string::npos);
+    r = c.Post("/v1/embeddings", R"({"input":["hello","world"]})", kJson);
+    CHECK(r && r->status == 200);
+    CHECK(r->body.find(R"("index":0)") != std::string::npos);
+    CHECK(r->body.find(R"("index":1)") != std::string::npos);
+    auto er = f.engine->embed(std::vector<std::string>{"hello"});
+    CHECK(er.ok() && er->embeddings.size() == 1 && er->embeddings[0].size() == 64);
+    double sq = 0.0;
+    for (float v : er->embeddings[0]) sq += static_cast<double>(v) * static_cast<double>(v);
+    CHECK(std::abs(std::sqrt(sq) - 1.0) < 1e-4);
+  }
+  std::printf("  embeddings: /v1/embeddings string + batch list, L2 norm = 1, clean 400s on mismatch/invalid input\n");
+}
+
 }  // namespace
 
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("dynalm-srv-" + test::unique_suffix());
   std::filesystem::create_directories(dir);
   const std::string model = (dir / "tiny.gguf").string();
+  const std::string emb_model = (dir / "tiny-emb.gguf").string();
   CHECK(test::write_file(model, test::tiny_model_gguf()));
+  CHECK(test::write_file(emb_model, test::tiny_gemma_embedding_gguf()));
   test_open_server(model);
   test_api_key(model);
   test_metrics_disabled(model);
   test_key_loading(dir);
+  test_embeddings(model, emb_model);
   std::filesystem::remove_all(dir);
   std::printf("all server tests passed (%d checks)\n", g_checks);
   return 0;

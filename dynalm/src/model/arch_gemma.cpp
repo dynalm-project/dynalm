@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <string>
 
 #include "model/architectures.h"
 #include "common/core.h"
@@ -25,13 +26,14 @@ class GemmaArchitecture final : public ModelArchitecture {
   std::string_view name() const override { return "Gemma"; }
 
   std::span<const std::string_view> ids() const override {
-    static constexpr std::array<std::string_view, 3> kIds = {"gemma", "gemma2", "gemma3"};
+    static constexpr std::array<std::string_view, 4> kIds = {"gemma", "gemma2", "gemma3", "gemma-embedding"};
     return kIds;
   }
 
   Status configure(ModelConfig& c, const TensorRegistry& w) const override {
     const bool g2 = c.architecture == "gemma2";
-    const bool g3 = c.architecture == "gemma3";
+    const bool g_emb = c.architecture == "gemma-embedding";
+    const bool g3 = c.architecture == "gemma3" || g_emb;
     c.norm = NormType::kRmsNorm;
     c.activation = Activation::kGeluTanh;
     c.mlp = MlpType::kGated;
@@ -66,6 +68,32 @@ class GemmaArchitecture final : public ModelArchitecture {
       c.rope_local.scaling_factor = 1.0f;
       c.attn_logit_softcap = 0.0f;
       c.final_logit_softcap = 0.0f;
+    }
+    if (g_emb) {
+      // EmbeddingGemma is a bidirectional Gemma-3 encoder with mean pooling
+      // and optional Sentence-Transformers dense projection heads.
+      c.causal_attention = false;
+      if (c.pooling == PoolingType::kNone) c.pooling = PoolingType::kMean;
+      c.tied_embeddings = true;
+      const Tensor* d2 = w.find(TensorRole::kDense2Out);
+      const Tensor* d3 = w.find(TensorRole::kDense3Out);
+      if (d3 != nullptr && d2 == nullptr) {
+        return InvalidArgument("gemma-embedding: dense_3_out requires dense_2_out");
+      }
+      if (d2 != nullptr) {
+        if (d2->shape().rank() != 2 || d2->shape()[1] != c.hidden_size) {
+          return InvalidArgument("gemma-embedding: dense_2_out has shape " + d2->shape().to_string() +
+                                 ", expected [mid, " + std::to_string(c.hidden_size) + "]");
+        }
+        c.embedding_out_dim = d2->shape()[0];
+        if (d3 != nullptr) {
+          if (d3->shape().rank() != 2 || d3->shape()[1] != d2->shape()[0]) {
+            return InvalidArgument("gemma-embedding: dense_3_out has shape " + d3->shape().to_string() +
+                                   ", expected [out, " + std::to_string(d2->shape()[0]) + "]");
+          }
+          c.embedding_out_dim = d3->shape()[0];
+        }
+      }
     }
     if (c.rope.scaling == RopeScaling::kYarn) return Unsupported("Gemma with YaRN RoPE scaling");
     return Status::Ok();

@@ -240,6 +240,7 @@ struct Server::Impl {
 
   void setup();
   void completions(const httplib::Request& req, httplib::Response& res, bool chat);
+  void embeddings(const httplib::Request& req, httplib::Response& res);
   std::string render_metrics() const;
   std::string status_json() const;
   std::string models_json() const;
@@ -326,6 +327,8 @@ void Server::Impl::setup() {
             [this](const httplib::Request& req, httplib::Response& res) { completions(req, res, true); });
   http.Post("/v1/completions",
             [this](const httplib::Request& req, httplib::Response& res) { completions(req, res, false); });
+  http.Post("/v1/embeddings",
+            [this](const httplib::Request& req, httplib::Response& res) { embeddings(req, res); });
   http.Post("/admin/shutdown", [this](const httplib::Request& req, httplib::Response& res) {
     if (!opts.enable_admin) return send_error(res, 404, "not found");
     if (!is_loopback(req.remote_addr)) return send_error(res, 403, "admin endpoints are loopback-only");
@@ -469,6 +472,48 @@ void Server::Impl::completions(const httplib::Request& req, httplib::Response& r
         sink.done();
         return true;
       });
+}
+
+void Server::Impl::embeddings(const httplib::Request& req, httplib::Response& res) {
+  requests_total.inc();
+  if (draining.load()) {
+    requests_rejected.inc();
+    res.set_header("Retry-After", "5");
+    return send_error(res, 503, "server is shutting down");
+  }
+  if (active.fetch_add(1) >= opts.max_active) {
+    active.fetch_sub(1);
+    requests_rejected.inc();
+    res.set_header("Retry-After", "1");
+    return send_error(res, 503, "server overloaded: too many concurrent requests");
+  }
+  struct SlotGuard {
+    std::atomic<int>& a;
+    ~SlotGuard() { a.fetch_sub(1); }
+  } guard{active};
+  auto body = json::parse(req.body);
+  if (!body.ok()) {
+    requests_failed.inc();
+    return send_error(res, 400, body.status().message());
+  }
+  auto parsed = api::parse_embedding_request(*body);
+  if (!parsed.ok()) {
+    requests_failed.inc();
+    return send_error(res, 400, parsed.status().message());
+  }
+  const int64_t t0 = now_ns();
+  auto out = engine.embed(parsed->inputs);
+  if (!out.ok()) {
+    requests_failed.inc();
+    if (out.status().code() != StatusCode::kInvalidArgument && out.status().code() != StatusCode::kUnsupported) {
+      LOG_WARN("embedding request failed: {}", out.status().to_string());
+    }
+    return send_error(res, http_status_for(out.status().code()), client_message(out.status()));
+  }
+  e2e_ms.observe(static_cast<double>(now_ns() - t0) * 1e-6);
+  prompt_tokens.inc(static_cast<uint64_t>(out->prompt_tokens));
+  const std::string model = parsed->model.empty() ? opts.model_id : parsed->model;
+  res.set_content(api::embedding_json(model, out->embeddings, out->prompt_tokens), "application/json");
 }
 
 std::string Server::Impl::render_metrics() const {

@@ -211,6 +211,7 @@ Status GraphExecutor::run_op(int32_t i) {
       p.scale = static_cast<float>(op.float_attr("scale", 1.0));
       p.softcap = static_cast<float>(op.float_attr("softcap", 0.0));
       p.sliding_window = static_cast<int32_t>(op.int_attr("window", 0));
+      p.causal = op.int_attr("causal", 1) != 0;
       dev_.attention(p);
       return Status::Ok();
     }
