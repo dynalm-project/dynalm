@@ -1,7 +1,7 @@
 // Model management commands:
 //   dynalm models [--dir DIR]         GGUF files and Hugging Face model directories in the model
 //                                     store ($DYNALM_MODELS_DIR or ~/.dynalm/models) and ./models
-//   dynalm models --available         names accepted by pull/run (registry/model_registry.h)
+//   dynalm models --available [--json]  names accepted by pull/run (registry/model_registry.h)
 //   dynalm pull <link>                download a GGUF model (cli/pull.cpp)
 //   dynalm rm <model>... [-y]         delete downloaded models (GGUF files, partial downloads,
 //                                     Hugging Face model directories)
@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "api/json.h"
 #include "cli/commands.h"
 #include "config/config.h"
 #include "loader/gguf/gguf.h"
@@ -149,11 +150,31 @@ void scan_dir(const std::string& dir, std::vector<ModelRow>& rows) {
   }
 }
 
-int list_available() {
-  std::printf("%-20s %-12s %-8s %8s  %-6s %s\n", "NAME", "ARCH", "QUANT", "SIZE", "LOCAL", "DESCRIPTION");
+// --json: one object per name, for tools and the website's model pages.
+int list_available_json() {
+  json::Array rows;
   for (const RegistryEntry& e : registry_entries()) {
     auto r = resolve_model(e.name);
-    std::printf("%-20s %-12s %-8s %8s  %-6s %s\n", std::string(e.name).c_str(), std::string(e.arch).c_str(),
+    rows.emplace_back(json::Object{{"name", std::string(e.name)},
+                                   {"arch", std::string(e.arch)},
+                                   {"quant", std::string(e.quant)},
+                                   {"url", std::string(e.url)},
+                                   {"file", std::string(e.file())},
+                                   {"size_bytes", e.size_bytes},
+                                   {"description", std::string(e.note)},
+                                   {"downloaded", r.ok() && r->downloaded}});
+  }
+  std::printf("%s\n", json::dump(json::Value(std::move(rows))).c_str());
+  return 0;
+}
+
+int list_available() {
+  int w = 4;
+  for (const RegistryEntry& e : registry_entries()) w = std::max(w, static_cast<int>(e.name.size()));
+  std::printf("%-*s %-12s %-8s %8s  %-6s %s\n", w, "NAME", "ARCH", "QUANT", "SIZE", "LOCAL", "DESCRIPTION");
+  for (const RegistryEntry& e : registry_entries()) {
+    auto r = resolve_model(e.name);
+    std::printf("%-*s %-12s %-8s %8s  %-6s %s\n", w, std::string(e.name).c_str(), std::string(e.arch).c_str(),
                 std::string(e.quant).c_str(), human_size(static_cast<double>(e.size_bytes)).c_str(),
                 r.ok() && r->downloaded ? "yes" : "-", std::string(e.note).c_str());
   }
@@ -167,16 +188,17 @@ int cmd_models(std::span<const std::string_view> args) {
   if (!args.empty() && (args[0] == "rm" || args[0] == "delete")) return cmd_rm(args.subspan(1));
   if (!args.empty() && args[0] == "pull") return cmd_pull(args.subspan(1));
   if (!args.empty() && (args[0] == "ls" || args[0] == "list")) args = args.subspan(1);
+  const auto has = [&](std::string_view flag) { return std::find(args.begin(), args.end(), flag) != args.end(); };
+  if (has("--available") || has("-a")) return has("--json") ? list_available_json() : list_available();
   std::vector<std::string> dirs;
   for (size_t i = 0; i < args.size(); ++i) {
-    if (args[i] == "--available" || args[i] == "-a") return list_available();
     if (args[i] == "--dir" && i + 1 < args.size()) {
       dirs.emplace_back(args[++i]);
     } else if (!args[i].starts_with("-") && dirs.empty()) {
       dirs.emplace_back(args[i]);  // `dynalm list DIR`, the pre-R1 form
     } else {
       std::fprintf(stderr,
-                   "usage: dynalm models [ls] [--dir DIR] [--available]\n"
+                   "usage: dynalm models [ls] [--dir DIR] [--available [--json]]\n"
                    "       dynalm models rm <name>... [-y]\n"
                    "       dynalm models pull <name>\n"
                    "Lists local models in %s and ./models (or DIR).\n"
