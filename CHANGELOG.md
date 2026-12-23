@@ -2,13 +2,37 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+111 models now install by name, each measured against llama.cpp on the CPU; embedding models
+and `POST /v1/embeddings`.
+
 ### Added
+- 111 model names for `dynalm pull` / `run` / `serve` (12 → 116 names), for example
+  `dynalm pull codegemma:7b`. Each name downloads the exact file measured in the December 2026 CPU
+  sweep ([docs/perf/cpu-model-sweep-2026-12.md](docs/perf/cpu-model-sweep-2026-12.md)): at least
+  1.2× llama.cpp per request with 1 and 4 users on an Apple M4 Pro CPU.
+- `dynalm models --available --json`: the model names as JSON.
+- Pre-tokenizers for deepseek-coder, seed-coder, tekken, granite-docling and minicpm5.
+- YaRN RoPE scaling for Qwen on the CPU and the GPU.
+- Granite Code instruct chat template (`Question:` / `Answer:`).
+- FFN gate bias (`ffn_gate.bias`) is loaded and applied.
+- Speculative decoding: padded draft vocabularies, a draft length that accounts for the draft's
+  cost, `run --spec` on the GPU, and renamed control/unused ids between draft and target.
 - `POST /v1/embeddings` endpoint (OpenAI-compatible) for embedding models, accepting `input` as
   a string or array of strings and returning L2-normalized vectors (`encoding_format: "float"`).
 - `gemma-embedding` (EmbeddingGemma) architecture support on CPU: non-causal attention with
   symmetric sliding window, mean/CLS/last pooling, and `dense_2.weight` / `dense_3.weight`
   projection heads. Verified against `llama.cpp` b13633 on `embeddinggemma-300M-Q8_0.gguf`
   (cosine similarity 0.9996–0.9997 across five prompts).
+
+### Changed
+- `qwen3:0.6b`, `qwen3:1.7b` and `smollm2:135m` now download Q4_K_M files (the measured ones); the
+  8-bit files stay available as `qwen3:0.6b-q8_0`, `qwen3:1.7b-q8_0` and `smollm2:135m-q8_0`.
+  `qwen3:4b`, `qwen2.5:0.5b`, `qwen2.5:1.5b`, `llama3.2:1b` and `llama3.2:3b` download another upload
+  of the same quantization. Files downloaded before keep their name and are used.
+- An unknown model name points at `dynalm models --available` instead of listing every name.
+- The GPU's balanced scheduling profile no longer protects decode steps from prefill.
 
 ### Fixed
 - `dynalm doctor` no longer duplicates the GPU vendor prefix when the reported device name already
