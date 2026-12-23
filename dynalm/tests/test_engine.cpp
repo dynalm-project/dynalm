@@ -1280,6 +1280,17 @@ void test_bos_default(const std::filesystem::path& dir) {
 // `dynalm doctor`: no model, no benchmark; reports the backends, the default
 // device and the AutoTune state, in text and JSON.
 void test_doctor(const std::filesystem::path& dir) {
+  // GPU display name formatting avoids duplicating a vendor prefix.
+  CHECK(format_gpu_name("NVIDIA", "NVIDIA GeForce RTX 3060 Laptop GPU") ==
+        "NVIDIA GeForce RTX 3060 Laptop GPU");
+  CHECK(format_gpu_name("NVIDIA", "nvidia geforce rtx 3060") == "nvidia geforce rtx 3060");
+  CHECK(format_gpu_name("NVIDIA", "GeForce RTX 3060") == "NVIDIA GeForce RTX 3060");
+  CHECK(format_gpu_name("Intel", "Intel(R) Iris(R) Xe Graphics") == "Intel(R) Iris(R) Xe Graphics");
+  CHECK(format_gpu_name("NVIDIA", "NVIDIA") == "NVIDIA");
+  CHECK(format_gpu_name("AMD", "AMDX 9000") == "AMD AMDX 9000");
+  CHECK(format_gpu_name("", "GeForce RTX 3060") == "GeForce RTX 3060");
+  CHECK(format_gpu_name("NVIDIA", "") == "NVIDIA");
+  CHECK(format_gpu_name("", "") == "");
   set_env("DYNALM_AUTOTUNE_CACHE", (dir / "doctor-none.json").string());
   const DoctorReport r = collect_doctor_report();
   CHECK(r.dynacore_ok && !r.kernel.empty() && r.threads > 0 && r.ggml_threads > 0);

@@ -1,5 +1,6 @@
 #include "diagnostics/doctor.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -131,6 +132,26 @@ bool kernel_self_test(CpuIsa isa, std::string& detail) {
 
 }  // namespace
 
+std::string format_gpu_name(std::string_view vendor, std::string_view name) {
+  if (vendor.empty()) return std::string(name);
+  if (name.empty()) return std::string(vendor);
+  if (name.size() >= vendor.size()) {
+    bool matches = true;
+    for (size_t i = 0; i < vendor.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(name[i])) !=
+          std::tolower(static_cast<unsigned char>(vendor[i]))) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches && (name.size() == vendor.size() ||
+                    !std::isalnum(static_cast<unsigned char>(name[vendor.size()])))) {
+      return std::string(name);
+    }
+  }
+  return std::string(vendor) + " " + std::string(name);
+}
+
 DoctorReport collect_doctor_report() {
   DoctorReport r;
   r.dynalm_version = ENGINE_VERSION_STRING;
@@ -174,7 +195,9 @@ DoctorReport collect_doctor_report() {
   const MemoryInfo mem = memory_info();
   r.ram_total = mem.total_bytes;
   r.ram_available = mem.available_bytes;
-  for (const GpuInfo& g : gpu_info()) r.gpus.push_back({g.vendor + " " + g.name, g.memory_bytes, g.driver});
+  for (const GpuInfo& g : gpu_info()) {
+    r.gpus.push_back({format_gpu_name(g.vendor, g.name), g.memory_bytes, g.driver});
+  }
 
   const CpuIsa isa = select_isa(f, &r.isa_note);
   r.kernel = std::string(isa_name(isa));
