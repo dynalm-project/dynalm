@@ -32,6 +32,7 @@ enum class TensorRole : uint8_t {
   kDense2Out,      // Sentence-Transformers 2_Dense projection (EmbeddingGemma)
   kDense3Out,      // Sentence-Transformers 3_Dense projection (EmbeddingGemma)
   kTokenTypes,     // token type (segment) embeddings (BERT / Nomic-BERT)
+  kPositionEmbedding,  // learned position embeddings (BERT / BGE)
   kTokenEmbdNorm,      // LayerNorm after token (+ type) embedding (BERT / Nomic-BERT)
   kTokenEmbdNormBias,
 

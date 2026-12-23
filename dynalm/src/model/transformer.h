@@ -178,7 +178,7 @@ class Transformer {
 
   TensorView tok_embd_, output_norm_, output_norm_b_, lm_head_;
   TensorView dense2_out_, dense3_out_;  // optional EmbeddingGemma dense projection heads
-  TensorView token_types_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
+  TensorView token_types_, pos_embd_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
   std::vector<int32_t> token_type_zeros_;
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;

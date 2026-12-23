@@ -61,6 +61,20 @@ Result<TokenizerData> read_tokenizer_data(const GgufFile& f) {
   d.eos = optional_id(f, "tokenizer.ggml.eos_token_id");
   d.unk = optional_id(f, "tokenizer.ggml.unknown_token_id");
   d.pad = optional_id(f, "tokenizer.ggml.padding_token_id");
+  if (d.model == TokenizerData::Model::kWpm) {
+    // Some BERT GGUFs (e.g. bge-small-en-v1.5) omit bos/eos_token_id and set
+    // `seperator_token_id` (sic, llama.cpp's spelling) plus "[CLS]"/"[SEP]".
+    auto find_vocab = [&](std::string_view tok) -> TokenId {
+      for (size_t i = 0; i < d.tokens.size(); ++i) {
+        if (d.tokens[i] == tok) return static_cast<TokenId>(i);
+      }
+      return kNoToken;
+    };
+    if (d.bos == kNoToken) d.bos = find_vocab("[CLS]");
+    if (d.eos == kNoToken) d.eos = optional_id(f, "tokenizer.ggml.seperator_token_id");
+    if (d.eos == kNoToken) d.eos = optional_id(f, "tokenizer.ggml.separator_token_id");
+    if (d.eos == kNoToken) d.eos = find_vocab("[SEP]");
+  }
   for (std::string_view key : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
     if (TokenId id = optional_id(f, key); id != kNoToken) d.eog.push_back(id);
   }

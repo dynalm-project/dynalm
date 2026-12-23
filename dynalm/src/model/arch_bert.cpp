@@ -1,9 +1,9 @@
-// BERT / Nomic-BERT embedding family (currently `nomic-bert`).
+// BERT / Nomic-BERT embedding family (`nomic-bert`, `bert`).
 //
 // Post-LayerNorm bidirectional encoder with optional token-type embeddings,
-// embedding LayerNorm, fused Q|K|V, RoPE (NEOX half-split), and SwiGLU FFN.
-// `bge` (`bert`) can extend this adapter once learned position embeddings and
-// plain GELU MLP support are wired in.
+// learned position embeddings (`bert`), embedding LayerNorm, fused or separate
+// Q/K/V, optional RoPE (`nomic-bert` NEOX half-split), and SwiGLU or plain
+// GELU FFN.
 
 #include <array>
 #include <cmath>
@@ -33,23 +33,24 @@ Status expect_shape(const TensorRegistry& w, TensorRole role, int layer, const T
 
 class BertArchitecture final : public ModelArchitecture {
  public:
-  std::string_view name() const override { return "NomicBert"; }
+  std::string_view name() const override { return "Bert"; }
 
   std::span<const std::string_view> ids() const override {
-    static constexpr std::array<std::string_view, 1> kIds = {"nomic-bert"};
+    static constexpr std::array<std::string_view, 2> kIds = {"nomic-bert", "bert"};
     return kIds;
   }
 
   Status configure(ModelConfig& c, const TensorRegistry& w) const override {
+    const bool nomic = c.architecture == "nomic-bert";
     c.norm = NormType::kLayerNorm;
-    c.activation = Activation::kSilu;
-    c.mlp = MlpType::kGated;
-    c.rope.style = RopeStyle::kHalfSplit;
+    c.activation = nomic ? Activation::kSilu : Activation::kGelu;
+    c.mlp = nomic ? MlpType::kGated : MlpType::kPlain;
+    c.rope.style = nomic ? RopeStyle::kHalfSplit : RopeStyle::kNone;
     c.attn_scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
     c.attn_qkv_bias = w.has(TensorRole::kAttnQkvBias, 0) || w.has(TensorRole::kAttnQBias, 0);
     c.attn_output_bias = w.has(TensorRole::kAttnOutputBias, 0);
     c.causal_attention = false;
-    if (c.pooling == PoolingType::kNone) c.pooling = PoolingType::kMean;
+    if (c.pooling == PoolingType::kNone) c.pooling = nomic ? PoolingType::kMean : PoolingType::kCls;
     c.tied_embeddings = true;
     c.post_norm = true;
     c.token_embd_norm = w.has(TensorRole::kTokenEmbdNorm);
@@ -72,6 +73,12 @@ class BertArchitecture final : public ModelArchitecture {
                                ", expected [types, " + std::to_string(d) + "]");
       }
     }
+    if (const Tensor* pe = w.find(TensorRole::kPositionEmbedding); pe != nullptr) {
+      if (pe->shape().rank() != 2 || pe->shape()[1] != d) {
+        return InvalidArgument("weight position_embedding has shape " + pe->shape().to_string() +
+                               ", expected [ctx, " + std::to_string(d) + "]");
+      }
+    }
     if (c.token_embd_norm) {
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kTokenEmbdNorm, -1, {d}));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kTokenEmbdNormBias, -1, {d}, false));
@@ -86,14 +93,23 @@ class BertArchitecture final : public ModelArchitecture {
         ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQ, l, {q_dim, d}));
         ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnK, l, {k_dim, d}));
         ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnV, l, {v_dim, d}));
+        if (c.attn_qkv_bias) {
+          ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQBias, l, {q_dim}));
+          ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnKBias, l, {k_dim}));
+          ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnVBias, l, {v_dim}));
+        }
       }
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnOutput, l, {d, o_dim}));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnOutputBias, l, {d}, c.attn_output_bias));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnOutputNorm, l, {d}));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnOutputNormBias, l, {d}, false));
-      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnGate, l, {ff, d}));
+      if (c.mlp == MlpType::kGated) {
+        ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnGate, l, {ff, d}));
+      }
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnUp, l, {ff, d}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnUpBias, l, {ff}, false));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnDown, l, {d, ff}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnDownBias, l, {d}, false));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kLayerOutputNorm, l, {d}));
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kLayerOutputNormBias, l, {d}, false));
     }

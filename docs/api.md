@@ -15,7 +15,7 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | :--- | :---: | :--- |
 | `POST /v1/chat/completions` | Inference | OpenAI-compliant chat completions with the model's chat template; `"stream": true` provides Server-Sent Events (SSE) chunk streaming. |
 | `POST /v1/completions` | Inference | Plain-text raw prompt completion with sampling controls. |
-| `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
+| `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert`), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
 | `GET /metrics` | Observability | Prometheus text-format metrics covering TTFT, tokens/sec, KV cache blocks, and process RSS memory. |
@@ -196,8 +196,9 @@ When `"stream": true` is requested:
 
 ## Embeddings (`POST /v1/embeddings`)
 
-For embedding models (`gemma-embedding`, e.g. `ggml-org/embeddinggemma-300M-GGUF`, and
-`nomic-bert`, e.g. `nomic-ai/nomic-embed-text-v1.5-GGUF`),
+For embedding models (`gemma-embedding`, e.g. `ggml-org/embeddinggemma-300M-GGUF`,
+`nomic-bert`, e.g. `nomic-ai/nomic-embed-text-v1.5-GGUF`, and
+`bert`, e.g. `ggml-org/bge-small-en-v1.5-Q8_0-GGUF`),
 `POST /v1/embeddings` accepts `input` as a single string or an array of strings and returns
 L2-normalized vectors in OpenAI's response format:
 

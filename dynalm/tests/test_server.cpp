@@ -338,6 +338,24 @@ void test_nomic_bert(const std::string& nomic_model) {
   std::printf("  nomic-bert: BERT WordPiece tokenization, /v1/embeddings batch list, L2 norm = 1\n");
 }
 
+void test_bert_bge(const std::string& bge_model) {
+  Fixture f(bge_model, ServerOptions{});
+  // Without bos/eos keys, [CLS] (2) and seperator_token_id [SEP] (3) wrap the tokens.
+  auto ids = f.engine->model().tokenizer->encode("Hello bake?", /*add_special=*/true);
+  CHECK((ids == std::vector<TokenId>{2, 4, 6, 7, 8, 3}));
+  auto c = f.client();
+  auto r = c.Post("/v1/embeddings", R"({"input":["hello world","bake?"]})", kJson);
+  CHECK(r && r->status == 200);
+  CHECK(r->body.find(R"("index":0)") != std::string::npos);
+  CHECK(r->body.find(R"("index":1)") != std::string::npos);
+  auto er = f.engine->embed(std::vector<std::string>{"hello world"});
+  CHECK(er.ok() && er->embeddings.size() == 1 && er->embeddings[0].size() == 128);
+  double sq = 0.0;
+  for (float v : er->embeddings[0]) sq += static_cast<double>(v) * static_cast<double>(v);
+  CHECK(std::abs(std::sqrt(sq) - 1.0) < 1e-4);
+  std::printf("  bert/bge: [CLS]/[SEP] fallback, learned pos_embd, GELU plain MLP, CLS pooling, L2 norm = 1\n");
+}
+
 }  // namespace
 
 int main() {
@@ -346,15 +364,18 @@ int main() {
   const std::string model = (dir / "tiny.gguf").string();
   const std::string emb_model = (dir / "tiny-emb.gguf").string();
   const std::string nomic_model = (dir / "tiny-nomic.gguf").string();
+  const std::string bge_model = (dir / "tiny-bge.gguf").string();
   CHECK(test::write_file(model, test::tiny_model_gguf()));
   CHECK(test::write_file(emb_model, test::tiny_gemma_embedding_gguf()));
   CHECK(test::write_file(nomic_model, test::tiny_nomic_bert_gguf()));
+  CHECK(test::write_file(bge_model, test::tiny_bert_bge_gguf()));
   test_open_server(model);
   test_api_key(model);
   test_metrics_disabled(model);
   test_key_loading(dir);
   test_embeddings(model, emb_model);
   test_nomic_bert(nomic_model);
+  test_bert_bge(bge_model);
   std::filesystem::remove_all(dir);
   std::printf("all server tests passed (%d checks)\n", g_checks);
   return 0;
