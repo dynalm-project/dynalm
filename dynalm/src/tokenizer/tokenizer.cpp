@@ -492,8 +492,8 @@ class WpmTokenizer final : public Tokenizer {
         encode_word(single, out);
         continue;
       }
-      // Lowercase ASCII (BERT uncased vocabularies store lowercase pieces).
-      const uint32_t lc = (cp >= 'A' && cp <= 'Z') ? (cp + 32) : cp;
+      // Full Unicode simple lowercasing (BERT uncased vocabularies store lowercase pieces).
+      const uint32_t lc = unicode::to_lower(cp);
       unicode::append_utf8(lc, word);
     }
     encode_word(word, out);

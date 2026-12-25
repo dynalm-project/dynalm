@@ -410,8 +410,9 @@ inline std::vector<uint8_t> tiny_nomic_bert_gguf(uint32_t seed = 17) {
 
   const std::string P = "\xE2\x96\x81";
   std::vector<std::string> toks = {"[PAD]", "[UNK]", "[CLS]", "[SEP]",
-                                   P + "hello", P + "world", P + "bak", "e", P + "?", P + "!"};
-  std::vector<int32_t> types = {3, 3, 3, 3, 1, 1, 1, 1, 1, 1};
+                                   P + "hello", P + "world", P + "bak", "e", P + "?", P + "!",
+                                   P + "\xC3\xA9" "cole"};  // "▁école"
+  std::vector<int32_t> types = {3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1};
   const auto vocab = static_cast<uint64_t>(toks.size());
   w.kv_str("tokenizer.ggml.model", "bert");
   w.kv_strs("tokenizer.ggml.tokens", toks);

@@ -319,9 +319,12 @@ void test_embeddings(const std::string& gen_model, const std::string& emb_model)
 
 void test_nomic_bert(const std::string& nomic_model) {
   Fixture f(nomic_model, ServerOptions{});
-  // Verify WordPiece tokenization: [CLS], "▁hello", "▁bak", "e", "▁?", "▁world", [SEP], plus [UNK].
+  // Verify WordPiece tokenization: [CLS], "▁hello", "▁bak", "e", "▁?", "▁world", [UNK], [SEP].
   auto ids = f.engine->model().tokenizer->encode("Hello bake? world unknownword", /*add_special=*/true);
   CHECK((ids == std::vector<TokenId>{2, 4, 6, 7, 8, 5, 1, 3}));
+  // Full Unicode lowercasing: "École" -> "▁école" (id 10).
+  auto uni = f.engine->model().tokenizer->encode("\xC3\x89" "cole", /*add_special=*/true);
+  CHECK((uni == std::vector<TokenId>{2, 10, 3}));
   auto c = f.client();
   auto r = c.Post("/v1/embeddings", R"({"input":["hello world","bake?"]})", kJson);
   CHECK(r && r->status == 200);
