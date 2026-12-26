@@ -14,6 +14,12 @@ struct CodepointRange {
   uint32_t first, last;
 };
 
+struct CaseRange {
+  uint32_t first, last;
+  uint32_t step;
+  int32_t delta;
+};
+
 // Decodes one code point at `s[i]`, advancing `i`. Invalid or truncated
 // sequences decode as the single byte value (0x80..0xFF) so every input byte
 // is consumed exactly once and nothing is dropped.
@@ -31,6 +37,9 @@ bool is_mark(uint32_t cp);         // \p{M}
 // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}].
 bool is_upper_class(uint32_t cp);
 bool is_lower_class(uint32_t cp);
+
+// Simple Unicode lowercase mapping (ASCII and non-ASCII letters).
+uint32_t to_lower(uint32_t cp);
 
 // Length of a complete UTF-8 sequence starting with lead byte `c`, or 0 if
 // `c` is not a valid lead byte.

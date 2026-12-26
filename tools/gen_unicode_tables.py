@@ -91,6 +91,43 @@ def main():
     emit("kPunctuationRanges", ranges(lambda cp: cat(cp).startswith("P")))
     emit("kSymbolRanges", ranges(lambda cp: cat(cp).startswith("S")))
     emit("kMarkRanges", ranges(lambda cp: cat(cp).startswith("M")))
+    emit_lower_map()
+
+
+def emit_lower_map():
+    pairs = []
+    for cp in range(0x80, 0x110000):
+        s = chr(cp).lower()
+        if len(s) == 1:
+            lo = ord(s)
+            if lo != cp:
+                pairs.append((cp, lo - cp))
+    runs = []
+    i = 0
+    while i < len(pairs):
+        cp, d = pairs[i]
+        step = 1
+        j = i + 1
+        if j < len(pairs) and pairs[j][1] == d:
+            s = pairs[j][0] - cp
+            if s in (1, 2):
+                step = s
+                while j < len(pairs) and pairs[j][1] == d and pairs[j][0] - pairs[j - 1][0] == step:
+                    j += 1
+        runs.append((cp, pairs[j - 1][0], step, d))
+        i = j
+    print(f"// {len(runs)} simple lowercase runs (Unicode {unicodedata.unidata_version}, non-ASCII)")
+    print("inline constexpr CaseRange kLowerMapRanges[] = {")
+    line = "   "
+    for a, b, s, d in runs:
+        item = f" {{0x{a:X}, 0x{b:X}, {s}, {d}}},"
+        if len(line) + len(item) > 98:
+            print(line)
+            line = "   "
+        line += item
+    if line.strip():
+        print(line)
+    print("};\n")
 
 
 if __name__ == "__main__":

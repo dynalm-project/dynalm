@@ -111,4 +111,16 @@ bool is_lower_class(uint32_t cp) {
   return in_ranges(kLowerClassRanges, cp);
 }
 
+uint32_t to_lower(uint32_t cp) {
+  if (cp < 0x80) return (cp >= 'A' && cp <= 'Z') ? (cp + 32) : cp;
+  auto it = std::upper_bound(std::begin(kLowerMapRanges), std::end(kLowerMapRanges), cp,
+                             [](uint32_t v, const CaseRange& r) { return v < r.first; });
+  if (it == std::begin(kLowerMapRanges)) return cp;
+  const CaseRange& r = *std::prev(it);
+  if (cp <= r.last && (cp - r.first) % r.step == 0) {
+    return static_cast<uint32_t>(static_cast<int64_t>(cp) + r.delta);
+  }
+  return cp;
+}
+
 }  // namespace dynalm::unicode

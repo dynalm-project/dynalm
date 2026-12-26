@@ -23,6 +23,7 @@ bool optional_bool(const GgufFile& f, std::string_view key, bool fallback) {
 
 Status check_tokenizer_kind(std::string_view model, std::string_view pre) {
   if (model == "llama") return Status::Ok();  // SentencePiece: no pre-tokenizer
+  if (model == "bert") return Status::Ok();   // BERT WordPiece: no pre-tokenizer
   if (model != "gpt2") return Unsupported("tokenizer model '" + std::string(model) + "' is not supported yet");
   return pretokenizer_from_name(pre.empty() ? "default" : pre).status();
 }
@@ -32,7 +33,9 @@ Result<TokenizerData> read_tokenizer_data(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(std::string_view model, f.get_string("tokenizer.ggml.model"));
   auto pre = f.get_string("tokenizer.ggml.pre");
   ENGINE_RETURN_IF_ERROR(check_tokenizer_kind(model, pre.ok() ? *pre : std::string_view()));
-  d.model = model == "gpt2" ? TokenizerData::Model::kBpe : TokenizerData::Model::kSpm;
+  if (model == "gpt2") d.model = TokenizerData::Model::kBpe;
+  else if (model == "bert") d.model = TokenizerData::Model::kWpm;
+  else d.model = TokenizerData::Model::kSpm;
   if (pre.ok()) d.pre = std::string(*pre);
 
   ENGINE_ASSIGN_OR_RETURN(Array tok_arr, f.get_array("tokenizer.ggml.tokens"));
@@ -68,12 +71,13 @@ Result<TokenizerData> read_tokenizer_data(const GgufFile& f) {
   // have no add_bos_token key: without BOS their text scores worse (Llama 3.2
   // 1B, wikitext-2: perplexity +0.9%) and chat prompts lose the template's BOS.
   const bool spm = d.model == TokenizerData::Model::kSpm;
+  const bool wpm = d.model == TokenizerData::Model::kWpm;
   static constexpr std::string_view kBosBpe[] = {"llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1",
                                                  "pixtral", "midm-2.0", "lfm2", "jina-v5-nano", "tekken"};
   const bool bpe_bos = d.model == TokenizerData::Model::kBpe &&
                        std::find(std::begin(kBosBpe), std::end(kBosBpe), d.pre) != std::end(kBosBpe);
-  d.add_bos = optional_bool(f, "tokenizer.ggml.add_bos_token", spm || bpe_bos);
-  d.add_eos = optional_bool(f, "tokenizer.ggml.add_eos_token", false);
+  d.add_bos = optional_bool(f, "tokenizer.ggml.add_bos_token", spm || wpm || bpe_bos);
+  d.add_eos = optional_bool(f, "tokenizer.ggml.add_eos_token", wpm);
   d.add_space_prefix = optional_bool(f, "tokenizer.ggml.add_space_prefix", spm);
   return d;
 }

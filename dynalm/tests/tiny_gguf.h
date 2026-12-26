@@ -388,6 +388,72 @@ inline std::vector<uint8_t> tiny_gemma_embedding_gguf(bool with_dense = true, ui
   return w.bytes();
 }
 
+// A tiny synthetic Nomic-BERT GGUF (arch nomic-bert): 2 layers, hidden 128,
+// 4 heads of 32, FFN 256, BERT WordPiece tokenizer ('▁' word-start prefix),
+// token_types, token_embd_norm, fused Q|K|V, post-LayerNorm, RoPE, SwiGLU FFN,
+// non-causal attention, and mean pooling.
+inline std::vector<uint8_t> tiny_nomic_bert_gguf(uint32_t seed = 17) {
+  GgufWriter w;
+  const std::string a = "nomic-bert";
+  constexpr int32_t kLayers = 2, kHidden = 128, kHeads = 4, kFfn = 256;
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-nomic-bert");
+  w.kv_u32(a + ".block_count", kLayers);
+  w.kv_u32(a + ".context_length", 1024);
+  w.kv_u32(a + ".embedding_length", kHidden);
+  w.kv_u32(a + ".feed_forward_length", kFfn);
+  w.kv_u32(a + ".attention.head_count", kHeads);
+  w.kv_f32(a + ".rope.freq_base", 1000.0f);
+  w.kv_f32(a + ".attention.layer_norm_epsilon", 1e-12f);
+  w.kv_bool(a + ".attention.causal", false);
+  w.kv_u32(a + ".pooling_type", 1);  // mean pooling
+
+  const std::string P = "\xE2\x96\x81";
+  std::vector<std::string> toks = {"[PAD]", "[UNK]", "[CLS]", "[SEP]",
+                                   P + "hello", P + "world", P + "bak", "e", P + "?", P + "!",
+                                   P + "\xC3\xA9" "cole"};  // "▁école"
+  std::vector<int32_t> types = {3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1};
+  const auto vocab = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "bert");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_u32("tokenizer.ggml.padding_token_id", 0);
+  w.kv_u32("tokenizer.ggml.unknown_token_id", 1);
+  w.kv_u32("tokenizer.ggml.bos_token_id", 2);
+  w.kv_u32("tokenizer.ggml.eos_token_id", 3);
+
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  auto zeros = [&](size_t n) { return std::vector<float>(n, 0.0f); };
+
+  w.tensor("token_embd.weight", 8, {kHidden, vocab}, q8_0_bytes(rnd(kHidden * vocab, 0.5f)));
+  w.tensor("token_types.weight", 0, {kHidden, 2}, f32_bytes(rnd(kHidden * 2, 0.1f)));
+  w.tensor("token_embd_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+  w.tensor("token_embd_norm.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
+  for (int l = 0; l < kLayers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_qkv.weight", 8, {kHidden, 3 * kHidden}, q8_0_bytes(rnd(kHidden * 3 * kHidden, 0.12f)));
+    w.tensor(p + "attn_output.weight", 8, {kHidden, kHidden}, q8_0_bytes(rnd(kHidden * kHidden, 0.1f)));
+    w.tensor(p + "attn_output_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+    w.tensor(p + "attn_output_norm.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
+    w.tensor(p + "ffn_gate.weight", 8, {kHidden, kFfn}, q8_0_bytes(rnd(kHidden * kFfn, 0.12f)));
+    w.tensor(p + "ffn_up.weight", 8, {kHidden, kFfn}, q8_0_bytes(rnd(kHidden * kFfn, 0.12f)));
+    w.tensor(p + "ffn_down.weight", 8, {kFfn, kHidden}, q8_0_bytes(rnd(kFfn * kHidden, 0.08f)));
+    w.tensor(p + "layer_output_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
+    w.tensor(p + "layer_output_norm.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
+  }
+  return w.bytes();
+}
+
 // A tiny synthetic DeepSeek-V2/V3 GGUF (arch deepseek2): 3 layers, hidden 128,
 // 4 heads, multi-head latent attention (q_lora 64, kv_lora 64, nope 32, rope 16,
 // v 32), YaRN (factor 4), one dense layer, then 8 routed experts (2 used) and

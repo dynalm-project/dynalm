@@ -156,6 +156,9 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   if (!present(lm_head_)) lm_head_ = tok_embd_;  // tied embeddings
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense2Out, -1, dense2_out_));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense3Out, -1, dense3_out_));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kTokenTypes, -1, token_types_));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kTokenEmbdNorm, -1, token_embd_norm_));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kTokenEmbdNormBias, -1, token_embd_norm_b_));
   if (c.is_embedding() && (present(dense2_out_) || present(dense3_out_))) {
     ENGINE_ASSIGN_OR_RETURN(embed_pool_dev_, device_scratch(1, c.hidden_size));
     if (present(dense2_out_)) {
@@ -196,6 +199,10 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQNorm, l, L.q_norm));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKNorm, l, L.k_norm));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostAttnNorm, l, L.post_attn_norm));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputNorm, l, L.attn_output_norm));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputNormBias, l, L.attn_output_norm_b));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kLayerOutputNorm, l, L.layer_output_norm));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kLayerOutputNormBias, l, L.layer_output_norm_b));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnNorm, l, L.ffn_norm));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnNormBias, l, L.ffn_norm_b));
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGate, l, L.w_gate));
@@ -994,6 +1001,12 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   }
   backend_.embedding(tok_embd_, tokens, x);
   if (c.embedding_scale != 1.0f) backend_.scale(x, c.embedding_scale);
+  if (present(token_types_)) {
+    token_type_zeros_.assign(static_cast<size_t>(m), 0);
+    backend_.embedding(token_types_, token_type_zeros_, xn);
+    backend_.add(x, xn, x);
+  }
+  if (present(token_embd_norm_)) norm(x, token_embd_norm_, token_embd_norm_b_, x);
   mark(ForwardOp::kEmbed);
 
   const auto n_cap = static_cast<int64_t>(capture_layers_.size());
@@ -1018,34 +1031,39 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     }
 
     // --- attention ---
-    norm(x, L.attn_norm, L.attn_norm_b, xn);
-    mark(ForwardOp::kNorm);
+    TensorView attn_in = xn;
+    if (c.post_norm) {
+      attn_in = x;
+    } else {
+      norm(x, L.attn_norm, L.attn_norm_b, xn);
+      mark(ForwardOp::kNorm);
+    }
     if (L.rec_index >= 0) {
-      delta_net(L, xn, seqs, o, m);
+      delta_net(L, attn_in, seqs, o, m);
       backend_.add(x, o, x);
       mark(ForwardOp::kAttnOut);
     } else if (c.mla.enabled()) {
-      mla_attention(l, L, xn, seqs, cache, o, m);
+      mla_attention(l, L, attn_in, seqs, cache, o, m);
       backend_.add(x, o, x);
       mark(ForwardOp::kAttnOut);
     } else {
       if (c.attn_output_gate) {
         // Q projection rows: per head [Q | gate]; Q goes to its contiguous buffer.
         const TensorView qg = rows_of(qg_, m);
-        backend_.matmul(xn, L.wq, present(L.bq) ? &L.bq : nullptr, qg);
+        backend_.matmul(attn_in, L.wq, present(L.bq) ? &L.bq : nullptr, qg);
         for (int64_t r = 0; r < m; ++r) {
           const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(qg.data()) + r * qg.stride(0));
           auto* dst = reinterpret_cast<float*>(static_cast<std::byte*>(q.data()) + r * q.stride(0));
           for (int32_t h = 0; h < c.num_heads; ++h) std::copy_n(src + 2 * h * c.head_dim, c.head_dim, dst + h * c.head_dim);
         }
-        backend_.matmul(xn, L.wk, present(L.bk) ? &L.bk : nullptr, k);
-        backend_.matmul(xn, L.wv, present(L.bv) ? &L.bv : nullptr, v);
+        backend_.matmul(attn_in, L.wk, present(L.bk) ? &L.bk : nullptr, k);
+        backend_.matmul(attn_in, L.wv, present(L.bv) ? &L.bv : nullptr, v);
       } else if (L.fused_qkv) {
-        backend_.matmul(xn, L.wqkv, present(L.bqkv) ? &L.bqkv : nullptr, qkv);
+        backend_.matmul(attn_in, L.wqkv, present(L.bqkv) ? &L.bqkv : nullptr, qkv);
       } else {
-        backend_.matmul(xn, L.wq, present(L.bq) ? &L.bq : nullptr, q);
-        backend_.matmul(xn, L.wk, present(L.bk) ? &L.bk : nullptr, k);
-        backend_.matmul(xn, L.wv, present(L.bv) ? &L.bv : nullptr, v);
+        backend_.matmul(attn_in, L.wq, present(L.bq) ? &L.bq : nullptr, q);
+        backend_.matmul(attn_in, L.wk, present(L.bk) ? &L.bk : nullptr, k);
+        backend_.matmul(attn_in, L.wv, present(L.bv) ? &L.bv : nullptr, v);
       }
       mark(ForwardOp::kQkv);
       if (c.attn_qk_norm && qk_sep) {
@@ -1111,37 +1129,44 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       if (present(L.post_attn_norm)) backend_.rms_norm(o, L.post_attn_norm, c.norm_eps, o);
       if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
       backend_.add(x, o, x);
+      if (c.post_norm && present(L.attn_output_norm)) norm(x, L.attn_output_norm, L.attn_output_norm_b, x);
       mark(ForwardOp::kAttnOut);
     }
 
     // --- MLP ---
-    norm(x, L.ffn_norm, L.ffn_norm_b, xn);
-    mark(ForwardOp::kNorm);
+    TensorView mlp_in = xn;
+    if (c.post_norm) {
+      mlp_in = x;
+    } else {
+      norm(x, L.ffn_norm, L.ffn_norm_b, xn);
+      mark(ForwardOp::kNorm);
+    }
     if (!L.experts.empty()) {
-      moe_mlp(L, xn, o, m);
+      moe_mlp(L, mlp_in, o, m);
       if (present(L.post_ffn_norm)) backend_.rms_norm(o, L.post_ffn_norm, c.norm_eps, o);
       if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
       backend_.add(x, o, x);
+      if (c.post_norm && present(L.layer_output_norm)) norm(x, L.layer_output_norm, L.layer_output_norm_b, x);
       mark(ForwardOp::kMlpDown);
       continue;
     }
     if (c.mlp == MlpType::kGated) {
       TensorView gate, up;
       if (L.fused_gate_up) {
-        backend_.matmul(xn, L.w_gate_up, nullptr, ff_a);
+        backend_.matmul(mlp_in, L.w_gate_up, nullptr, ff_a);
         gate = cols_of(ff_a, 0, ff);
         up = cols_of(ff_a, ff, ff);
       } else {
         gate = cols_of(ff_a, 0, ff);
         up = ff_b;
-        backend_.matmul(xn, L.w_gate, present(L.b_gate) ? &L.b_gate : nullptr, gate);
-        backend_.matmul(xn, L.w_up, present(L.b_up) ? &L.b_up : nullptr, up);
+        backend_.matmul(mlp_in, L.w_gate, present(L.b_gate) ? &L.b_gate : nullptr, gate);
+        backend_.matmul(mlp_in, L.w_up, present(L.b_up) ? &L.b_up : nullptr, up);
       }
       mark(ForwardOp::kMlpUp);
       backend_.act_mul(c.activation, gate, up, ff_b);
       mark(ForwardOp::kAct);
     } else {
-      backend_.matmul(xn, L.w_up, present(L.b_up) ? &L.b_up : nullptr, ff_b);
+      backend_.matmul(mlp_in, L.w_up, present(L.b_up) ? &L.b_up : nullptr, ff_b);
       mark(ForwardOp::kMlpUp);
       backend_.activation(c.activation, ff_b, ff_b);
       mark(ForwardOp::kAct);
@@ -1152,12 +1177,17 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     if (present(L.post_ffn_norm)) backend_.rms_norm(o, L.post_ffn_norm, c.norm_eps, o);
     if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
     backend_.add(x, o, x);
+    if (c.post_norm && present(L.layer_output_norm)) norm(x, L.layer_output_norm, L.layer_output_norm_b, x);
     mark(ForwardOp::kMlpDown);
   }
 
-  // Embedding path: output norm over all rows, pool, optional dense heads, L2 norm.
+  // Embedding path: optional output norm over all rows, pool, optional dense heads, L2 norm.
   if (do_embed) {
-    norm(x, output_norm_, output_norm_b_, xn);
+    TensorView final_v = x;
+    if (present(output_norm_)) {
+      norm(x, output_norm_, output_norm_b_, xn);
+      final_v = xn;
+    }
     Status dev_error = moe_error_.ok() ? backend_.take_error() : Status::Ok();
     if (!moe_error_.ok()) {
       Status st = moe_error_;
@@ -1171,11 +1201,11 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     embed_host_.resize(static_cast<size_t>(m * h));
     if (backend_.host_accessible()) {
       for (int64_t r = 0; r < m; ++r) {
-        const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(xn.data()) + r * xn.stride(0));
+        const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(final_v.data()) + r * final_v.stride(0));
         std::copy_n(src, h, embed_host_.data() + r * h);
       }
     } else {
-      backend_.download(xn, embed_host_);
+      backend_.download(final_v, embed_host_);
     }
 
     // Pool into the first `h` floats (either embed_out directly or temp buffer for dense heads).

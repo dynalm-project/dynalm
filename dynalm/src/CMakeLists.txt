@@ -18,6 +18,7 @@ add_library(dynalm_runtime STATIC
   kv_cache/kv_cache.cpp
   logging/log.cpp
   metrics/metrics.cpp
+  model/arch_bert.cpp
   model/arch_gemma.cpp
   model/arch_llama.cpp
   model/arch_phi.cpp
