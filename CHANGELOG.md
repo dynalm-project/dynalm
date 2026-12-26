@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- `bert` (`bge`) architecture support on CPU for `/v1/embeddings`: learned
+  `position_embd.weight`, no RoPE, plain GELU MLP with biases, separate Q/K/V with biases,
+  default CLS pooling, and `[CLS]` / `seperator_token_id` / `[SEP]` tokenizer fallback.
 - `nomic-bert` (`nomic-embed-text`) architecture support on CPU for `/v1/embeddings`:
   BERT WordPiece tokenizer (`tokenizer.ggml.model = "bert"` with `▁` word-start prefixes),
   `token_types` + `token_embd_norm`, post-LayerNorm (`attn_output_norm`, `layer_output_norm`),

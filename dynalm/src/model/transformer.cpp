@@ -157,6 +157,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense2Out, -1, dense2_out_));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense3Out, -1, dense3_out_));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kTokenTypes, -1, token_types_));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPositionEmbedding, -1, pos_embd_));
   ENGINE_RETURN_IF_ERROR(vec(TensorRole::kTokenEmbdNorm, -1, token_embd_norm_));
   ENGINE_RETURN_IF_ERROR(vec(TensorRole::kTokenEmbdNormBias, -1, token_embd_norm_b_));
   if (c.is_embedding() && (present(dense2_out_) || present(dense3_out_))) {
@@ -1006,6 +1007,10 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     backend_.embedding(token_types_, token_type_zeros_, xn);
     backend_.add(x, xn, x);
   }
+  if (present(pos_embd_)) {
+    backend_.embedding(pos_embd_, positions, xn);
+    backend_.add(x, xn, x);
+  }
   if (present(token_embd_norm_)) norm(x, token_embd_norm_, token_embd_norm_b_, x);
   mark(ForwardOp::kEmbed);
 
@@ -1085,8 +1090,10 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
         }
       }
       const RopeConfig& rope = c.layer_rope(l);
-      backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
-      backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
+      if (rope.style != RopeStyle::kNone) {
+        backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
+        backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
+      }
       mark(ForwardOp::kRope);
 
       kv_views_.clear();

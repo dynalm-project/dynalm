@@ -229,6 +229,7 @@ constexpr NameRole kGlobal[] = {
     {"dense_3.weight", TensorRole::kDense3Out},
     // BERT / Nomic-BERT embedding additions and norm.
     {"token_types.weight", TensorRole::kTokenTypes},
+    {"position_embd.weight", TensorRole::kPositionEmbedding},
     {"token_embd_norm.weight", TensorRole::kTokenEmbdNorm},
     {"token_embd_norm.bias", TensorRole::kTokenEmbdNormBias},
 };
