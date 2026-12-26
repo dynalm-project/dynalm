@@ -149,7 +149,10 @@ if ($FromSource) {
 }
 
 $exe = Join-Path $bin 'dynalm.exe'
-& $exe --version
+# Capture the output and print it through Write-Host: a native exe writing straight to the
+# console can leave the cursor mid-line, which joins its output to the "Installing to" line.
+$versionOutput = & $exe --version
+$versionOutput | ForEach-Object { Write-Host "$_" }
 if ($LASTEXITCODE -ne 0) {
   throw "The installed dynalm.exe did not run (exit $LASTEXITCODE). If Windows reports an Application Control policy, Smart App Control blocked it."
 }
