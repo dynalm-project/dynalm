@@ -1,5 +1,6 @@
 #include "loader/gguf/gguf_model.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -52,7 +53,16 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t ffn, arch_int_or(f, arch, "feed_forward_length", 0));
   ENGINE_ASSIGN_OR_RETURN(int64_t ctx, arch_int_or(f, arch, "context_length", 2048));
   if (heads <= 0) return Corrupt("attention.head_count must be > 0");
-  ENGINE_ASSIGN_OR_RETURN(int64_t head_dim, arch_int_or(f, arch, "attention.key_length", hidden / heads));
+  // Without attention.key_length the head size defaults to hidden / heads. Some
+  // older conversions (early Mistral-Nemo files: hidden 5120, 32 heads, head size
+  // 128) omit the key although that default is wrong, so take it from the rows of
+  // blk.0.attn_q when they do not match.
+  int64_t default_head_dim = hidden / heads;
+  if (const TensorInfo* q = f.find_tensor("blk.0.attn_q.weight");
+      q != nullptr && q->shape.rank() == 2 && q->shape[0] % heads == 0) {
+    default_head_dim = q->shape[0] / heads;
+  }
+  ENGINE_ASSIGN_OR_RETURN(int64_t head_dim, arch_int_or(f, arch, "attention.key_length", default_head_dim));
   ENGINE_ASSIGN_OR_RETURN(int64_t head_dim_v, arch_int_or(f, arch, "attention.value_length", head_dim));
 
   c.hidden_size = hidden;
@@ -84,6 +94,9 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   // RoPE (style is chosen by the adapter).
   ENGINE_ASSIGN_OR_RETURN(int64_t rope_dim, arch_int_or(f, arch, "rope.dimension_count", head_dim));
+  // The same old conversions write rope.dimension_count = hidden / heads; RoPE
+  // never rotates more than one head.
+  rope_dim = std::min(rope_dim, head_dim);
   ENGINE_ASSIGN_OR_RETURN(double base, arch_float_or(f, arch, "rope.freq_base", 10000.0));
   c.rope.dim = static_cast<int32_t>(rope_dim);
   c.rope.freq_base = static_cast<float>(base);
