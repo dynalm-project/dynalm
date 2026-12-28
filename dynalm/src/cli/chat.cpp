@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "dynacore/base/timer.h"
-#include "runtime/think_filter.h"
+#include "runtime/reasoning.h"
 #include "common/core.h"
 
 #if defined(_WIN32)
@@ -263,7 +263,7 @@ int run_chat_session(Engine& engine, ChatSettings st) {
     const Stopwatch timer;
     double first_ms = -1;
     std::string reply;
-    ThinkFilter shown;
+    ThinkDisplay shown;
     StreamEvent ev;
     bool cancelled = false;
     for (;;) {

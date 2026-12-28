@@ -20,6 +20,7 @@
 #include "logging/log.h"
 #include "metrics/metrics.h"
 #include "registry/model_registry.h"
+#include "runtime/reasoning.h"
 #include "server/studio_files.h"
 #include "common/core.h"
 
@@ -416,8 +417,18 @@ void Server::Impl::completions(const httplib::Request& req, httplib::Response& r
     }
     if (ev.finish == StreamFinish::kCancelled) return send_error(res, 503, "request cancelled");
     const api::Usage usage{ev.prompt_tokens, ev.completion_tokens};
-    res.set_content(chat ? api::chat_completion_json(id, model, created_at, text, ev.finish, usage)
-                         : api::text_completion_json(id, model, created_at, text, ev.finish, usage),
+    if (!chat) {
+      res.set_content(api::text_completion_json(id, model, created_at, text, ev.finish, usage), "application/json");
+      return;
+    }
+    std::string reasoning;
+    if (r.split_reasoning) {
+      ReasoningSplitter split;
+      ReasoningSplitter::Delta a = split.feed(text), b = split.finish();
+      reasoning = std::move(a.reasoning) + b.reasoning;
+      text = std::move(a.content) + b.content;
+    }
+    res.set_content(api::chat_completion_json(id, model, created_at, text, ev.finish, usage, reasoning),
                     "application/json");
     return;
   }
@@ -427,7 +438,8 @@ void Server::Impl::completions(const httplib::Request& req, httplib::Response& r
   res.set_header("X-Accel-Buffering", "no");
   res.set_chunked_content_provider(
       "text/event-stream",
-      [this, inflight, id, model, created_at, chat, usage_wanted = r.stream_usage](size_t, httplib::DataSink& sink) {
+      [this, inflight, id, model, created_at, chat, usage_wanted = r.stream_usage,
+       split = r.split_reasoning ? std::make_shared<ReasoningSplitter>() : nullptr](size_t, httplib::DataSink& sink) {
         auto send = [&sink](const std::string& payload) {
           const std::string frame = "data: " + payload + "\n\n";
           return sink.write(frame.data(), frame.size());
@@ -448,10 +460,32 @@ void Server::Impl::completions(const httplib::Request& req, httplib::Response& r
               inflight->on_token(now);
               last_ns = now;
             }
-            const std::string chunk = chat ? api::chat_chunk_json(id, model, created_at, ev.text, first, StreamFinish::kNone)
-                                           : api::text_chunk_json(id, model, created_at, ev.text, StreamFinish::kNone);
-            first = false;
-            if (!send(chunk)) return false;  // client disconnected; ~Inflight cancels, KV freed
+            // Chat: the thinking goes out as reasoning_content (held back while it may be a tag).
+            ReasoningSplitter::Delta d;
+            if (chat && split) {
+              d = split->feed(ev.text);
+              if (ev.done) {
+                ReasoningSplitter::Delta rest = split->finish();
+                d.reasoning += rest.reasoning;
+                d.content += rest.content;
+              }
+            } else {
+              d.content = ev.text;
+            }
+            if (!chat) {
+              if (!send(api::text_chunk_json(id, model, created_at, d.content, StreamFinish::kNone))) return false;
+            } else if (first || !d.content.empty() || !d.reasoning.empty()) {
+              if (!send(api::chat_chunk_json(id, model, created_at, d.content, first, StreamFinish::kNone, d.reasoning))) {
+                return false;  // client disconnected; ~Inflight cancels, KV freed
+              }
+              first = false;
+            }
+          } else if (ev.done && chat && split) {
+            ReasoningSplitter::Delta rest = split->finish();
+            if ((!rest.content.empty() || !rest.reasoning.empty()) &&
+                !send(api::chat_chunk_json(id, model, created_at, rest.content, false, StreamFinish::kNone, rest.reasoning))) {
+              return false;
+            }
           }
           if (ev.done) break;
         }

@@ -49,7 +49,7 @@ const GgmlType* ggml_type(uint32_t id) {
     set(15, "q8_K", 256, 292, DType::kQ8_K);
     set(16, "iq2_xxs", 256, 66, DType::kIQ2_XXS);
     set(17, "iq2_xs", 256, 74, std::nullopt);
-    set(18, "iq3_xxs", 256, 98, std::nullopt);
+    set(18, "iq3_xxs", 256, 98, DType::kIQ3_XXS);
     set(19, "iq1_s", 256, 50, DType::kIQ1_S);
     set(20, "iq4_nl", 32, 18, DType::kIQ4_NL);
     set(21, "iq3_s", 256, 110, DType::kIQ3_S);
@@ -64,7 +64,7 @@ const GgmlType* ggml_type(uint32_t id) {
     set(30, "bf16", 1, 2, DType::kBF16);
     set(34, "tq1_0", 256, 54, std::nullopt);
     set(35, "tq2_0", 256, 66, std::nullopt);
-    set(39, "mxfp4", 32, 17, std::nullopt);
+    set(39, "mxfp4", 32, 17, DType::kMXFP4);
     return t;
   }();
   if (id >= kTypes.size() || kTypes[id].block_elems == 0) return nullptr;

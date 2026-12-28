@@ -12,6 +12,7 @@
 
 #include "dynacore/device/device_registry.h"
 #include "cli/commands.h"
+#include "registry/hf_quants.h"
 #include "cli/size_arg.h"
 #include "config/config.h"
 #include "registry/model_registry.h"
@@ -36,7 +37,7 @@ constexpr OptionSpec kServeOptions[] = {
     {"api-key-file"}, {"api-keys-file"}, {"allow-unauthenticated", false}, {"disable-metrics", false}, {"disable-studio", false},
     {"solo-prefill-chunk"}, {"solo-prefill-split", false}, {"prefill-order"}, {"prefill-aging-ms"},
     {"spec"}, {"spec-k"}, {"mode"}, {"experts-from-disk", false}, {"expert-cache"}, {"prompt-cache"},
-    {"prompt-cache-size"}, {"spec-eagle"},
+    {"prompt-cache-size"}, {"spec-eagle"}, {"engram"},
 };
 
 void usage() {
@@ -46,6 +47,8 @@ void usage() {
                "  --host ADDR             bind address (default 127.0.0.1)\n"
                "  --port N                port (default 8000)\n"
                "  --model-id NAME         id reported by /v1/models (default: file name)\n"
+               "  --quant Q               another quantization of a model name from its Hugging Face repository\n"
+               "                          (e.g. --quant q8_0; same as the name qwen3:8b-q8_0); not benchmarked\n"
                "  -t, --threads N|auto    compute threads (auto: physical cores; P-cores on hybrid CPUs)\n"
                "  -c, --ctx N|auto        KV cache capacity in tokens (auto: from free RAM)\n"
                "  --batch N|auto          max tokens per forward pass (auto: 256)\n"
@@ -57,6 +60,8 @@ void usage() {
                "                          --prompt-cache-size SIZE caps the files (oldest deleted first)\n"
                "  --spec-eagle DIR        speculative decoding with an EAGLE-3 head for this model (config.json +\n"
                "                          model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
+               "  --engram FILE           qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
+               "                          the one *engram* file beside the model)\n"
                "  --int8-decode N         native CPU: int8 activations for matmuls of <= N rows (default 4, 64 on ARM; 0 = off;\n"
                "                          off makes outputs independent of batching, DD-053)\n"
                "  --policy P              balanced (default) | latency | throughput: first-token wait vs\n"
@@ -126,11 +131,13 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
   std::string api_key_file, api_keys_file;
   bool allow_unauthenticated = false;
   int request_timeout_s = 600, shutdown_timeout_s = 30;
+  std::string quant;
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string_view a = args[i];
     auto value = [&]() -> std::string_view { return i + 1 < args.size() ? std::string_view(args[++i]) : std::string_view(); };
     bool ok = true;
     if (a == "--model") eo.model_path = value();
+    else if (a == "--quant") quant = value();
     else if (a == "--host") so.host = value();
     else if (a == "--port") ok = parse_int(value(), so.port);
     else if (a == "--model-id") so.model_id = value();
@@ -141,6 +148,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
     else if (a == "--experts-from-disk") eo.expert_cache_bytes = eo.expert_cache_bytes > 0 ? eo.expert_cache_bytes : -1;
     else if (a == "--expert-cache") ok = cli::parse_byte_size(value(), eo.expert_cache_bytes);
     else if (a == "--spec-eagle") ok = !(eo.eagle_path = std::string(value())).empty();
+    else if (a == "--engram") ok = !(eo.engram_path = std::string(value())).empty();
     else if (a == "--prompt-cache") ok = !(eo.scheduler.prompt_cache_dir = std::string(value())).empty();
     else if (a == "--prompt-cache-size") ok = cli::parse_byte_size(value(), eo.scheduler.prompt_cache_max_bytes);
     else if (a == "--policy") ok = parse_scheduler_policy(value(), eo.scheduler.policy);
@@ -203,6 +211,18 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
       so.port < 0 || so.port > 65535) {
     usage();
     return 1;
+  }
+  if (!quant.empty()) {
+    auto tag = quant_ref_name(eo.model_path, quant);
+    if (!tag.ok()) {
+      std::fprintf(stderr, "serve: %s\n", tag.status().message().c_str());
+      return 1;
+    }
+    eo.model_path = *tag;
+  }
+  // A quantization tag (qwen3:8b-q8_0) is the id too.
+  if (is_model_name(eo.model_path) && so.model_id.empty() && parse_quant_ref(eo.model_path)) {
+    so.model_id = parse_quant_ref(eo.model_path)->name();
   }
   // A registry name is also the id clients see in /v1/models.
   if (const RegistryEntry* entry = is_model_name(eo.model_path) ? find_registry_entry(eo.model_path) : nullptr;

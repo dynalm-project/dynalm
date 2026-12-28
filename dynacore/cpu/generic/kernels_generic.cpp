@@ -238,6 +238,25 @@ void dot_rows_q4_0(const void* w, const ActBlockQ8* const* x, int m, int64_t n, 
   }
 }
 
+// MXFP4: the doubled E2M1 codes are exact int8 levels; the E8M0 half scale
+// is a power of two, so d * x.d is exact and the result matches the
+// dequantized dot up to the activation rounding.
+void dot_rows_mxfp4(const void* w, const ActBlockQ8* const* x, int m, int64_t n, float* out) {
+  const auto* b = static_cast<const BlockMXFP4*>(w);
+  for (int r = 0; r < m; ++r) {
+    float acc = 0;
+    for (int64_t i = 0; i < n / kQK; ++i) {
+      int8_t q[32];
+      for (int j = 0; j < 16; ++j) {
+        q[j] = kMXFP4Values[b[i].qs[j] & 0x0F];
+        q[j + 16] = kMXFP4Values[b[i].qs[j] >> 4];
+      }
+      acc += e8m0_to_fp32_half(b[i].e) * x[r][i].d * static_cast<float>(idot32(q, x[r][i]));
+    }
+    out[r] = acc;
+  }
+}
+
 void dot_rows_q5_0(const void* w, const ActBlockQ8* const* x, int m, int64_t n, float* out) {
   const auto* b = static_cast<const BlockQ5_0*>(w);
   for (int r = 0; r < m; ++r) {
@@ -391,6 +410,9 @@ void register_generic_kernels(CpuKernels& k) {
   set(DType::kIQ2_XXS, vec_dot_chunked<DType::kIQ2_XXS>, dequant_ref<DType::kIQ2_XXS>);
   set(DType::kIQ3_S, vec_dot_chunked<DType::kIQ3_S>, dequant_ref<DType::kIQ3_S>);
   set(DType::kIQ1_S, vec_dot_chunked<DType::kIQ1_S>, dequant_ref<DType::kIQ1_S>);
+  set(DType::kIQ3_XXS, vec_dot_chunked<DType::kIQ3_XXS>, dequant_ref<DType::kIQ3_XXS>);
+  set(DType::kMXFP4, vec_dot_chunked<DType::kMXFP4>, dequant_ref<DType::kMXFP4>);
+  k.dot_q8_rows[static_cast<size_t>(DType::kMXFP4)] = dot_rows_mxfp4;
 }
 
 CpuKernels make_cpu_kernels(CpuIsa isa) {

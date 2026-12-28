@@ -39,6 +39,7 @@ enum class ChatFormat {
   kDeepSeekCoder,  // ### Instruction:\n...\n### Response:\n...<|EOT|>  (DeepSeek-Coder 1.x)
   kDeepSeekChat,   // User: ...\n\nAssistant: ...<｜end▁of▁sentence｜>  (DeepSeek-V2 / V2-Lite Chat)
   kGraniteCode,    // Question:\n...\n\nAnswer:\n...  (IBM Granite Code instruct)
+  kQwen4,          // ChatML after a "Reasoning effort is set to high." system turn; <think> blocks (Qwen4)
 };
 
 std::string_view chat_format_name(ChatFormat f);
@@ -69,5 +70,11 @@ class ChatTemplate {
   std::string default_system_;  // used by templates that inject one when absent
   std::string separator_;       // text after each end-of-turn token (Granite: as in the template)
 };
+
+// The part of the reply a rendered prompt has already opened: "<think>" when
+// the generation prompt ends inside an open think block (Qwen4 starts the
+// reply with "<think>"), else empty. The engine puts it in front of the
+// generated text, so the reply reads like a Qwen3 reply: "<think>...</think>answer".
+std::string_view reply_opening(std::string_view prompt);
 
 }  // namespace dynalm

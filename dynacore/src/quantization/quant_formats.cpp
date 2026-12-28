@@ -269,6 +269,28 @@ void dequantize_iq2_xxs(const BlockIQ2_XXS* x, float* y, int64_t nb) {
   }
 }
 
+void dequantize_iq3_xxs(const BlockIQ3_XXS* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(x[i].d);
+    const uint8_t* qs = x[i].qs;
+    const uint8_t* scales_and_signs = x[i].qs + kQK_K / 4;
+    for (int ib32 = 0; ib32 < kQK_K / 32; ++ib32, qs += 8) {
+      uint32_t aux;
+      std::memcpy(&aux, scales_and_signs + 4 * ib32, sizeof(aux));
+      const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+      for (int l = 0; l < 4; ++l, y += 8) {
+        const uint8_t signs = k_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        const auto* g1 = reinterpret_cast<const uint8_t*>(&k_iq3xxs_grid[qs[2 * l]]);
+        const auto* g2 = reinterpret_cast<const uint8_t*>(&k_iq3xxs_grid[qs[2 * l + 1]]);
+        for (int j = 0; j < 4; ++j) {
+          y[j] = db * g1[j] * ((signs & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+          y[j + 4] = db * g2[j] * ((signs & k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+        }
+      }
+    }
+  }
+}
+
 void dequantize_iq3_s(const BlockIQ3_S* x, float* y, int64_t nb) {
   for (int64_t i = 0; i < nb; ++i) {
     const float d = fp16_to_fp32(x[i].d);
@@ -310,6 +332,43 @@ void dequantize_iq1_s(const BlockIQ1_S* x, float* y, int64_t nb) {
       }
     }
   }
+}
+
+void dequantize_mxfp4(const BlockMXFP4* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i, y += kQK) {
+    const float d = e8m0_to_fp32_half(x[i].e);
+    for (int j = 0; j < kQK / 2; ++j) {
+      y[j] = static_cast<float>(kMXFP4Values[x[i].qs[j] & 0x0F]) * d;
+      y[j + kQK / 2] = static_cast<float>(kMXFP4Values[x[i].qs[j] >> 4]) * d;
+    }
+  }
+}
+
+float vec_dot_mxfp4_q8_0(const BlockMXFP4* x, const BlockQ8_0* y, int64_t nb) {
+  // Block integer dots; any summation order gives the same int32.
+  auto isum = [&](int64_t ib) {
+    int32_t s = 0;
+    for (int j = 0; j < kQK / 2; ++j) {
+      s += y[ib].qs[j] * kMXFP4Values[x[ib].qs[j] & 0x0F];
+      s += y[ib].qs[j + kQK / 2] * kMXFP4Values[x[ib].qs[j] >> 4];
+    }
+    return s;
+  };
+  int64_t ib = 0;
+  float sumf = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+  // ggml's NEON loop: two blocks per step, one expression (kept verbatim so
+  // the compiler contracts it the same way).
+  for (; ib + 1 < nb; ib += 2) {
+    sumf += e8m0_to_fp32_half(x[ib + 0].e) * fp16_to_fp32(y[ib + 0].d) * static_cast<float>(isum(ib + 0)) +
+            e8m0_to_fp32_half(x[ib + 1].e) * fp16_to_fp32(y[ib + 1].d) * static_cast<float>(isum(ib + 1));
+  }
+#endif
+  for (; ib < nb; ++ib) {
+    const float d = fp16_to_fp32(y[ib].d) * e8m0_to_fp32_half(x[ib].e);
+    sumf += d * static_cast<float>(isum(ib));
+  }
+  return sumf;
 }
 
 }  // namespace dynacore::quant

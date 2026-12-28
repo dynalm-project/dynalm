@@ -42,6 +42,16 @@ Supported JSON payload fields:
 - `presence_penalty`, `frequency_penalty`, `repetition_penalty`: Penalties against repeated tokens.
 - `stream_options.include_usage` (boolean): Emits token usage statistics in the final chunk.
 - `response_format` (object): Structured output, see below.
+- `reasoning_format` (string, chat): `"auto"` (default) or `"deepseek"` returns the thinking of
+  reasoning models in `reasoning_content`; `"none"` keeps the `<think>...</think>` block in `content`.
+
+### Thinking (`reasoning_content`)
+
+Reasoning models (Qwen3, Qwen4, DeepSeek-R1) think before they answer. In `/v1/chat/completions`
+the thinking is returned apart from the answer, as llama.cpp's server does: in
+`choices[0].message.reasoning_content`, and when streaming in `delta.reasoning_content` chunks
+before the `delta.content` chunks. The field is left out when the model did not think. The answer
+in `content` has no think tags. Send `"reasoning_format": "none"` for the old raw text.
 
 ### Structured output (`response_format`)
 

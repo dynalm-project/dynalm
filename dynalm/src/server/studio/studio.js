@@ -371,17 +371,25 @@ function select(c) {
   renderMessages();
 }
 
-// Text with ``` code fences and a leading <think> block (reasoning models).
-function renderBody(container, text, streaming) {
+// Text with ``` code fences, after the thinking of reasoning models: the server's
+// reasoning_content, or a leading <think> block (chats saved before reasoning_content).
+function renderBody(container, text, streaming, reasoning = '') {
   container.replaceChildren();
   let rest = text;
-  const think = rest.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
-  if (think) {
-    const done = think[2] === '</think>';
-    const det = el('details', { class: 'msg-think' }, el('summary', { text: done ? 'Thought process' : 'Thinking…' }), el('div', { text: think[1].trim() }));
-    if (!done) det.open = true;
+  let thought = null;
+  if (reasoning) {
+    thought = { text: reasoning, done: !streaming || text !== '' };
+  } else {
+    const think = rest.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
+    if (think) {
+      thought = { text: think[1].trim(), done: think[2] === '</think>' };
+      rest = rest.slice(think[0].length).replace(/^\s+/, '');
+    }
+  }
+  if (thought) {
+    const det = el('details', { class: 'msg-think' }, el('summary', { text: thought.done ? 'Thought process' : 'Thinking…' }), el('div', { text: thought.text }));
+    if (!thought.done) det.open = true;
     container.append(det);
-    rest = rest.slice(think[0].length).replace(/^\s+/, '');
   }
   const body = el('div', { class: `msg-body${streaming ? ' cursor' : ''}` });
   const parts = rest.split('```');
@@ -400,7 +408,7 @@ function messageNode(m, streaming = false) {
   const who = m.role === 'user' ? 'You' : 'Model';
   const content = el('div');
   if (m.role === 'user') content.append(el('div', { class: 'msg-body', text: m.content }));
-  else renderBody(content, m.content, streaming);
+  else renderBody(content, m.content, streaming, m.reasoning);
   const node = el('li', { class: `msg msg-${m.role}` }, el('div', { class: 'msg-who', text: who }), content);
   if (m.error) node.append(el('div', { class: 'msg-stats msg-error', text: m.error }));
   else if (m.stats) node.append(el('div', { class: 'msg-stats', text: m.stats }));
@@ -477,10 +485,12 @@ async function send(text) {
           const ch = j.choices && j.choices[0];
           if (ch) {
             const delta = ch.delta && ch.delta.content;
-            if (delta) {
+            const thinking = ch.delta && ch.delta.reasoning_content;
+            if (delta || thinking) {
               if (!tFirst) tFirst = performance.now();
-              answer.content += delta;
-              renderBody(content, answer.content, true);
+              if (thinking) answer.reasoning = (answer.reasoning || '') + thinking;
+              if (delta) answer.content += delta;
+              renderBody(content, answer.content, true, answer.reasoning);
               scrollChat();
             }
             if (ch.finish_reason) finish = ch.finish_reason;

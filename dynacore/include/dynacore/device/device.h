@@ -54,6 +54,11 @@ struct AttentionParams {
   bool causal = true;
   // Valid token count per sequence when causal == false (ignored if causal).
   std::span<const int32_t> seq_len;
+  // Sparse attention (qwen4exp QSA): when not empty, query row r attends only
+  // to the keys t (within its causal range) with key_keep[r * key_keep_stride
+  // + t] != 0; every row keeps at least one key. DynaCore's CPU device only.
+  std::span<const uint8_t> key_keep;
+  int64_t key_keep_stride = 0;
 };
 
 // A routed mixture-of-experts feed-forward block in one op (devices that

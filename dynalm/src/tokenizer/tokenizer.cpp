@@ -124,7 +124,13 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text, bool add_special, 
 void Tokenizer::decode_token(TokenId id, std::string& out, bool render_special) const {
   if (id < 0 || id >= vocab_size()) return;
   switch (token_type(id)) {
-    case TokenType::kControl:
+    case TokenType::kControl: {
+      // Reasoning markers are part of the reply text even when they are control tokens
+      // (Qwen4), so the thinking can be told apart from the answer.
+      const std::string& t = data_.tokens[static_cast<size_t>(id)];
+      if (render_special || t == "<think>" || t == "</think>") out += t;
+      return;
+    }
     case TokenType::kUnknown:
     case TokenType::kUnused:
       if (render_special) out += data_.tokens[static_cast<size_t>(id)];
@@ -181,6 +187,7 @@ class BpeTokenizer final : public Tokenizer {
   Status init() {
     ENGINE_RETURN_IF_ERROR(init_common());
     ENGINE_ASSIGN_OR_RETURN(pre_, pretokenizer_from_name(data_.pre));
+    ignore_merges_ = data_.pre == "qwen4";  // llama.cpp: pre "qwen4" sets ignore_merges
     const ByteMap& bm = byte_map();
     for (int b = 0; b < 256; ++b) {
       std::string s;
@@ -240,6 +247,16 @@ class BpeTokenizer final : public Tokenizer {
       TokenId id;
       int prev, next;
     };
+    if (ignore_merges_) {
+      // A word that is a token whole is that token, whatever the merges say.
+      thread_local std::string mapped;
+      mapped.clear();
+      for (unsigned char b : word) unicode::append_utf8(byte_map().byte_to_cp[b], mapped);
+      if (const TokenId id = find_token(mapped); id != kNoToken) {
+        out.push_back(id);
+        return;
+      }
+    }
     thread_local std::vector<Sym> syms;
     syms.clear();
     for (unsigned char b : word) {
@@ -288,6 +305,7 @@ class BpeTokenizer final : public Tokenizer {
   }
 
   PreTokenizer pre_ = PreTokenizer::kGpt2;
+  bool ignore_merges_ = false;
   TokenId byte_token_[256];
   std::unordered_map<uint64_t, Merge> merges_;
 };

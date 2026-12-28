@@ -79,8 +79,17 @@ struct RequestState {
   int32_t prompt_tokens = 0;
   int32_t completion_tokens = 0;
   bool ended = false;  // final event already pushed (e.g. a stop string matched)
+  std::string prefix;  // GenerateParams::reply_prefix, until the first text goes out
 
   RequestState(const Tokenizer& tok, std::vector<std::string> stops) : streamer(tok, std::move(stops)) {}
+
+  // `text` with the reply prefix in front of the first text of the reply.
+  std::string with_prefix(std::string text) {
+    if (prefix.empty()) return text;
+    std::string out = std::move(prefix);
+    prefix.clear();
+    return out + text;
+  }
 };
 
 StreamFinish map_finish(const RequestEvent& ev) {
@@ -162,7 +171,10 @@ void prefault_weights(const TensorRegistry& weights, int64_t weight_bytes, Threa
   };
   constexpr size_t kChunk = size_t{2} << 20;
   std::vector<Range> chunks;
+  // The PLE (engram) table is read a few rows per token: never touched whole.
+  const Tensor* table = weights.find(TensorRole::kPerLayerTokenEmbd);
   weights.for_each([&](const Tensor& t) {
+    if (table != nullptr && t.data() == table->data()) return;
     const auto* p = static_cast<const volatile unsigned char*>(t.data());
     const auto n = static_cast<size_t>(t.view().span_bytes());
     for (size_t off = 0; off < n; off += kChunk) chunks.push_back({p + off, std::min(kChunk, n - off)});
@@ -231,7 +243,7 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions opts) {
   const bool choose = opts.backend_auto || (opts.backend == DeviceKind::kCpu && opts.cpu_ggml);
   if (!choose) return create_on(std::move(opts));
   // Pick devices (runtime/device_select.h), then open them in order.
-  ENGINE_ASSIGN_OR_RETURN(auto probe, load_model(opts.model_path));
+  ENGINE_ASSIGN_OR_RETURN(auto probe, load_model(opts.model_path, opts.engram_path));
   const DeviceRequest req{opts.backend, opts.backend_auto, opts.backend_require_gpu, opts.cpu_ggml, opts.kv_dtype};
   const std::vector<DeviceKind> compiled = compiled_devices();
   const DevicePlan plan =
@@ -260,7 +272,7 @@ constexpr int32_t kRecurrentMaxRunning = 8;
 Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   request_full_speed_process();  // DD-052
   std::unique_ptr<Engine> e(new Engine());
-  ENGINE_ASSIGN_OR_RETURN(e->model_, load_model(opts.model_path));
+  ENGINE_ASSIGN_OR_RETURN(e->model_, load_model(opts.model_path, opts.engram_path));
   const ModelConfig& c = e->model_->config;
   if (opts.backend != DeviceKind::kCpu) ENGINE_RETURN_IF_ERROR(gpu_model_support(c, opts.kv_dtype, opts.backend));
   // Default threads: every physical core, except for ggml's CPU kernels on a
@@ -534,7 +546,7 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     ENGINE_ASSIGN_OR_RETURN(e->eagle_, Eagle3Drafter::create(opts.eagle_path, *e->transformer_, *e->backend_,
                                                              std::min<int64_t>(kv_tokens, c.context_length) + 64,
                                                              opts.max_batch_tokens));
-    e->transformer_->set_capture_layers(e->eagle_->capture_layers());
+    ENGINE_RETURN_IF_ERROR(e->transformer_->set_capture_layers(e->eagle_->capture_layers()));
     LOG_INFO("Speculative decoding: EAGLE-3 head {} (up to {} drafts per step)", opts.eagle_path, opts.scheduler.spec_k);
   }
   if (!opts.scheduler.prompt_cache_dir.empty()) {
@@ -685,6 +697,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
   auto state = std::make_shared<RequestState>(*model_->tokenizer, params.stop);
   state->stream = stream;
   state->prompt_tokens = static_cast<int32_t>(tokens.size());
+  if (!params.json) state->prefix = params.reply_prefix;  // JSON output never opens a think block
   std::weak_ptr<Core> weak_core = core_;
 
   Request r;
@@ -710,7 +723,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
       TextStreamer::Delta d = state->streamer.push(ev.token);
       if (!d.text.empty() || d.stopped) {
         StreamEvent out;
-        out.text = std::move(d.text);
+        out.text = state->with_prefix(std::move(d.text));
         if (d.stopped) {
           out.done = true;
           out.finish = StreamFinish::kStop;
@@ -728,6 +741,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
     }
     StreamEvent out;
     out.text = state->streamer.finish();
+    if (!out.text.empty() || ev.status == SequenceStatus::kFinished) out.text = state->with_prefix(std::move(out.text));
     out.done = true;
     out.finish = map_finish(ev);
     out.error = ev.error;
@@ -774,7 +788,9 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const Cha
   }
   if (!model_->chat_template) return Unsupported("model has no recognized chat template");
   ENGINE_ASSIGN_OR_RETURN(std::string text, model_->chat_template->apply(messages, /*add_generation_prompt=*/true));
-  return generate_text(text, /*parse_special=*/true, params);
+  GenerateParams p = params;
+  p.reply_prefix = reply_opening(text);
+  return generate_text(text, /*parse_special=*/true, p);
 }
 
 Result<Engine::EmbeddingResult> Engine::embed(std::span<const std::string> inputs) {

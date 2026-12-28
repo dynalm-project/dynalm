@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "httplib.h"
+#include "api/json.h"
 #include "runtime/engine.h"
 #include "server/server.h"
 #include "tests/tiny_gguf.h"
@@ -254,6 +255,54 @@ void test_metrics_disabled(const std::string& model) {
   std::printf("  --disable-metrics, --disable-studio: /metrics, /studio and /v1/status 404, /health still answers\n");
 }
 
+// Reasoning models: the thinking comes back as reasoning_content, streamed or not, and the same
+// text either way. The tiny model has Qwen4's chat format, whose prompt opens "<think>", so its
+// whole (random) reply is thinking unless it happens to emit "</think>".
+void test_reasoning_content(const std::string& model) {
+  ServerOptions so;
+  Fixture f(model, so);
+  auto c = f.client();
+  const std::string req = R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":12,"temperature":0)";
+  auto r = c.Post("/v1/chat/completions", req + "}", kJson);
+  CHECK(r && r->status == 200);
+  auto body = json::parse(r->body);
+  CHECK(body.ok());
+  const json::Value& msg = *body->find("choices")->as_array()[0].find("message");
+  CHECK(msg.find("reasoning_content") && msg.find("reasoning_content")->is_string());
+  const std::string reasoning = msg.find("reasoning_content")->as_string();
+  const std::string content = msg.find("content")->as_string();
+  CHECK(!reasoning.empty());
+
+  // reasoning_format "none": the think block stays in the content.
+  r = c.Post("/v1/chat/completions", req + R"(,"reasoning_format":"none"})", kJson);
+  CHECK(r && r->status == 200 && r->body.find("reasoning_content") == std::string::npos);
+  body = json::parse(r->body);
+  CHECK(body.ok());
+  const std::string raw = body->find("choices")->as_array()[0].find("message")->find("content")->as_string();
+  CHECK(raw.starts_with("<think>") && raw.find(reasoning) != std::string::npos);
+
+  // Streaming: reasoning_content deltas, then content deltas; the same text as one response.
+  r = c.Post("/v1/chat/completions", req + R"(,"stream":true})", kJson);
+  CHECK(r && r->status == 200);
+  std::string s_reasoning, s_content;
+  size_t pos = 0;
+  while ((pos = r->body.find("data: ", pos)) != std::string::npos) {
+    const size_t end = r->body.find("\n\n", pos);
+    const std::string data = r->body.substr(pos + 6, end - pos - 6);
+    pos = end;
+    if (data == "[DONE]") break;
+    auto chunk = json::parse(data);
+    CHECK(chunk.ok());
+    const json::Value* choices = chunk->find("choices");
+    if (!choices || choices->as_array().empty()) continue;
+    const json::Value& delta = *choices->as_array()[0].find("delta");
+    if (const json::Value* v = delta.find("reasoning_content")) s_reasoning += v->as_string();
+    if (const json::Value* v = delta.find("content")) s_content += v->as_string();
+  }
+  CHECK(s_reasoning == reasoning && s_content == content);
+  std::printf("  reasoning_content (Qwen4 chat format): streamed == one response, reasoning_format none keeps <think>\n");
+}
+
 void test_key_loading(const std::filesystem::path& dir) {
   const auto file = dir / "key.txt";
   CHECK(test::write_file(file.string(), std::vector<uint8_t>{'s', 'h', 'o', 'r', 't', '\n'}));
@@ -372,6 +421,14 @@ int main() {
   test_open_server(model);
   test_api_key(model);
   test_metrics_disabled(model);
+  {
+    test::TinyModelSpec spec;
+    spec.think_tokens = true;
+    spec.chat_template = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}";
+    const std::string q4chat = (dir / "tiny-qwen4-chat.gguf").string();
+    CHECK(test::write_file(q4chat, test::tiny_model_gguf(spec)));
+    test_reasoning_content(q4chat);
+  }
   test_key_loading(dir);
   test_embeddings(model, emb_model);
   test_nomic_bert(nomic_model);
