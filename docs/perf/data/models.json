@@ -681,6 +681,73 @@
    }
   },
   {
+   "name": "codellama:13b",
+   "family": "codellama",
+   "tag": "13b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "CodeLlama-13b-Instruct-hf.Q4_K_M.gguf",
+   "url": "https://huggingface.co/mradermacher/CodeLlama-13b-Instruct-hf-GGUF/resolve/main/CodeLlama-13b-Instruct-hf.Q4_K_M.gguf",
+   "size_bytes": 7871000000,
+   "description": "CodeLlama 13B Instruct",
+   "kind": "dense",
+   "hf_model": "meta-llama/CodeLlama-13b-Instruct-hf",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 13.28,
+       "ttft_p50_ms": 3953.2,
+       "itl_p50_ms": 44.57,
+       "itl_p99_ms": 55.4,
+       "e2e_p50_ms": 9666.5
+      },
+      "llama": {
+       "output_tok_s": 7.92,
+       "ttft_p50_ms": 9495.1,
+       "itl_p50_ms": 44.91,
+       "itl_p99_ms": 146.75,
+       "e2e_p50_ms": 16195.0
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.72,
+       "ttft_p50_ms": 15784.0,
+       "itl_p50_ms": 113.91,
+       "itl_p99_ms": 129.74,
+       "e2e_p50_ms": 30386.1
+      },
+      "llama": {
+       "output_tok_s": 9.01,
+       "ttft_p50_ms": 39116.0,
+       "itl_p50_ms": 124.15,
+       "itl_p99_ms": 307.31,
+       "e2e_p50_ms": 56511.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.34,
+      "llama": 14.53
+     }
+    },
+    "gpu": {
+     "1": null,
+     "4": null,
+     "peak_rss_gb": {
+      "dynalm": 7.43,
+      "llama": 10.15
+     }
+    },
+    "sha256": "3720e861fe387623479112174183db53a05ac552a8f1d9023c491ce576098c09"
+   }
+  },
+  {
    "name": "codellama:7b",
    "family": "codellama",
    "tag": "7b",
@@ -1457,6 +1524,103 @@
    }
   },
   {
+   "name": "deepseek-r1:14b",
+   "family": "deepseek-r1",
+   "tag": "14b",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+   "size_bytes": 8987000000,
+   "description": "DeepSeek R1 Distill Qwen 14B",
+   "kind": "dense",
+   "hf_model": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 11.89,
+       "ttft_p50_ms": 4374.1,
+       "itl_p50_ms": 48.73,
+       "itl_p99_ms": 59.67,
+       "e2e_p50_ms": 10838.4
+      },
+      "llama": {
+       "output_tok_s": 8.37,
+       "ttft_p50_ms": 8893.5,
+       "itl_p50_ms": 48.34,
+       "itl_p99_ms": 97.66,
+       "e2e_p50_ms": 15452.4
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.2,
+       "ttft_p50_ms": 16838.0,
+       "itl_p50_ms": 116.43,
+       "itl_p99_ms": 133.3,
+       "e2e_p50_ms": 31585.1
+      },
+      "llama": {
+       "output_tok_s": 9.48,
+       "ttft_p50_ms": 36832.8,
+       "itl_p50_ms": 123.14,
+       "itl_p99_ms": 767.57,
+       "e2e_p50_ms": 52622.3
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.66,
+      "llama": 14.06
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.42,
+       "ttft_p50_ms": 2722.8,
+       "itl_p50_ms": 39.89,
+       "itl_p99_ms": 42.64,
+       "e2e_p50_ms": 7788.1
+      },
+      "llama": {
+       "output_tok_s": 16.34,
+       "ttft_p50_ms": 2749.8,
+       "itl_p50_ms": 39.9,
+       "itl_p99_ms": 42.44,
+       "e2e_p50_ms": 7822.6
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 23.48,
+       "ttft_p50_ms": 6441.6,
+       "itl_p50_ms": 76.98,
+       "itl_p99_ms": 1619.4,
+       "e2e_p50_ms": 21051.7
+      },
+      "llama": {
+       "output_tok_s": 24.74,
+       "ttft_p50_ms": 11061.4,
+       "itl_p50_ms": 75.56,
+       "itl_p99_ms": 78.44,
+       "e2e_p50_ms": 20658.6
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.87,
+      "llama": 12.0
+     }
+    },
+    "sha256": "0b319bd0572f2730bfe11cc751defe82045fad5085b4e60591ac2cd2d9633181"
+   }
+  },
+  {
    "name": "deepseek-r1:7b",
    "family": "deepseek-r1",
    "tag": "7b",
@@ -1842,6 +2006,103 @@
      }
     },
     "sha256": "268390e07edd407ad93ea21a868b7ae995b5950e01cad0db9e1802ae5049d405"
+   }
+  },
+  {
+   "name": "falcon3:10b",
+   "family": "falcon3",
+   "tag": "10b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "Falcon3-10B-Instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Falcon3-10B-Instruct-GGUF/resolve/main/Falcon3-10B-Instruct-Q4_K_M.gguf",
+   "size_bytes": 6292000000,
+   "description": "Falcon3 10B Instruct",
+   "kind": "dense",
+   "hf_model": "tiiuae/Falcon3-10B-Instruct",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 17.98,
+       "ttft_p50_ms": 2994.1,
+       "itl_p50_ms": 32.19,
+       "itl_p99_ms": 40.07,
+       "e2e_p50_ms": 7092.1
+      },
+      "llama": {
+       "output_tok_s": 11.85,
+       "ttft_p50_ms": 6366.5,
+       "itl_p50_ms": 33.28,
+       "itl_p99_ms": 76.36,
+       "e2e_p50_ms": 10714.7
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 23.24,
+       "ttft_p50_ms": 12258.2,
+       "itl_p50_ms": 75.95,
+       "itl_p99_ms": 99.65,
+       "e2e_p50_ms": 21951.1
+      },
+      "llama": {
+       "output_tok_s": 14.37,
+       "ttft_p50_ms": 25169.8,
+       "itl_p50_ms": 78.7,
+       "itl_p99_ms": 119.39,
+       "e2e_p50_ms": 35515.7
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 7.01,
+      "llama": 11.65
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 22.75,
+       "ttft_p50_ms": 1970.9,
+       "itl_p50_ms": 28.75,
+       "itl_p99_ms": 29.83,
+       "e2e_p50_ms": 5618.3
+      },
+      "llama": {
+       "output_tok_s": 22.77,
+       "ttft_p50_ms": 1939.6,
+       "itl_p50_ms": 28.86,
+       "itl_p99_ms": 29.36,
+       "e2e_p50_ms": 5601.0
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 33.47,
+       "ttft_p50_ms": 4489.0,
+       "itl_p50_ms": 53.36,
+       "itl_p99_ms": 1132.54,
+       "e2e_p50_ms": 14805.7
+      },
+      "llama": {
+       "output_tok_s": 34.38,
+       "ttft_p50_ms": 7973.3,
+       "itl_p50_ms": 54.0,
+       "itl_p99_ms": 56.86,
+       "e2e_p50_ms": 14815.4
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 6.96,
+      "llama": 9.19
+     }
+    },
+    "sha256": "0a33327bd71e1788a8e9f17889824a17a65efd3f96a4b2a5e2bc6ff2f39b8241"
    }
   },
   {
@@ -2327,6 +2588,200 @@
      }
     },
     "sha256": "5eead6bb1817a6bad0a2634bfb4c4fded5a4b0f7a5952ce6b83134b2fbcd761c"
+   }
+  },
+  {
+   "name": "gemma3:12b",
+   "family": "gemma3",
+   "tag": "12b",
+   "arch": "gemma3",
+   "quant": "Q4_K_M",
+   "file": "gemma-3-12b-it-Q4_K_M.gguf",
+   "url": "https://huggingface.co/ggml-org/gemma-3-12b-it-GGUF/resolve/main/gemma-3-12b-it-Q4_K_M.gguf",
+   "size_bytes": 7301000000,
+   "description": "Gemma 3 12B Instruct",
+   "kind": "dense",
+   "hf_model": "google/gemma-3-12b-it",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 14.3,
+       "ttft_p50_ms": 3703.8,
+       "itl_p50_ms": 40.59,
+       "itl_p99_ms": 56.34,
+       "e2e_p50_ms": 8893.5
+      },
+      "llama": {
+       "output_tok_s": 9.25,
+       "ttft_p50_ms": 7950.8,
+       "itl_p50_ms": 43.36,
+       "itl_p99_ms": 123.67,
+       "e2e_p50_ms": 13916.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 18.28,
+       "ttft_p50_ms": 15123.1,
+       "itl_p50_ms": 100.44,
+       "itl_p99_ms": 138.27,
+       "e2e_p50_ms": 27701.7
+      },
+      "llama": {
+       "output_tok_s": 10.24,
+       "ttft_p50_ms": 33457.0,
+       "itl_p50_ms": 114.47,
+       "itl_p99_ms": 345.19,
+       "e2e_p50_ms": 49659.3
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 8.97,
+      "llama": 14.27
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 18.61,
+       "ttft_p50_ms": 2244.9,
+       "itl_p50_ms": 36.24,
+       "itl_p99_ms": 39.1,
+       "e2e_p50_ms": 6838.0
+      },
+      "llama": {
+       "output_tok_s": 18.39,
+       "ttft_p50_ms": 2370.7,
+       "itl_p50_ms": 36.22,
+       "itl_p99_ms": 37.59,
+       "e2e_p50_ms": 6974.7
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 26.92,
+       "ttft_p50_ms": 5424.2,
+       "itl_p50_ms": 69.74,
+       "itl_p99_ms": 1357.86,
+       "e2e_p50_ms": 18413.6
+      },
+      "llama": {
+       "output_tok_s": 28.19,
+       "ttft_p50_ms": 9260.8,
+       "itl_p50_ms": 68.16,
+       "itl_p99_ms": 71.15,
+       "e2e_p50_ms": 17900.8
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 13.05,
+      "llama": 11.29
+     }
+    },
+    "sha256": "7bb69bff3f48a7b642355d64a90e481182a7794707b3133890646b1efa778ff5"
+   }
+  },
+  {
+   "name": "gemma3:12b-base",
+   "family": "gemma3",
+   "tag": "12b-base",
+   "arch": "gemma3",
+   "quant": "Q4_K_M",
+   "file": "gemma-3-12b-pt.Q4_K_M.gguf",
+   "url": "https://huggingface.co/mradermacher/gemma-3-12b-pt-GGUF/resolve/main/gemma-3-12b-pt.Q4_K_M.gguf",
+   "size_bytes": 7301000000,
+   "description": "Gemma 3 12B base",
+   "kind": "dense",
+   "hf_model": "google/gemma-3-12b-pt",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 13.08,
+       "ttft_p50_ms": 3878.2,
+       "itl_p50_ms": 43.67,
+       "itl_p99_ms": 58.71,
+       "e2e_p50_ms": 9553.0
+      },
+      "llama": {
+       "output_tok_s": 9.28,
+       "ttft_p50_ms": 8070.1,
+       "itl_p50_ms": 42.96,
+       "itl_p99_ms": 124.13,
+       "e2e_p50_ms": 13998.3
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.73,
+       "ttft_p50_ms": 14762.2,
+       "itl_p50_ms": 112.63,
+       "itl_p99_ms": 183.64,
+       "e2e_p50_ms": 30557.2
+      },
+      "llama": {
+       "output_tok_s": 10.22,
+       "ttft_p50_ms": 33307.8,
+       "itl_p50_ms": 111.78,
+       "itl_p99_ms": 450.27,
+       "e2e_p50_ms": 47783.7
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 8.97,
+      "llama": 13.86
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 18.7,
+       "ttft_p50_ms": 2250.1,
+       "itl_p50_ms": 36.18,
+       "itl_p99_ms": 39.41,
+       "e2e_p50_ms": 6831.8
+      },
+      "llama": {
+       "output_tok_s": 18.58,
+       "ttft_p50_ms": 2281.7,
+       "itl_p50_ms": 36.18,
+       "itl_p99_ms": 37.66,
+       "e2e_p50_ms": 6873.2
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 27.25,
+       "ttft_p50_ms": 5365.5,
+       "itl_p50_ms": 69.67,
+       "itl_p99_ms": 1346.63,
+       "e2e_p50_ms": 18044.1
+      },
+      "llama": {
+       "output_tok_s": 28.05,
+       "ttft_p50_ms": 9292.2,
+       "itl_p50_ms": 68.71,
+       "itl_p99_ms": 71.69,
+       "e2e_p50_ms": 17997.9
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.5,
+      "llama": 12.27
+     }
+    },
+    "sha256": "217158121f6a046cdedb46f28e449582e6257587bb2fedfca3d550eb5e50cecd"
    }
   },
   {
@@ -4104,6 +4559,103 @@
    }
   },
   {
+   "name": "januscoder:14b",
+   "family": "januscoder",
+   "tag": "14b",
+   "arch": "qwen3",
+   "quant": "Q4_K_M",
+   "file": "JanusCoder-14B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/JanusCoder-14B-GGUF/resolve/main/JanusCoder-14B-Q4_K_M.gguf",
+   "size_bytes": 8998000000,
+   "description": "JanusCoder 14B",
+   "kind": "dense",
+   "hf_model": "internlm/JanusCoder-14B",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 13.0,
+       "ttft_p50_ms": 4105.8,
+       "itl_p50_ms": 44.98,
+       "itl_p99_ms": 55.17,
+       "e2e_p50_ms": 9839.9
+      },
+      "llama": {
+       "output_tok_s": 8.4,
+       "ttft_p50_ms": 8949.7,
+       "itl_p50_ms": 47.24,
+       "itl_p99_ms": 116.41,
+       "e2e_p50_ms": 15389.2
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.4,
+       "ttft_p50_ms": 16943.9,
+       "itl_p50_ms": 110.72,
+       "itl_p99_ms": 129.7,
+       "e2e_p50_ms": 31064.6
+      },
+      "llama": {
+       "output_tok_s": 9.64,
+       "ttft_p50_ms": 36437.3,
+       "itl_p50_ms": 120.02,
+       "itl_p99_ms": 401.0,
+       "e2e_p50_ms": 52553.0
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.57,
+      "llama": 14.44
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.58,
+       "ttft_p50_ms": 2708.4,
+       "itl_p50_ms": 39.33,
+       "itl_p99_ms": 41.38,
+       "e2e_p50_ms": 7699.0
+      },
+      "llama": {
+       "output_tok_s": 16.34,
+       "ttft_p50_ms": 2713.4,
+       "itl_p50_ms": 39.32,
+       "itl_p99_ms": 44.78,
+       "e2e_p50_ms": 7711.4
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 23.76,
+       "ttft_p50_ms": 6412.5,
+       "itl_p50_ms": 74.76,
+       "itl_p99_ms": 1614.5,
+       "e2e_p50_ms": 20824.2
+      },
+      "llama": {
+       "output_tok_s": 24.71,
+       "ttft_p50_ms": 11094.2,
+       "itl_p50_ms": 76.5,
+       "itl_p99_ms": 82.28,
+       "e2e_p50_ms": 20603.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.82,
+      "llama": 11.36
+     }
+    },
+    "sha256": "e96170d42caa55439bcadaa6fc25aad6c3d97fa7c222861c9dde460860b5d438"
+   }
+  },
+  {
    "name": "januscoder:8b",
    "family": "januscoder",
    "tag": "8b",
@@ -4198,6 +4750,73 @@
      }
     },
     "sha256": "d4941e120e7ad38328b340eefe05d89ee410c38874f4ee02b2fa18bad32ee11f"
+   }
+  },
+  {
+   "name": "llama2:13b",
+   "family": "llama2",
+   "tag": "13b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "Llama-2-13b-chat-hf.Q4_K_M.gguf",
+   "url": "https://huggingface.co/QuantFactory/Llama-2-13b-chat-hf-GGUF/resolve/main/Llama-2-13b-chat-hf.Q4_K_M.gguf",
+   "size_bytes": 7871000000,
+   "description": "Llama 2 13B chat",
+   "kind": "dense",
+   "hf_model": "meta-llama/Llama-2-13b-chat-hf",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 13.4,
+       "ttft_p50_ms": 3935.3,
+       "itl_p50_ms": 43.76,
+       "itl_p99_ms": 58.0,
+       "e2e_p50_ms": 9557.7
+      },
+      "llama": {
+       "output_tok_s": 7.89,
+       "ttft_p50_ms": 9009.7,
+       "itl_p50_ms": 45.14,
+       "itl_p99_ms": 359.6,
+       "e2e_p50_ms": 15658.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.75,
+       "ttft_p50_ms": 16003.4,
+       "itl_p50_ms": 113.21,
+       "itl_p99_ms": 142.62,
+       "e2e_p50_ms": 30542.7
+      },
+      "llama": {
+       "output_tok_s": 8.95,
+       "ttft_p50_ms": 38277.1,
+       "itl_p50_ms": 122.99,
+       "itl_p99_ms": 620.5,
+       "e2e_p50_ms": 55864.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.34,
+      "llama": 14.59
+     }
+    },
+    "gpu": {
+     "1": null,
+     "4": null,
+     "peak_rss_gb": {
+      "dynalm": 7.43,
+      "llama": 13.92
+     }
+    },
+    "sha256": "8b2d58ef76d0f2f2637be2cf2957747bbea8fa050e8747af6e6f145f59b5b801"
    }
   },
   {
@@ -5947,6 +6566,103 @@
    }
   },
   {
+   "name": "openreasoning-nemotron:14b",
+   "family": "openreasoning-nemotron",
+   "tag": "14b",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "OpenReasoning-Nemotron-14B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/lmstudio-community/OpenReasoning-Nemotron-14B-GGUF/resolve/main/OpenReasoning-Nemotron-14B-Q4_K_M.gguf",
+   "size_bytes": 8987000000,
+   "description": "OpenReasoning Nemotron 14B",
+   "kind": "dense",
+   "hf_model": "nvidia/OpenReasoning-Nemotron-14B",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.73,
+       "ttft_p50_ms": 4159.8,
+       "itl_p50_ms": 45.59,
+       "itl_p99_ms": 58.39,
+       "e2e_p50_ms": 9991.4
+      },
+      "llama": {
+       "output_tok_s": 8.43,
+       "ttft_p50_ms": 8835.0,
+       "itl_p50_ms": 48.04,
+       "itl_p99_ms": 100.68,
+       "e2e_p50_ms": 15124.3
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.5,
+       "ttft_p50_ms": 16708.7,
+       "itl_p50_ms": 112.28,
+       "itl_p99_ms": 132.07,
+       "e2e_p50_ms": 30835.3
+      },
+      "llama": {
+       "output_tok_s": 9.4,
+       "ttft_p50_ms": 36776.0,
+       "itl_p50_ms": 125.25,
+       "itl_p99_ms": 400.1,
+       "e2e_p50_ms": 53238.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.66,
+      "llama": 13.98
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.17,
+       "ttft_p50_ms": 2804.5,
+       "itl_p50_ms": 40.14,
+       "itl_p99_ms": 43.8,
+       "e2e_p50_ms": 7898.2
+      },
+      "llama": {
+       "output_tok_s": 16.47,
+       "ttft_p50_ms": 2687.9,
+       "itl_p50_ms": 39.92,
+       "itl_p99_ms": 42.84,
+       "e2e_p50_ms": 7767.3
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 23.25,
+       "ttft_p50_ms": 6467.3,
+       "itl_p50_ms": 77.24,
+       "itl_p99_ms": 1625.61,
+       "e2e_p50_ms": 21394.5
+      },
+      "llama": {
+       "output_tok_s": 24.95,
+       "ttft_p50_ms": 10940.6,
+       "itl_p50_ms": 74.66,
+       "itl_p99_ms": 78.38,
+       "e2e_p50_ms": 20413.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.37,
+      "llama": 11.83
+     }
+    },
+    "sha256": "30a5922a826d5595da279661a8368d7dee122a183f06a1ecf506b672e824b542"
+   }
+  },
+  {
    "name": "openthinker:7b",
    "family": "openthinker",
    "tag": "7b",
@@ -6235,6 +6951,200 @@
      }
     },
     "sha256": "e4165e3a71af97f1b4820da61079826d8752a2088e313af0c7d346796c38eff5"
+   }
+  },
+  {
+   "name": "phi3:14b",
+   "family": "phi3",
+   "tag": "14b",
+   "arch": "phi3",
+   "quant": "Q4_K_M",
+   "file": "Phi-3-medium-4k-instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Phi-3-medium-4k-instruct-GGUF/resolve/main/Phi-3-medium-4k-instruct-Q4_K_M.gguf",
+   "size_bytes": 8568000000,
+   "description": "Phi 3 medium 4k instruct",
+   "kind": "dense",
+   "hf_model": "microsoft/Phi-3-medium-4k-instruct",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 10.42,
+       "ttft_p50_ms": 4807.5,
+       "itl_p50_ms": 60.15,
+       "itl_p99_ms": 73.29,
+       "e2e_p50_ms": 12289.8
+      },
+      "llama": {
+       "output_tok_s": 8.4,
+       "ttft_p50_ms": 9101.5,
+       "itl_p50_ms": 45.72,
+       "itl_p99_ms": 81.33,
+       "e2e_p50_ms": 14957.7
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.04,
+       "ttft_p50_ms": 17191.4,
+       "itl_p50_ms": 113.55,
+       "itl_p99_ms": 133.54,
+       "e2e_p50_ms": 31074.1
+      },
+      "llama": {
+       "output_tok_s": 9.03,
+       "ttft_p50_ms": 39269.4,
+       "itl_p50_ms": 112.65,
+       "itl_p99_ms": 915.68,
+       "e2e_p50_ms": 54195.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.3,
+      "llama": 14.26
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 15.41,
+       "ttft_p50_ms": 3133.1,
+       "itl_p50_ms": 40.56,
+       "itl_p99_ms": 43.61,
+       "e2e_p50_ms": 8280.9
+      },
+      "llama": {
+       "output_tok_s": 16.01,
+       "ttft_p50_ms": 2846.6,
+       "itl_p50_ms": 40.56,
+       "itl_p99_ms": 41.26,
+       "e2e_p50_ms": 8000.8
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.9,
+       "ttft_p50_ms": 7210.4,
+       "itl_p50_ms": 76.26,
+       "itl_p99_ms": 1815.42,
+       "e2e_p50_ms": 22594.8
+      },
+      "llama": {
+       "output_tok_s": 24.71,
+       "ttft_p50_ms": 11423.8,
+       "itl_p50_ms": 72.75,
+       "itl_p99_ms": 74.97,
+       "e2e_p50_ms": 20661.0
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.71,
+      "llama": 11.76
+     }
+    },
+    "sha256": "6f05c97bc676dd1ec8d58e9a8795b4f5c809db771f6fc7bf48634c805face82c"
+   }
+  },
+  {
+   "name": "phi3:14b-128k",
+   "family": "phi3",
+   "tag": "14b-128k",
+   "arch": "phi3",
+   "quant": "Q4_K_M",
+   "file": "Phi-3-medium-128k-instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Phi-3-medium-128k-instruct-GGUF/resolve/main/Phi-3-medium-128k-instruct-Q4_K_M.gguf",
+   "size_bytes": 8568000000,
+   "description": "Phi 3 medium 128k instruct",
+   "kind": "dense",
+   "hf_model": "microsoft/Phi-3-medium-128k-instruct",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.63,
+       "ttft_p50_ms": 4262.5,
+       "itl_p50_ms": 45.84,
+       "itl_p99_ms": 57.38,
+       "e2e_p50_ms": 10169.6
+      },
+      "llama": {
+       "output_tok_s": 8.14,
+       "ttft_p50_ms": 9490.3,
+       "itl_p50_ms": 45.93,
+       "itl_p99_ms": 92.29,
+       "e2e_p50_ms": 15962.1
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.81,
+       "ttft_p50_ms": 13413.2,
+       "itl_p50_ms": 114.77,
+       "itl_p99_ms": 129.2,
+       "e2e_p50_ms": 32235.6
+      },
+      "llama": {
+       "output_tok_s": 9.35,
+       "ttft_p50_ms": 39334.1,
+       "itl_p50_ms": 113.41,
+       "itl_p99_ms": 163.9,
+       "e2e_p50_ms": 54148.7
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.29,
+      "llama": 14.27
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 15.44,
+       "ttft_p50_ms": 3126.9,
+       "itl_p50_ms": 40.55,
+       "itl_p99_ms": 42.63,
+       "e2e_p50_ms": 8274.4
+      },
+      "llama": {
+       "output_tok_s": 15.99,
+       "ttft_p50_ms": 2862.9,
+       "itl_p50_ms": 40.57,
+       "itl_p99_ms": 42.28,
+       "e2e_p50_ms": 8017.5
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.89,
+       "ttft_p50_ms": 7241.9,
+       "itl_p50_ms": 76.59,
+       "itl_p99_ms": 1815.74,
+       "e2e_p50_ms": 22598.7
+      },
+      "llama": {
+       "output_tok_s": 24.69,
+       "ttft_p50_ms": 11430.4,
+       "itl_p50_ms": 72.93,
+       "itl_p99_ms": 75.15,
+       "e2e_p50_ms": 20693.8
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.53,
+      "llama": 11.7
+     }
+    },
+    "sha256": "6adc92faaf06bca4f706f279a569402b727be5a02ec8600d52fac3dce23ae43d"
    }
   },
   {
@@ -6529,6 +7439,297 @@
    }
   },
   {
+   "name": "phi4-reasoning:14b",
+   "family": "phi4-reasoning",
+   "tag": "14b",
+   "arch": "phi3",
+   "quant": "Q4_K_M",
+   "file": "phi-4-reasoning-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/Phi-4-reasoning-GGUF/resolve/main/phi-4-reasoning-Q4_K_M.gguf",
+   "size_bytes": 9052000000,
+   "description": "Phi 4 reasoning",
+   "kind": "dense",
+   "hf_model": "microsoft/Phi-4-reasoning",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.26,
+       "ttft_p50_ms": 4390.1,
+       "itl_p50_ms": 47.74,
+       "itl_p99_ms": 60.04,
+       "e2e_p50_ms": 10437.6
+      },
+      "llama": {
+       "output_tok_s": 8.25,
+       "ttft_p50_ms": 9282.2,
+       "itl_p50_ms": 47.22,
+       "itl_p99_ms": 93.72,
+       "e2e_p50_ms": 15611.4
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.26,
+       "ttft_p50_ms": 14092.7,
+       "itl_p50_ms": 117.41,
+       "itl_p99_ms": 138.83,
+       "e2e_p50_ms": 33158.5
+      },
+      "llama": {
+       "output_tok_s": 9.27,
+       "ttft_p50_ms": 39904.1,
+       "itl_p50_ms": 114.67,
+       "itl_p99_ms": 154.45,
+       "e2e_p50_ms": 54663.4
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.76,
+      "llama": 13.83
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 15.09,
+       "ttft_p50_ms": 3140.4,
+       "itl_p50_ms": 41.73,
+       "itl_p99_ms": 47.23,
+       "e2e_p50_ms": 8442.9
+      },
+      "llama": {
+       "output_tok_s": 15.79,
+       "ttft_p50_ms": 2787.4,
+       "itl_p50_ms": 41.7,
+       "itl_p99_ms": 43.31,
+       "e2e_p50_ms": 8083.4
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.59,
+       "ttft_p50_ms": 7182.5,
+       "itl_p50_ms": 78.33,
+       "itl_p99_ms": 1811.61,
+       "e2e_p50_ms": 23011.0
+      },
+      "llama": {
+       "output_tok_s": 24.34,
+       "ttft_p50_ms": 11525.5,
+       "itl_p50_ms": 74.16,
+       "itl_p99_ms": 77.5,
+       "e2e_p50_ms": 20989.9
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.98,
+      "llama": 12.17
+     }
+    },
+    "sha256": "960d3870b218f91116c55bf81dc313e6cdbce31b1047bb2bc8bc7ea47899b032"
+   }
+  },
+  {
+   "name": "phi4-reasoning:14b-plus",
+   "family": "phi4-reasoning",
+   "tag": "14b-plus",
+   "arch": "phi3",
+   "quant": "Q4_K_M",
+   "file": "Phi-4-reasoning-plus-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/Phi-4-reasoning-plus-GGUF/resolve/main/Phi-4-reasoning-plus-Q4_K_M.gguf",
+   "size_bytes": 9052000000,
+   "description": "Phi 4 reasoning plus",
+   "kind": "dense",
+   "hf_model": "microsoft/Phi-4-reasoning-plus",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.48,
+       "ttft_p50_ms": 4271.5,
+       "itl_p50_ms": 46.85,
+       "itl_p99_ms": 60.09,
+       "e2e_p50_ms": 10253.1
+      },
+      "llama": {
+       "output_tok_s": 8.01,
+       "ttft_p50_ms": 9464.2,
+       "itl_p50_ms": 47.53,
+       "itl_p99_ms": 82.06,
+       "e2e_p50_ms": 15771.0
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.32,
+       "ttft_p50_ms": 14025.5,
+       "itl_p50_ms": 115.85,
+       "itl_p99_ms": 145.08,
+       "e2e_p50_ms": 32936.5
+      },
+      "llama": {
+       "output_tok_s": 9.07,
+       "ttft_p50_ms": 40235.8,
+       "itl_p50_ms": 112.01,
+       "itl_p99_ms": 311.64,
+       "e2e_p50_ms": 55688.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.76,
+      "llama": 14.5
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 15.14,
+       "ttft_p50_ms": 3138.2,
+       "itl_p50_ms": 41.72,
+       "itl_p99_ms": 44.19,
+       "e2e_p50_ms": 8446.0
+      },
+      "llama": {
+       "output_tok_s": 15.76,
+       "ttft_p50_ms": 2808.9,
+       "itl_p50_ms": 41.68,
+       "itl_p99_ms": 43.7,
+       "e2e_p50_ms": 8106.1
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.71,
+       "ttft_p50_ms": 7163.3,
+       "itl_p50_ms": 77.84,
+       "itl_p99_ms": 1806.35,
+       "e2e_p50_ms": 22888.3
+      },
+      "llama": {
+       "output_tok_s": 24.2,
+       "ttft_p50_ms": 11640.2,
+       "itl_p50_ms": 74.37,
+       "itl_p99_ms": 76.33,
+       "e2e_p50_ms": 21082.6
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.62,
+      "llama": 12.1
+     }
+    },
+    "sha256": "faf720745e20df40f52ee218be14c72b33070f7aacc508b3fbc61d47f32b4ffe"
+   }
+  },
+  {
+   "name": "phi4:14b",
+   "family": "phi4",
+   "tag": "14b",
+   "arch": "phi3",
+   "quant": "Q4_K_M",
+   "file": "phi-4-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/phi-4-GGUF/resolve/main/phi-4-Q4_K_M.gguf",
+   "size_bytes": 9052000000,
+   "description": "Phi 4",
+   "kind": "dense",
+   "hf_model": "microsoft/phi-4",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 11.69,
+       "ttft_p50_ms": 4520.1,
+       "itl_p50_ms": 49.31,
+       "itl_p99_ms": 59.5,
+       "e2e_p50_ms": 10856.7
+      },
+      "llama": {
+       "output_tok_s": 7.94,
+       "ttft_p50_ms": 9678.5,
+       "itl_p50_ms": 47.57,
+       "itl_p99_ms": 105.49,
+       "e2e_p50_ms": 16106.5
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.36,
+       "ttft_p50_ms": 17819.8,
+       "itl_p50_ms": 117.89,
+       "itl_p99_ms": 136.84,
+       "e2e_p50_ms": 33148.9
+      },
+      "llama": {
+       "output_tok_s": 9.27,
+       "ttft_p50_ms": 39818.7,
+       "itl_p50_ms": 114.24,
+       "itl_p99_ms": 180.75,
+       "e2e_p50_ms": 54447.0
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.76,
+      "llama": 14.65
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 15.05,
+       "ttft_p50_ms": 3172.4,
+       "itl_p50_ms": 41.85,
+       "itl_p99_ms": 43.27,
+       "e2e_p50_ms": 8481.2
+      },
+      "llama": {
+       "output_tok_s": 15.77,
+       "ttft_p50_ms": 2783.8,
+       "itl_p50_ms": 41.73,
+       "itl_p99_ms": 43.03,
+       "e2e_p50_ms": 8089.6
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.56,
+       "ttft_p50_ms": 7219.4,
+       "itl_p50_ms": 78.0,
+       "itl_p99_ms": 1816.91,
+       "e2e_p50_ms": 23176.3
+      },
+      "llama": {
+       "output_tok_s": 24.1,
+       "ttft_p50_ms": 11518.8,
+       "itl_p50_ms": 76.04,
+       "itl_p99_ms": 78.82,
+       "e2e_p50_ms": 21100.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.48,
+      "llama": 12.17
+     }
+    },
+    "sha256": "009aba717c09d4a35890c7d35eb59d54e1dba884c7c526e7197d9c13ab5911d9"
+   }
+  },
+  {
    "name": "qwen2.5-coder:0.5b",
    "family": "qwen2.5-coder",
    "tag": "0.5b",
@@ -6817,6 +8018,200 @@
      }
     },
     "sha256": "a9ccb6be802412e61e1acbee6287a23b11e56e94718560f910075c64b6194910"
+   }
+  },
+  {
+   "name": "qwen2.5-coder:14b",
+   "family": "qwen2.5-coder",
+   "tag": "14b",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+   "size_bytes": 8987000000,
+   "description": "Qwen2.5 Coder 14B Instruct",
+   "kind": "dense",
+   "hf_model": "Qwen/Qwen2.5-Coder-14B-Instruct",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.8,
+       "ttft_p50_ms": 4190.3,
+       "itl_p50_ms": 45.7,
+       "itl_p99_ms": 57.2,
+       "e2e_p50_ms": 10034.7
+      },
+      "llama": {
+       "output_tok_s": 7.52,
+       "ttft_p50_ms": 9837.8,
+       "itl_p50_ms": 56.84,
+       "itl_p99_ms": 80.51,
+       "e2e_p50_ms": 17035.5
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.94,
+       "ttft_p50_ms": 16923.3,
+       "itl_p50_ms": 112.93,
+       "itl_p99_ms": 161.58,
+       "e2e_p50_ms": 31517.9
+      },
+      "llama": {
+       "output_tok_s": 9.04,
+       "ttft_p50_ms": 39556.3,
+       "itl_p50_ms": 129.82,
+       "itl_p99_ms": 189.74,
+       "e2e_p50_ms": 56285.2
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.66,
+      "llama": 13.45
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 14.26,
+       "ttft_p50_ms": 3135.6,
+       "itl_p50_ms": 45.09,
+       "itl_p99_ms": 65.66,
+       "e2e_p50_ms": 8839.8
+      },
+      "llama": {
+       "output_tok_s": 16.42,
+       "ttft_p50_ms": 2724.1,
+       "itl_p50_ms": 39.81,
+       "itl_p99_ms": 41.24,
+       "e2e_p50_ms": 7782.3
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.8,
+       "ttft_p50_ms": 6838.2,
+       "itl_p50_ms": 83.58,
+       "itl_p99_ms": 1704.14,
+       "e2e_p50_ms": 22857.0
+      },
+      "llama": {
+       "output_tok_s": 24.72,
+       "ttft_p50_ms": 11103.3,
+       "itl_p50_ms": 75.52,
+       "itl_p99_ms": 79.16,
+       "e2e_p50_ms": 20699.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.12,
+      "llama": 11.93
+     }
+    },
+    "sha256": "2946d28c9e1bb2bcae6d42e8678863a31775df6f740315c7d7e6d6b6411f5937"
+   }
+  },
+  {
+   "name": "qwen2.5-coder:14b-base",
+   "family": "qwen2.5-coder",
+   "tag": "14b-base",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "Qwen2.5-Coder-14B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-GGUF/resolve/main/Qwen2.5-Coder-14B-Q4_K_M.gguf",
+   "size_bytes": 8987000000,
+   "description": "Qwen2.5 Coder 14B",
+   "kind": "dense",
+   "hf_model": "Qwen/Qwen2.5-Coder-14B",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.89,
+       "ttft_p50_ms": 4135.8,
+       "itl_p50_ms": 45.43,
+       "itl_p99_ms": 56.62,
+       "e2e_p50_ms": 9956.9
+      },
+      "llama": {
+       "output_tok_s": 8.13,
+       "ttft_p50_ms": 9205.4,
+       "itl_p50_ms": 48.34,
+       "itl_p99_ms": 148.06,
+       "e2e_p50_ms": 15508.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.45,
+       "ttft_p50_ms": 16669.7,
+       "itl_p50_ms": 111.97,
+       "itl_p99_ms": 134.7,
+       "e2e_p50_ms": 30787.7
+      },
+      "llama": {
+       "output_tok_s": 9.09,
+       "ttft_p50_ms": 38495.4,
+       "itl_p50_ms": 126.07,
+       "itl_p99_ms": 665.66,
+       "e2e_p50_ms": 55703.4
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.66,
+      "llama": 13.45
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 14.28,
+       "ttft_p50_ms": 3273.6,
+       "itl_p50_ms": 45.53,
+       "itl_p99_ms": 54.94,
+       "e2e_p50_ms": 8923.7
+      },
+      "llama": {
+       "output_tok_s": 16.39,
+       "ttft_p50_ms": 2731.9,
+       "itl_p50_ms": 39.86,
+       "itl_p99_ms": 42.73,
+       "e2e_p50_ms": 7800.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.73,
+       "ttft_p50_ms": 6960.3,
+       "itl_p50_ms": 83.29,
+       "itl_p99_ms": 1677.81,
+       "e2e_p50_ms": 22785.4
+      },
+      "llama": {
+       "output_tok_s": 24.75,
+       "ttft_p50_ms": 11050.7,
+       "itl_p50_ms": 75.51,
+       "itl_p99_ms": 79.15,
+       "e2e_p50_ms": 20674.0
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.56,
+      "llama": 11.97
+     }
+    },
+    "sha256": "3bc9fa96d21879886003e3b35b13f98109f45aa5911204d255ef76018cac7784"
    }
   },
   {
@@ -7884,6 +9279,200 @@
      }
     },
     "sha256": "1adf0b11065d8ad2e8123ea110d1ec956dab4ab038eab665614adba04b6c3370"
+   }
+  },
+  {
+   "name": "qwen2.5:14b",
+   "family": "qwen2.5",
+   "tag": "14b",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+   "size_bytes": 8987000000,
+   "description": "Qwen2.5 14B Instruct",
+   "kind": "dense",
+   "hf_model": "Qwen/Qwen2.5-14B-Instruct",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.81,
+       "ttft_p50_ms": 4151.1,
+       "itl_p50_ms": 45.67,
+       "itl_p99_ms": 57.98,
+       "e2e_p50_ms": 9987.6
+      },
+      "llama": {
+       "output_tok_s": 8.3,
+       "ttft_p50_ms": 9049.9,
+       "itl_p50_ms": 48.3,
+       "itl_p99_ms": 123.02,
+       "e2e_p50_ms": 15345.3
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.37,
+       "ttft_p50_ms": 16636.7,
+       "itl_p50_ms": 113.25,
+       "itl_p99_ms": 132.07,
+       "e2e_p50_ms": 31192.4
+      },
+      "llama": {
+       "output_tok_s": 9.35,
+       "ttft_p50_ms": 37393.5,
+       "itl_p50_ms": 125.56,
+       "itl_p99_ms": 354.19,
+       "e2e_p50_ms": 54283.8
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.66,
+      "llama": 13.73
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.36,
+       "ttft_p50_ms": 2712.1,
+       "itl_p50_ms": 40.06,
+       "itl_p99_ms": 44.75,
+       "e2e_p50_ms": 7824.3
+      },
+      "llama": {
+       "output_tok_s": 16.34,
+       "ttft_p50_ms": 2745.4,
+       "itl_p50_ms": 40.03,
+       "itl_p99_ms": 42.18,
+       "e2e_p50_ms": 7834.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 23.24,
+       "ttft_p50_ms": 6470.3,
+       "itl_p50_ms": 77.24,
+       "itl_p99_ms": 1625.54,
+       "e2e_p50_ms": 21297.2
+      },
+      "llama": {
+       "output_tok_s": 24.9,
+       "ttft_p50_ms": 11001.6,
+       "itl_p50_ms": 74.84,
+       "itl_p99_ms": 77.67,
+       "e2e_p50_ms": 20504.4
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.9,
+      "llama": 11.79
+     }
+    },
+    "sha256": "e47ad95dad6ff848b431053b375adb5d39321290ea2c638682577dafca87c008"
+   }
+  },
+  {
+   "name": "qwen2.5:14b-1m",
+   "family": "qwen2.5",
+   "tag": "14b-1m",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "Qwen2.5-14B-Instruct-1M-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-1M-GGUF/resolve/main/Qwen2.5-14B-Instruct-1M-Q4_K_M.gguf",
+   "size_bytes": 8987000000,
+   "description": "Qwen2.5 14B Instruct 1M",
+   "kind": "dense",
+   "hf_model": "Qwen/Qwen2.5-14B-Instruct-1M",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 11.03,
+       "ttft_p50_ms": 4493.6,
+       "itl_p50_ms": 56.41,
+       "itl_p99_ms": 65.47,
+       "e2e_p50_ms": 11648.6
+      },
+      "llama": {
+       "output_tok_s": 8.21,
+       "ttft_p50_ms": 9114.4,
+       "itl_p50_ms": 48.96,
+       "itl_p99_ms": 101.34,
+       "e2e_p50_ms": 16091.5
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.96,
+       "ttft_p50_ms": 13556.3,
+       "itl_p50_ms": 111.55,
+       "itl_p99_ms": 142.68,
+       "e2e_p50_ms": 31645.1
+      },
+      "llama": {
+       "output_tok_s": 9.52,
+       "ttft_p50_ms": 37388.2,
+       "itl_p50_ms": 124.51,
+       "itl_p99_ms": 216.76,
+       "e2e_p50_ms": 53623.6
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.67,
+      "llama": 14.55
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.18,
+       "ttft_p50_ms": 2803.9,
+       "itl_p50_ms": 40.16,
+       "itl_p99_ms": 42.26,
+       "e2e_p50_ms": 7900.6
+      },
+      "llama": {
+       "output_tok_s": 16.52,
+       "ttft_p50_ms": 2678.0,
+       "itl_p50_ms": 39.9,
+       "itl_p99_ms": 41.14,
+       "e2e_p50_ms": 7750.0
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 23.21,
+       "ttft_p50_ms": 6471.3,
+       "itl_p50_ms": 77.36,
+       "itl_p99_ms": 1626.18,
+       "e2e_p50_ms": 21410.9
+      },
+      "llama": {
+       "output_tok_s": 24.85,
+       "ttft_p50_ms": 10956.2,
+       "itl_p50_ms": 74.88,
+       "itl_p99_ms": 78.24,
+       "e2e_p50_ms": 20483.4
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.19,
+      "llama": 11.77
+     }
+    },
+    "sha256": "a1a0fa3e2c3f9d63f9202af9172cffbc0b519801dff740fffd39f6a063a731ef"
    }
   },
   {
@@ -9176,6 +10765,73 @@
    }
   },
   {
+   "name": "qwen:14b",
+   "family": "qwen",
+   "tag": "14b",
+   "arch": "qwen2",
+   "quant": "Q4_K_M",
+   "file": "Qwen1.5-14B-Chat.i1-Q4_K_M.gguf",
+   "url": "https://huggingface.co/mradermacher/Qwen1.5-14B-Chat-i1-GGUF/resolve/main/Qwen1.5-14B-Chat.i1-Q4_K_M.gguf",
+   "size_bytes": 9191000000,
+   "description": "Qwen1.5 14B chat",
+   "kind": "dense",
+   "hf_model": "Qwen/Qwen1.5-14B-Chat",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.24,
+       "ttft_p50_ms": 4087.0,
+       "itl_p50_ms": 49.64,
+       "itl_p99_ms": 65.25,
+       "e2e_p50_ms": 10435.2
+      },
+      "llama": {
+       "output_tok_s": 8.11,
+       "ttft_p50_ms": 8634.9,
+       "itl_p50_ms": 51.93,
+       "itl_p99_ms": 98.37,
+       "e2e_p50_ms": 16068.5
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 15.21,
+       "ttft_p50_ms": 13291.2,
+       "itl_p50_ms": 126.81,
+       "itl_p99_ms": 144.38,
+       "e2e_p50_ms": 33319.7
+      },
+      "llama": {
+       "output_tok_s": 9.48,
+       "ttft_p50_ms": 34363.6,
+       "itl_p50_ms": 142.12,
+       "itl_p99_ms": 477.6,
+       "e2e_p50_ms": 53776.4
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 12.58,
+      "llama": 15.18
+     }
+    },
+    "gpu": {
+     "1": null,
+     "4": null,
+     "peak_rss_gb": {
+      "dynalm": 8.68,
+      "llama": 10.47
+     }
+    },
+    "sha256": "78e8933a4b27e9cf0d1258e8ad5b2120454bd2cd5890e20e314140ebf079e3b6"
+   }
+  },
+  {
    "name": "qwen:7b",
    "family": "qwen",
    "tag": "7b",
@@ -10160,6 +11816,103 @@
    }
   },
   {
+   "name": "solar:10.7b",
+   "family": "solar",
+   "tag": "10.7b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "SOLAR-10.7B-Instruct-v1.0.Q4_K_M.gguf",
+   "url": "https://huggingface.co/QuantFactory/SOLAR-10.7B-Instruct-v1.0-GGUF/resolve/main/SOLAR-10.7B-Instruct-v1.0.Q4_K_M.gguf",
+   "size_bytes": 6464000000,
+   "description": "SOLAR 10.7B Instruct",
+   "kind": "dense",
+   "hf_model": "upstage/SOLAR-10.7B-Instruct-v1.0",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.96,
+       "ttft_p50_ms": 3247.6,
+       "itl_p50_ms": 33.5,
+       "itl_p99_ms": 48.03,
+       "e2e_p50_ms": 7561.8
+      },
+      "llama": {
+       "output_tok_s": 11.05,
+       "ttft_p50_ms": 6856.7,
+       "itl_p50_ms": 37.11,
+       "itl_p99_ms": 43.93,
+       "e2e_p50_ms": 11611.7
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 21.78,
+       "ttft_p50_ms": 12988.4,
+       "itl_p50_ms": 80.12,
+       "itl_p99_ms": 121.25,
+       "e2e_p50_ms": 23246.6
+      },
+      "llama": {
+       "output_tok_s": 12.29,
+       "ttft_p50_ms": 28868.3,
+       "itl_p50_ms": 99.04,
+       "itl_p99_ms": 180.61,
+       "e2e_p50_ms": 41608.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 7.25,
+      "llama": 12.01
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 21.06,
+       "ttft_p50_ms": 2181.1,
+       "itl_p50_ms": 30.52,
+       "itl_p99_ms": 32.19,
+       "e2e_p50_ms": 6047.2
+      },
+      "llama": {
+       "output_tok_s": 21.18,
+       "ttft_p50_ms": 2150.3,
+       "itl_p50_ms": 30.54,
+       "itl_p99_ms": 32.08,
+       "e2e_p50_ms": 6028.7
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 29.97,
+       "ttft_p50_ms": 5137.5,
+       "itl_p50_ms": 58.02,
+       "itl_p99_ms": 1287.31,
+       "e2e_p50_ms": 16623.2
+      },
+      "llama": {
+       "output_tok_s": 32.18,
+       "ttft_p50_ms": 8712.8,
+       "itl_p50_ms": 56.42,
+       "itl_p99_ms": 57.73,
+       "e2e_p50_ms": 15877.0
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.24,
+      "llama": 9.95
+     }
+    },
+    "sha256": "4b895d96627b20f166e260c001c00c328f9a0743e7479b098173296cd6768d73"
+   }
+  },
+  {
    "name": "starling-lm:7b",
    "family": "starling-lm",
    "tag": "7b",
@@ -10642,6 +12395,170 @@
      }
     },
     "sha256": "6a7c19f4e4ec545a3f7c10a67e169b85e16f947b3e5fc67ffd0710b2e78319bc"
+   }
+  },
+  {
+   "name": "virtuoso-lite:10b",
+   "family": "virtuoso-lite",
+   "tag": "10b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "Virtuoso-Lite-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Virtuoso-Lite-GGUF/resolve/main/Virtuoso-Lite-Q4_K_M.gguf",
+   "size_bytes": 6292000000,
+   "description": "Virtuoso Lite 10B",
+   "kind": "dense",
+   "hf_model": "arcee-ai/Virtuoso-Lite",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.79,
+       "ttft_p50_ms": 3206.9,
+       "itl_p50_ms": 34.56,
+       "itl_p99_ms": 42.36,
+       "e2e_p50_ms": 7633.9
+      },
+      "llama": {
+       "output_tok_s": 12.23,
+       "ttft_p50_ms": 6164.7,
+       "itl_p50_ms": 33.03,
+       "itl_p99_ms": 46.64,
+       "e2e_p50_ms": 10493.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 22.55,
+       "ttft_p50_ms": 12558.3,
+       "itl_p50_ms": 75.73,
+       "itl_p99_ms": 100.08,
+       "e2e_p50_ms": 22404.1
+      },
+      "llama": {
+       "output_tok_s": 13.98,
+       "ttft_p50_ms": 25588.6,
+       "itl_p50_ms": 83.99,
+       "itl_p99_ms": 231.48,
+       "e2e_p50_ms": 36524.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 7.01,
+      "llama": 11.87
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 22.57,
+       "ttft_p50_ms": 2018.0,
+       "itl_p50_ms": 28.81,
+       "itl_p99_ms": 30.03,
+       "e2e_p50_ms": 5673.9
+      },
+      "llama": {
+       "output_tok_s": 22.96,
+       "ttft_p50_ms": 1920.7,
+       "itl_p50_ms": 28.78,
+       "itl_p99_ms": 29.79,
+       "e2e_p50_ms": 5576.2
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 32.42,
+       "ttft_p50_ms": 4682.8,
+       "itl_p50_ms": 54.6,
+       "itl_p99_ms": 1180.5,
+       "e2e_p50_ms": 15346.8
+      },
+      "llama": {
+       "output_tok_s": 35.69,
+       "ttft_p50_ms": 7482.7,
+       "itl_p50_ms": 52.58,
+       "itl_p99_ms": 54.87,
+       "e2e_p50_ms": 14137.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 8.61,
+      "llama": 9.25
+     }
+    },
+    "sha256": "1d21bef8467a11a1e473d397128b05fb87b7e824606cdaea061e550cb219fee2"
+   }
+  },
+  {
+   "name": "wizardlm:13b",
+   "family": "wizardlm",
+   "tag": "13b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "WizardLM-13B-V1.2.i1-Q4_K_M.gguf",
+   "url": "https://huggingface.co/mradermacher/WizardLM-13B-V1.2-i1-GGUF/resolve/main/WizardLM-13B-V1.2.i1-Q4_K_M.gguf",
+   "size_bytes": 7871000000,
+   "description": "WizardLM 13B v1.2",
+   "kind": "dense",
+   "hf_model": "WizardLMTeam/WizardLM-13B-V1.2",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 13.11,
+       "ttft_p50_ms": 3981.2,
+       "itl_p50_ms": 45.19,
+       "itl_p99_ms": 56.01,
+       "e2e_p50_ms": 9750.4
+      },
+      "llama": {
+       "output_tok_s": 7.84,
+       "ttft_p50_ms": 9372.1,
+       "itl_p50_ms": 45.02,
+       "itl_p99_ms": 474.91,
+       "e2e_p50_ms": 16766.2
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.45,
+       "ttft_p50_ms": 16281.1,
+       "itl_p50_ms": 114.23,
+       "itl_p99_ms": 147.98,
+       "e2e_p50_ms": 31032.1
+      },
+      "llama": {
+       "output_tok_s": 9.04,
+       "ttft_p50_ms": 38776.0,
+       "itl_p50_ms": 122.93,
+       "itl_p99_ms": 326.66,
+       "e2e_p50_ms": 55979.8
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 11.34,
+      "llama": 14.14
+     }
+    },
+    "gpu": {
+     "1": null,
+     "4": null,
+     "peak_rss_gb": {
+      "dynalm": 7.42,
+      "llama": 11.19
+     }
+    },
+    "sha256": "d48ffcb6e8deb0fca15d6ebf95414806b0450ab76780380e99888938f9330796"
    }
   },
   {

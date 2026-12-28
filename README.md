@@ -240,6 +240,9 @@ Above 1× means DynaLM is faster.
   (medians: 1.43× with 1 user, 1.64× with 4 users). First token 2.05× sooner, gap between tokens
   1.07× (1 user) and 1.20× (4 users), 1.93× less memory
   ([docs/perf/cpu-model-sweep-2026-12.md](docs/perf/cpu-model-sweep-2026-12.md)).
+- **21 models from 10B to 14B** (6–16 GB files) at least 1.2× faster per request than llama.cpp
+  on the CPU (medians: 1.53× with 1 user, 1.71× with 4 users), first token 2.14× sooner,
+  1.49× less memory ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)).
 - **Across 19 model shapes** (architecture, size and quantization): first token on a 2,048-token
   prompt 1.9× faster, 4 users 1.5× faster, one user 1.2× faster, with 2.5× less memory
   ([docs/perf/cpu-model-sweep.md](docs/perf/cpu-model-sweep.md)).

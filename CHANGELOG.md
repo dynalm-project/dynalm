@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- 21 model names from 10B to 14B (116 → 137 names), for example `dynalm pull qwen2.5-coder:14b`,
+  `phi4:14b`, `gemma3:12b` and `llama2:13b`. Each downloads the exact file measured in the 6–16 GB
+  CPU sweep ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)):
+  at least 1.2× llama.cpp per request with 1 and 4 users on an Apple M4 Pro CPU.
 - `bert` (`bge`) architecture support on CPU for `/v1/embeddings`: learned
   `position_embd.weight`, no RoPE, plain GELU MLP with biases, separate Q/K/V with biases,
   default CLS pooling, and `[CLS]` / `seperator_token_id` / `[SEP]` tokenizer fallback.
