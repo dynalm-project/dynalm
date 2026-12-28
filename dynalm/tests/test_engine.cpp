@@ -1583,6 +1583,38 @@ void test_deepseek_pretokenizers() {
   CHECK(split(seed, "12") == (V{"1", "2"}));
   CHECK(split(tek, "I'm XMLHttp") == (V{"I", "'m", " XMLHttp"}));    // no contraction suffix
   CHECK(split(tek, "a123") == (V{"a", "1", "2", "3"}));
+  // qwen35 / qwen4 (llama.cpp's QWEN35 regex): as qwen2, with marks joining letters.
+  const auto q35 = PreTokenizer::kQwen35;
+  CHECK(*pretokenizer_from_name("qwen35") == q35 && *pretokenizer_from_name("qwen4") == q35);
+  CHECK(split(q35, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(q35, "x123") == (V{"x", "1", "2", "3"}));
+  CHECK(split(q35, "I'm here") == (V{"I", "'m", " here"}));
+  CHECK(split(q35, "x.\n\ny") == (V{"x", ".\n\n", "y"}));
+  CHECK(split(q35, "cafe\xCC\x81 ok") == (V{"cafe\xCC\x81", " ok"}));                  // e + U+0301 stays one word
+  CHECK(split(PreTokenizer::kQwen2, "cafe\xCC\x81 ok") == (V{"cafe", "\xCC\x81", " ok"}));
+  CHECK(split(q35, " \xCC\x81x") == (V{" \xCC\x81x"}));                                // prefix, then a mark
+  CHECK(split(q35, "(\xCC\x81") == (V{"(\xCC\x81"}));
+  CHECK(split(q35, "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87 a") ==
+        (V{"\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87", " a"}));  // Devanagari with vowel signs
+  CHECK(split(q35, "a  \n b") == (V{"a", "  \n", " b"}));
+  // qwen4's BPE (llama.cpp ignore_merges): a word that is a token whole is that
+  // token, even when the merges would not build it; qwen35 merges as usual.
+  for (const char* pre : {"qwen35", "qwen4"}) {
+    TokenizerData d;
+    d.pre = pre;
+    d.tokens = test::byte_tokens();
+    d.tokens.push_back("ab");
+    d.tokens.push_back("abc");
+    d.merges = {"a b"};
+    auto tk = Tokenizer::create(std::move(d));
+    CHECK(tk.ok());
+    const std::vector<TokenId> ids = (*tk)->encode("abc", false, false);
+    if (std::string_view(pre) == "qwen4") {
+      CHECK(ids == std::vector<TokenId>({257}));
+    } else {
+      CHECK(ids == std::vector<TokenId>({256, 'c'}));
+    }
+  }
 }
 
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3

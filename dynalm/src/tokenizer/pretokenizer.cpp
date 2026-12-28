@@ -101,6 +101,31 @@ size_t match_llama3(const Cps& s, size_t i, size_t n, size_t max_digits, bool cr
   return match_trailing_ws(s, i, n);
 }
 
+// Qwen3.5 / Qwen4: as kQwen2 with marks joining letters:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|
+//  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+size_t match_qwen35(const Cps& s, size_t i, size_t n) {
+  const auto letter_or_mark = [](uint32_t x) { return is_letter(x) || unicode::is_mark(x); };
+  const auto other = [](uint32_t x) { return is_other(x) && !unicode::is_mark(x); };
+  const uint32_t c = s.cp[i];
+  if (size_t m = match_contraction(s, i, n, true)) return m;
+  // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+  if (letter_or_mark(c)) return run_end(s, i, n, letter_or_mark) - i;
+  if (!is_crlf(c) && !is_number(c) && i + 1 < n && letter_or_mark(s.cp[i + 1])) {
+    return run_end(s, i + 1, n, letter_or_mark) - i;
+  }
+  if (is_number(c)) return 1;
+  // ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+  const size_t k = (c == ' ' && i + 1 < n) ? i + 1 : i;
+  if (other(s.cp[k])) return run_end(s, run_end(s, k, n, other), n, is_crlf) - i;
+  // \s*[\r\n]+ : whitespace up to and including the last newline of the run.
+  const size_t e = run_end(s, i, n, is_whitespace);
+  for (size_t m = e; m > i; --m) {
+    if (is_crlf(s.cp[m - 1])) return m - i;
+  }
+  return match_trailing_ws(s, i, n);
+}
+
 // GPT-4o alternatives 1-2 from k (after the optional prefix): the end of
 // U*W+ (U* backs off until a W can start), else of U+W*, plus a contraction
 // (none for tekken); 0 when neither matches.
@@ -364,6 +389,9 @@ Result<PreTokenizer> pretokenizer_from_name(std::string_view name) {
   if (name == "deepseek-coder") return PreTokenizer::kDeepSeekCoder;
   if (name == "seed-coder") return PreTokenizer::kSeedCoder;
   if (name == "tekken") return PreTokenizer::kTekken;
+  // qwen4 is qwen35's split; its BPE also takes a word that is a token whole
+  // (llama.cpp's ignore_merges, set by the tokenizer for this id).
+  if (name == "qwen35" || name == "qwen4") return PreTokenizer::kQwen35;
   return Unsupported("pre-tokenizer '" + std::string(name) + "' is not supported yet");
 }
 
@@ -392,6 +420,9 @@ void pretokenize(PreTokenizer kind, std::string_view text, std::vector<std::stri
       break;
     case PreTokenizer::kTekken:
       split(s, text, 0, n, [&](size_t i, size_t e) { return match_gpt4o(s, i, e, false, 1); }, out);
+      break;
+    case PreTokenizer::kQwen35:
+      split(s, text, 0, n, [&](size_t i, size_t e) { return match_qwen35(s, i, e); }, out);
       break;
     case PreTokenizer::kDeepSeekCoder:
     case PreTokenizer::kDeepSeekLlm:
