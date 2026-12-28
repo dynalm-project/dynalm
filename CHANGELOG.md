@@ -12,6 +12,12 @@
   fused QKV, NEOX RoPE, and SwiGLU FFN. Verified against `llama.cpp` b13633 on
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
+### Fixed
+- GGUF files that omit `attention.key_length` although the head size is not
+  hidden / heads (early Mistral-Nemo-Instruct-2407 conversions: 5120 wide, 32 heads of 128) now
+  load: the head size comes from `blk.0.attn_q`, and `rope.dimension_count` is capped at the head
+  size. They failed with "weight attn_q (layer 0) has shape [4096, 5120], expected [5120, 5120]".
+
 ## [0.7.1] - 2026-12-23
 
 111 models now install by name, each measured against llama.cpp on the CPU; embedding models
