@@ -1228,6 +1228,146 @@ void test_qwen3next(const std::filesystem::path& dir) {
   }
 }
 
+// qwen4exp (hyper-connections + the qwen4exp DeltaNet + gated attention +
+// MoE), stage 1 (no PLE, dense attention): the loader reads the metadata,
+// skips the multi-token prediction layer and caps the context; the logits of
+// the tiny model (f32 weights) match tools/ref_qwen4exp.py, an independent
+// NumPy port of llama.cpp's qwen4exp graph, and so do 8 greedy tokens;
+// chunked prefill == one pass; the separate projections == the merged ones;
+// a model with PLE is refused; through the engine (Q8_0): the text is
+// deterministic, chunked == one pass, merged == split; graph devices refuse it.
+void test_qwen4exp(const std::filesystem::path& dir) {
+  auto write = [&](const char* name, bool split, bool f32, bool ple) {
+    test::TinyQwen4ExpSpec spec;
+    spec.split = split;
+    spec.f32_weights = f32;
+    spec.ple = ple;
+    const std::string path = (dir / name).string();
+    CHECK(test::write_file(path, test::tiny_qwen4exp_gguf(spec)));
+    return path;
+  };
+  const std::string f32 = write("tiny-q4x-f32.gguf", false, true, false),
+                    f32_split = write("tiny-q4x-f32-split.gguf", true, true, false),
+                    q8 = write("tiny-q4x.gguf", false, false, false), q8_split = write("tiny-q4x-split.gguf", true, false, false),
+                    ple = write("tiny-q4x-ple.gguf", false, false, true);
+
+  auto model = load_model(f32);
+  if (!model.ok()) std::fprintf(stderr, "qwen4exp: %s\n", model.status().to_string().c_str());
+  CHECK(model.ok());
+  const ModelConfig& c = (*model)->config;
+  CHECK(c.num_layers == 4 && c.nextn_layers == 1 && c.hyper.streams == 4 && c.hyper.low_rank == 32);
+  CHECK(c.delta_net.tiled_heads && c.delta_net.ba_concat && c.delta_net.gate_sigmoid);
+  CHECK(c.delta_net.recurrent == std::vector<bool>({true, true, true, false}) && c.kv_layers() == 1);
+  CHECK(c.context_length == 2048 && !c.ple.enabled() && c.rope.dim == 8 && c.rope.style == RopeStyle::kHalfSplit);
+  const auto& unmapped = (*model)->unmapped_tensors;
+  auto has = [&](const char* n) { return std::find(unmapped.begin(), unmapped.end(), n) != unmapped.end(); };
+  CHECK(has("blk.4.attn_q.weight") && has("blk.4.nextn.eh_proj.weight") && has("blk.3.indexer.q_proj.weight"));
+
+  // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-f32.gguf
+  //   --tokens 72 101 108 108 111 32 119 111 114 108 100 --steps 8
+  const std::vector<TokenId> prompt = {72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100};
+  const std::vector<TokenId> want_greedy = {130, 192, 16, 200, 239, 143, 156, 142};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {130, 1.545880f}, {110, 1.025684f}, {58, 1.006834f},  {96, 0.997902f},  {101, 0.988961f}, {183, 0.929310f},
+      {32, 0.887202f},  {57, 0.864877f},  {65, 0.843946f},  {222, 0.833154f}, {219, 0.746288f}, {15, 0.730674f},
+      {188, 0.724004f}, {106, 0.723763f}, {119, 0.715624f}, {5, 0.708679f},   {177, 0.674125f}, {74, 0.671465f},
+      {3, 0.669309f},   {200, 0.667868f}, {226, 0.660409f}, {27, 0.656199f},  {46, 0.649491f},  {252, 0.644509f},
+      {208, 0.639905f}, {72, 0.622544f},  {185, 0.620195f}, {103, 0.608295f}, {156, 0.604657f}, {14, 0.573545f},
+      {34, 0.546687f},  {187, 0.511543f}};
+  const double want_sum = 1.712908, want_sumsq = 55.683421;
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  // Prefill in chunks of `chunk` tokens, then 8 greedy steps; the logits after the prompt.
+  auto run = [&](const std::string& path, size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto mdl = load_model(path);
+    CHECK(mdl.ok());
+    const ModelConfig& mc = (*mdl)->config;
+    auto t = Transformer::create(mc, (*mdl)->weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 64), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;  // 19 positions: 2 blocks of 16
+    for (int i = 0; i < 2; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = static_cast<int32_t>(i);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, n), std::span(pos).subspan(b, n), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked, split_logits;
+  std::vector<TokenId> greedy_one, greedy_chunked, greedy_split;
+  run(f32, prompt.size(), one, greedy_one);
+  run(f32, 3, chunked, greedy_chunked);
+  run(f32_split, prompt.size(), split_logits, greedy_split);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 1e-3 || std::fabs(sum - want_sum) > 5e-3 || std::fabs(sumsq - want_sumsq) > 5e-3 * want_sumsq) {
+    std::fprintf(stderr, "qwen4exp vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f)\n", worst,
+                 sum, want_sum, sumsq, want_sumsq);
+  }
+  CHECK(worst <= 1e-3);
+  CHECK(std::fabs(sum - want_sum) <= 5e-3 && std::fabs(sumsq - want_sumsq) <= 5e-3 * want_sumsq);
+  CHECK(greedy_one == want_greedy && greedy_chunked == want_greedy && greedy_split == want_greedy);
+  for (size_t i = 0; i < one.size(); ++i) {
+    CHECK(std::fabs(one[i] - chunked[i]) <= 1e-4f && std::fabs(one[i] - split_logits[i]) <= 1e-4f);
+  }
+
+  auto bad = load_model(ple);
+  CHECK(!bad.ok() && bad.status().code() == StatusCode::kUnsupported &&
+        bad.status().message().find("PLE") != std::string::npos);
+
+  auto open = [&](const std::string& path, DeviceKind d, int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = d;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(q8, DeviceKind::kCpu, 0), b = open(q8_split, DeviceKind::kCpu, 0), small = open(q8, DeviceKind::kCpu, 16);
+  for (auto* e : {&a, &b, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "qwen4exp: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), y = gen(**b, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && x.text == y.text);
+    CHECK(z.text == x.text);
+    CHECK(again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "qwen4exp");
+  if (ggml_cpu_usable()) {
+    auto g = open(q8, DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -2347,6 +2487,9 @@ int main() {
     std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
+    test_qwen4exp(dir);
+    std::printf("  qwen4exp (stage 1): logits == NumPy reference, MTP layer skipped, merged == split weights, "
+                "chunked == one pass, PLE refused\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);
