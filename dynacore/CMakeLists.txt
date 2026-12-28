@@ -143,6 +143,13 @@ if(ENABLE_BENCHMARKS)
   # Native quantized matmul kernels (qmm) of every compiled tier vs the reference.
   add_executable(test_qmm tests/test_qmm.cpp)
   target_link_libraries(test_qmm PRIVATE dynacore)
+  # MXFP4 dequantization and dot products against ggml's own code.
+  add_executable(test_mxfp4 tests/test_mxfp4.cpp)
+  target_link_libraries(test_mxfp4 PRIVATE dynacore)
+  if(DYNALM_WITH_GGML)
+    target_link_libraries(test_mxfp4 PRIVATE ggml-cpu ggml-base)
+    target_compile_definitions(test_mxfp4 PRIVATE DYNACORE_TEST_HAS_GGML=1)
+  endif()
   # CpuDevice attention: the SME prompt-chunk path vs the per-row path.
   add_executable(test_cpu_attention tests/test_cpu_attention.cpp)
   target_link_libraries(test_cpu_attention PRIVATE dynacore)

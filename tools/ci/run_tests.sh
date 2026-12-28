@@ -22,6 +22,7 @@ TESTS=(
   dynacore/test_packed_8rows
   dynacore/test_int_kernels
   dynacore/test_qmm
+  dynacore/test_mxfp4
   dynacore/test_cpu_attention
   dynacore/test_thread_pool
   dynacore/test_ggml_device

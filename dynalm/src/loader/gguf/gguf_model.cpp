@@ -492,6 +492,7 @@ std::string_view file_type_name(uint32_t ft) {
     case 32: return "BF16";
     case 36: return "TQ1_0";
     case 37: return "TQ2_0";
+    case 38: return "MXFP4_MOE";
     default: return "unknown";
   }
 }

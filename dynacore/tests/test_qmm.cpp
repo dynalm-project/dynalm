@@ -70,6 +70,8 @@ std::vector<uint8_t> random_rows(DType t, int64_t n, int64_t k) {
         const uint16_t h = fp32_to_fp16(sd(g_rng));
         std::memcpy(w.data() + r * rb + b * bb + off, &h, 2);
       }
+      // MXFP4's E8M0 scale byte: 2^-10 .. 2^-2 (random bytes reach 2^127).
+      if (t == DType::kMXFP4) w[static_cast<size_t>(r * rb + b * bb)] = static_cast<uint8_t>(118 + g_rng() % 9);
     }
   }
   return w;
@@ -400,7 +402,7 @@ void check_sme_gemm(const qmm::SmeGemm& g, int64_t m, int64_t n, int64_t k) {
 
 int main() {
   const DType formats[] = {DType::kQ8_0, DType::kQ4_0, DType::kQ4_1, DType::kQ5_0, DType::kQ5_1, DType::kIQ4_NL,
-                           DType::kQ3_K, DType::kQ4_K, DType::kQ5_K, DType::kQ6_K, DType::kIQ4_XS};
+                           DType::kMXFP4, DType::kQ3_K, DType::kQ4_K, DType::kQ5_K, DType::kQ6_K, DType::kIQ4_XS};
   for (DType t : formats) CHECK(qmm::supports(t));
   CHECK(!qmm::supports(DType::kF32) && !qmm::supports(DType::kQ2_K));
 
