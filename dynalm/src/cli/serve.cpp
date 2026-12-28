@@ -37,7 +37,7 @@ constexpr OptionSpec kServeOptions[] = {
     {"api-key-file"}, {"api-keys-file"}, {"allow-unauthenticated", false}, {"disable-metrics", false}, {"disable-studio", false},
     {"solo-prefill-chunk"}, {"solo-prefill-split", false}, {"prefill-order"}, {"prefill-aging-ms"},
     {"spec"}, {"spec-k"}, {"mode"}, {"experts-from-disk", false}, {"expert-cache"}, {"prompt-cache"},
-    {"prompt-cache-size"}, {"spec-eagle"},
+    {"prompt-cache-size"}, {"spec-eagle"}, {"engram"},
 };
 
 void usage() {
@@ -60,6 +60,8 @@ void usage() {
                "                          --prompt-cache-size SIZE caps the files (oldest deleted first)\n"
                "  --spec-eagle DIR        speculative decoding with an EAGLE-3 head for this model (config.json +\n"
                "                          model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
+               "  --engram FILE           qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
+               "                          the one *engram* file beside the model)\n"
                "  --int8-decode N         native CPU: int8 activations for matmuls of <= N rows (default 4, 64 on ARM; 0 = off;\n"
                "                          off makes outputs independent of batching, DD-053)\n"
                "  --policy P              balanced (default) | latency | throughput: first-token wait vs\n"
@@ -146,6 +148,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
     else if (a == "--experts-from-disk") eo.expert_cache_bytes = eo.expert_cache_bytes > 0 ? eo.expert_cache_bytes : -1;
     else if (a == "--expert-cache") ok = cli::parse_byte_size(value(), eo.expert_cache_bytes);
     else if (a == "--spec-eagle") ok = !(eo.eagle_path = std::string(value())).empty();
+    else if (a == "--engram") ok = !(eo.engram_path = std::string(value())).empty();
     else if (a == "--prompt-cache") ok = !(eo.scheduler.prompt_cache_dir = std::string(value())).empty();
     else if (a == "--prompt-cache-size") ok = cli::parse_byte_size(value(), eo.scheduler.prompt_cache_max_bytes);
     else if (a == "--policy") ok = parse_scheduler_policy(value(), eo.scheduler.policy);

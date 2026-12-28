@@ -153,6 +153,22 @@ std::optional<MappedLocation> locate_mapped_bytes(const void* p, size_t len) {
   return MappedLocation{it->second.path, static_cast<uint64_t>(b - it->first)};
 }
 
+void advise_file_pages(const void* p, size_t len, PageAdvice advice) {
+#if ENGINE_OS_WINDOWS
+  (void)p;
+  (void)len;
+  (void)advice;
+#else
+  const auto* b = static_cast<const std::byte*>(p);
+  if (b == nullptr || len == 0 || !inside_map(b, b + len)) return;
+  // Mappings start on a page, so the page-aligned cover stays inside the file's mapping.
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const uintptr_t start = reinterpret_cast<uintptr_t>(b) / page * page;
+  const uintptr_t end = reinterpret_cast<uintptr_t>(b) + len;
+  madvise(reinterpret_cast<void*>(start), end - start, advice == PageAdvice::kRandom ? MADV_RANDOM : MADV_WILLNEED);
+#endif
+}
+
 size_t release_file_pages(const void* p, size_t len) {
 #if ENGINE_OS_WINDOWS
   (void)p;

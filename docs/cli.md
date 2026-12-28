@@ -121,7 +121,7 @@ NAME                QUANT             SIZE  PARTS  STATUS
 qwen3:8b-q3_k_m     Q3_K_M          4.1 GB      1  not benchmarked
 qwen3:8b            Q4_K_M          5.0 GB      1  benchmarked
 qwen3:8b-q8_0       Q8_0            8.7 GB      1  not benchmarked
-qwen3:8b-ud-iq3_xxs UD-IQ3_XXS      3.4 GB      1  cannot run yet
+qwen3:8b-ud-iq3_xxs UD-IQ3_XXS      3.4 GB      1  not benchmarked
 ...
 ```
 
@@ -135,7 +135,7 @@ qwen3:8b-ud-iq3_xxs UD-IQ3_XXS      3.4 GB      1  cannot run yet
 - **Split files** (`Q8_0/Model-Q8_0-00001-of-00002.gguf`, ...) are downloaded part by part into
   the model store and loaded from the first part.
 - **Errors.** When the repository has no such file, pull fails and lists the quantizations it
-  has. Quantizations DynaLM cannot run yet (IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_XS,
+  has. Quantizations DynaLM cannot run yet (IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XS,
   TQ1_0, TQ2_0, MXFP4) are refused before the download; `--force` downloads them anyway.
 - A name that is already in the registry wins: `qwen3:0.6b --quant q8_0` is the measured
   `qwen3:0.6b-q8_0`.
@@ -335,6 +335,7 @@ dynalm serve <model> [options]
 | `--spec-eagle DIR` | Speculative decoding with an EAGLE-3 head trained for this model (a directory with `config.json` and `model.safetensors`, for example `AngelSlim/Qwen3-4B_eagle3`). The head reads the model's own features and drafts for every stream; output is the same as without it. CPU only |
 | `--experts-from-disk` | Mixture-of-experts models larger than RAM: the experts are read from the model file into a RAM cache when the router picks them, the rest of the model stays in RAM. Same output as with the whole model in RAM. Runs on DynaCore's CPU kernels. [perf/moe-ssd-plan.md](perf/moe-ssd-plan.md) |
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
+| `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 

@@ -15,6 +15,22 @@
 - `model_sweep.py --quality`: a functional check (`tools/bench/quality_check.py`, 40 short tasks
   with checkable answers) that compares a quantization's score with the Q4_K_M file of the same
   model, so a file with bad weights is caught before it goes into the registry.
+- The thinking of reasoning models is shown apart from the answer. `/v1/chat/completions` returns
+  it in `reasoning_content` (streamed and not streamed; `"reasoning_format": "none"` keeps the old
+  raw text), `dynalm run` and `dynalm chat` print it in a `<think>` block followed by a blank line,
+  and the Studio shows it as "Thought process". Qwen4 works like Qwen3: its think tags are control
+  tokens and its prompt opens the think block, so the reply printed thinking and answer run together.
+- `qwen4exp` (Qwen4-35B-A3B) on CPU: hyper-connections (4 residual streams and the output head
+  mixer), the qwen4exp Gated DeltaNet (tiled heads, beta/alpha halves, sigmoid gate, merged or
+  separate projections), the per-layer n-gram embeddings (PLE / engram) with their table in the
+  model, in a separate file (`--engram FILE`) or beside the model, the multi-token prediction
+  layer skipped, and the sparse attention (QSA) of the full-attention layers: past 2051 tokens a
+  token attends to the 512 best blocks of 4 earlier tokens and its own block, so the context is
+  no longer capped at 2048. Checked against a NumPy port of llama.cpp's qwen4exp graph
+  (`tools/ref_qwen4exp.py`) on a tiny synthetic model.
+- `qwen35` and `qwen4` pre-tokenizers (llama.cpp's QWEN35 split; `qwen4` with ignore_merges).
+  Token ids equal llama-tokenize (b13741) on a 152 KB mixed-script text with the Qwen4 vocabulary.
+- IQ3_XXS weights on the CPU (bit-exact with ggml's dequantization).
 - 24 model names from 10B to 16B (116 → 140 names), for example `dynalm pull qwen2.5-coder:14b`,
   `phi4:14b`, `gemma3:12b` and `llama2:13b`. Each downloads the exact file measured in the 6–16 GB
   CPU sweep ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)):

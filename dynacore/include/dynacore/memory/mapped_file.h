@@ -56,6 +56,13 @@ class MappedFile {
 // into another layout and no longer reads (CpuDevice packed qmm copies).
 size_t release_file_pages(const void* p, size_t len);
 
+// Access-pattern hints for [p, p + len) when the whole range lies inside a
+// live MappedFile (best effort; a no-op elsewhere and on Windows). kRandom
+// stops read-ahead for tables read a few rows at a time (a 96-byte row would
+// otherwise pull in 128 KiB+); kWillNeed starts reading the pages now.
+enum class PageAdvice : uint8_t { kRandom, kWillNeed };
+void advise_file_pages(const void* p, size_t len, PageAdvice advice);
+
 // The file and offset of [p, p + len) when the whole range lies inside a live
 // MappedFile; nullopt otherwise. For reading weights with ordinary file I/O
 // instead of through the mapping (the expert cache reads experts this way so

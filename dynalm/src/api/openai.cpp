@@ -195,6 +195,15 @@ Result<CompletionRequest> parse_chat_request(const json::Value& body, int32_t de
     ENGINE_RETURN_IF_ERROR(read_content(*content, cm.content));
     r.messages.push_back(std::move(cm));
   }
+  // llama.cpp's reasoning_format: "none" keeps the think block in the content.
+  if (const json::Value* rf = body.find("reasoning_format"); rf && !rf->is_null()) {
+    const std::string f = rf->is_string() ? rf->as_string() : "";
+    if (f == "none") {
+      r.split_reasoning = false;
+    } else if (f != "auto" && f != "deepseek") {
+      return bad("'reasoning_format' must be \"auto\", \"deepseek\" or \"none\"");
+    }
+  }
   return r;
 }
 
@@ -221,10 +230,12 @@ std::string_view finish_reason(StreamFinish f) {
 }
 
 std::string chat_completion_json(const std::string& id, const std::string& model, int64_t created,
-                                 const std::string& text, StreamFinish finish, const Usage& usage) {
+                                 const std::string& text, StreamFinish finish, const Usage& usage,
+                                 const std::string& reasoning) {
   json::Object msg;
   msg["role"] = "assistant";
   msg["content"] = text;
+  if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
   json::Object choice;
   choice["index"] = 0;
   choice["message"] = std::move(msg);
@@ -248,9 +259,10 @@ std::string text_completion_json(const std::string& id, const std::string& model
 }
 
 std::string chat_chunk_json(const std::string& id, const std::string& model, int64_t created, const std::string& delta,
-                            bool first, StreamFinish finish) {
+                            bool first, StreamFinish finish, const std::string& reasoning) {
   json::Object d;
   if (first) d["role"] = "assistant";
+  if (!reasoning.empty()) d["reasoning_content"] = reasoning;
   if (!delta.empty()) d["content"] = delta;
   json::Object choice;
   choice["index"] = 0;

@@ -5,7 +5,8 @@
 //
 // Supported: /v1/chat/completions and /v1/completions with messages/prompt,
 // max_tokens / max_completion_tokens, stop (string or up to 4 strings),
-// stream, stream_options.include_usage, and sampling: temperature, top_p, seed,
+// stream, stream_options.include_usage, reasoning_format (the thinking of
+// reasoning models is returned as reasoning_content), and sampling: temperature, top_p, seed,
 // presence_penalty, frequency_penalty, plus the common extensions top_k, min_p,
 // repetition_penalty, repeat_last_n and ignore_eos (DD-043). The default
 // temperature is the server's (1.0, as in the OpenAI API). Unsupported
@@ -32,6 +33,9 @@ struct CompletionRequest {
   bool stream = false;
   bool stream_usage = false;
   std::string model;
+  // Chat: a leading <think>...</think> block goes to reasoning_content
+  // (ReasoningSplitter); "reasoning_format": "none" keeps it in the content.
+  bool split_reasoning = true;
 };
 
 Result<CompletionRequest> parse_chat_request(const json::Value& body, int32_t default_max_tokens,
@@ -48,13 +52,15 @@ struct Usage {
   int32_t completion_tokens = 0;
 };
 
+// `reasoning`: the model's thinking, sent as reasoning_content when not empty.
 std::string chat_completion_json(const std::string& id, const std::string& model, int64_t created,
-                                 const std::string& text, StreamFinish finish, const Usage& usage);
+                                 const std::string& text, StreamFinish finish, const Usage& usage,
+                                 const std::string& reasoning = {});
 std::string text_completion_json(const std::string& id, const std::string& model, int64_t created,
                                  const std::string& text, StreamFinish finish, const Usage& usage);
 // Streaming chunks (one SSE "data:" payload each). `finish` kNone = in progress.
 std::string chat_chunk_json(const std::string& id, const std::string& model, int64_t created, const std::string& delta,
-                            bool first, StreamFinish finish);
+                            bool first, StreamFinish finish, const std::string& reasoning = {});
 std::string text_chunk_json(const std::string& id, const std::string& model, int64_t created,
                             const std::string& delta, StreamFinish finish);
 std::string usage_chunk_json(const std::string& id, const std::string& model, int64_t created, bool chat,
