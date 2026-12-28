@@ -1335,6 +1335,13 @@ void test_qwen4exp(const std::filesystem::path& dir) {
     CHECK(std::fabs(one[i] - chunked[i]) <= 1e-4f && std::fabs(one[i] - split_logits[i]) <= 1e-4f);
   }
 
+  {
+    auto t = Transformer::create(c, (*model)->weights, **dev, 16, 512);
+    CHECK(t.ok());
+    const Status cap = (*t)->set_capture_layers({1});
+    CHECK(cap.code() == StatusCode::kUnsupported);  // EAGLE-3 reads one residual stream
+  }
+
   auto bad = load_model(ple);
   CHECK(!bad.ok() && bad.status().code() == StatusCode::kUnsupported &&
         bad.status().message().find("PLE") != std::string::npos);

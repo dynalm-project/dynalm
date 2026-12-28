@@ -534,7 +534,7 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     ENGINE_ASSIGN_OR_RETURN(e->eagle_, Eagle3Drafter::create(opts.eagle_path, *e->transformer_, *e->backend_,
                                                              std::min<int64_t>(kv_tokens, c.context_length) + 64,
                                                              opts.max_batch_tokens));
-    e->transformer_->set_capture_layers(e->eagle_->capture_layers());
+    ENGINE_RETURN_IF_ERROR(e->transformer_->set_capture_layers(e->eagle_->capture_layers()));
     LOG_INFO("Speculative decoding: EAGLE-3 head {} (up to {} drafts per step)", opts.eagle_path, opts.scheduler.spec_k);
   }
   if (!opts.scheduler.prompt_cache_dir.empty()) {

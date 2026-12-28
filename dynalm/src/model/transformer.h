@@ -96,8 +96,15 @@ class Transformer {
 
   // EAGLE-3 drafting: the residual stream entering each of `layers` (in
   // order), for every row of each forward pass, kept on the host as
-  // [rows, layers.size() * hidden] (captured()). Empty = off.
-  void set_capture_layers(std::vector<int32_t> layers) { capture_layers_ = std::move(layers); }
+  // [rows, layers.size() * hidden] (captured()). Empty = off. Unsupported on
+  // hyper-connection models, whose residual is several streams.
+  Status set_capture_layers(std::vector<int32_t> layers) {
+    if (!layers.empty() && config_.hyper.enabled()) {
+      return Unsupported("EAGLE-3 drafting needs a single residual stream; this model has hyper-connections");
+    }
+    capture_layers_ = std::move(layers);
+    return Status::Ok();
+  }
   std::span<const float> captured() const { return captured_; }
   // The token embedding table (the EAGLE-3 head embeds with the target's).
   const TensorView& token_embedding() const { return tok_embd_; }
