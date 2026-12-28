@@ -28,8 +28,8 @@ DynaLM against llama.cpp's server on the same GGUF model files, measured with th
   (medians: 1.43× with 1 user, 1.64× with 4 users). First token 2.05× sooner, gap between tokens
   1.07× (1 user) and 1.20× (4 users), 1.93× less memory. One round per model:
   [perf/cpu-model-sweep-2026-12.md](perf/cpu-model-sweep-2026-12.md).
-- **21 models from 10B to 14B** (6–16 GB files) at least 1.2× faster per request than llama.cpp
-  on the CPU (medians: 1.53× with 1 user, 1.71× with 4 users), first token 2.14× sooner, 1.49×
+- **23 models from 10B to 16B** (6–16 GB files) at least 1.2× faster per request than llama.cpp
+  on the CPU (medians: 1.53× with 1 user, 1.71× with 4 users), first token 2.13× sooner, 1.46×
   less memory. On Metal, about even with 1 user and 3–12% behind with 4 users. One round per
   model: [perf/cpu-model-sweep-2026-12-6-16gb.md](perf/cpu-model-sweep-2026-12-6-16gb.md).
 - Across 19 model shapes (architecture, size and quantization): first token on a 2,048-token

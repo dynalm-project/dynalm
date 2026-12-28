@@ -1136,6 +1136,73 @@
    }
   },
   {
+   "name": "deepseek-coder-v2:16b",
+   "family": "deepseek-coder-v2",
+   "tag": "16b",
+   "arch": "deepseek2",
+   "quant": "Q4_K_M",
+   "file": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+   "size_bytes": 10362000000,
+   "description": "DeepSeek Coder V2 Lite Instruct",
+   "kind": "moe",
+   "hf_model": "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 43.32,
+       "ttft_p50_ms": 1247.6,
+       "itl_p50_ms": 12.48,
+       "itl_p99_ms": 22.36,
+       "e2e_p50_ms": 2882.0
+      },
+      "llama": {
+       "output_tok_s": 28.31,
+       "ttft_p50_ms": 2482.0,
+       "itl_p50_ms": 12.89,
+       "itl_p99_ms": 41.71,
+       "e2e_p50_ms": 4266.4
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 50.52,
+       "ttft_p50_ms": 5048.2,
+       "itl_p50_ms": 39.33,
+       "itl_p99_ms": 54.96,
+       "e2e_p50_ms": 9996.9
+      },
+      "llama": {
+       "output_tok_s": 27.8,
+       "ttft_p50_ms": 11385.0,
+       "itl_p50_ms": 43.4,
+       "itl_p99_ms": 149.31,
+       "e2e_p50_ms": 17502.3
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 10.38,
+      "llama": 11.4
+     }
+    },
+    "gpu": {
+     "1": null,
+     "4": null,
+     "peak_rss_gb": {
+      "dynalm": 0.12,
+      "llama": 5.04
+     }
+    },
+    "sha256": "603bd3f8a0281d16571da7c08bd661ee17ff0d1be6fcbd1b42242da257ef0bb8"
+   }
+  },
+  {
    "name": "deepseek-coder:1.3b",
    "family": "deepseek-coder",
    "tag": "1.3b",
@@ -10375,6 +10442,103 @@
    "kind": "",
    "hf_model": "",
    "speed": null
+  },
+  {
+   "name": "qwen3:14b",
+   "family": "qwen3",
+   "tag": "14b",
+   "arch": "qwen3",
+   "quant": "Q4_K_M",
+   "file": "Qwen3-14B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/ggml-org/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf",
+   "size_bytes": 8998000000,
+   "description": "Qwen3 14B",
+   "kind": "dense",
+   "hf_model": "Qwen/Qwen3-14B",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 12.8,
+       "ttft_p50_ms": 4173.8,
+       "itl_p50_ms": 45.01,
+       "itl_p99_ms": 58.37,
+       "e2e_p50_ms": 9885.8
+      },
+      "llama": {
+       "output_tok_s": 8.49,
+       "ttft_p50_ms": 8699.2,
+       "itl_p50_ms": 46.63,
+       "itl_p99_ms": 93.05,
+       "e2e_p50_ms": 14775.7
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 16.31,
+       "ttft_p50_ms": 12921.2,
+       "itl_p50_ms": 109.7,
+       "itl_p99_ms": 158.1,
+       "e2e_p50_ms": 31382.2
+      },
+      "llama": {
+       "output_tok_s": 9.67,
+       "ttft_p50_ms": 36788.3,
+       "itl_p50_ms": 117.48,
+       "itl_p99_ms": 545.9,
+       "e2e_p50_ms": 52770.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.5,
+      "llama": 13.65
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 16.43,
+       "ttft_p50_ms": 2724.9,
+       "itl_p50_ms": 39.61,
+       "itl_p99_ms": 43.89,
+       "e2e_p50_ms": 7786.6
+      },
+      "llama": {
+       "output_tok_s": 16.74,
+       "ttft_p50_ms": 2655.9,
+       "itl_p50_ms": 39.16,
+       "itl_p99_ms": 41.66,
+       "e2e_p50_ms": 7643.6
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 22.91,
+       "ttft_p50_ms": 6580.6,
+       "itl_p50_ms": 77.56,
+       "itl_p99_ms": 1651.06,
+       "e2e_p50_ms": 21598.4
+      },
+      "llama": {
+       "output_tok_s": 25.05,
+       "ttft_p50_ms": 10903.0,
+       "itl_p50_ms": 74.41,
+       "itl_p99_ms": 77.65,
+       "e2e_p50_ms": 20287.0
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 8.11,
+      "llama": 11.05
+     }
+    },
+    "sha256": "5ff1fe7a07aebc8d090682d01b17cf268a1b4680c6477050ce75a600aecb9efb"
+   }
   },
   {
    "name": "qwen3:4b",

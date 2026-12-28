@@ -6,15 +6,15 @@ Measured 2026-12-27 and 2026-12-28. Each server start waited for AC power and a 
 
 ## Summary
 
-**21 of 23 models are at least 1.2× faster than llama.cpp per request on the CPU, with 1 user and with 4 users.**
-Medians over the 21 models (above 1× means DynaLM is faster):
+**23 of 25 models are at least 1.2× faster than llama.cpp per request on the CPU, with 1 user and with 4 users.**
+Medians over the 23 models (above 1× means DynaLM is faster):
 
 | Metric | 1 user | 4 users |
 |---|---:|---:|
 | Per request: output tokens/s | **1.53×** | **1.71×** |
-| First token (time to read the prompt) | **2.14× sooner** | |
-| Gap between tokens, median | **1.01×** | **1.09×** |
-| Peak memory | **1.49× less** | |
+| First token (time to read the prompt) | **2.13× sooner** | |
+| Gap between tokens, median | **1.03×** | **1.09×** |
+| Peak memory | **1.46× less** | |
 
 - Per request, 1 user: 1.24×–1.70×. Per request, 4 users: 1.60×–1.87×.
 - On Metal, DynaLM is about even with llama.cpp with 1 user and 3–12% behind with 4 users (#81, #82).
@@ -46,9 +46,11 @@ Medians over the 21 models (above 1× means DynaLM is faster):
 | gemma3:12b | 14.3 / 9.2 / – | **1.55×** | **1.79×** | 2.15× | 1.59× |
 | qwen2.5:14b | 12.8 / 8.3 / 8.3 | **1.54×** | **1.75×** | 2.18× | 1.42× |
 | solar:10.7b | 17.0 / 11.1 / – | **1.53×** | **1.77×** | 2.11× | 1.66× |
+| deepseek-coder-v2:16b | 43.3 / 28.3 / 31.3 | **1.53×** | **1.82×** | 1.99× | 1.10× |
 | falcon3:10b | 18.0 / 11.8 / – | **1.52×** | **1.62×** | 2.13× | 1.66× |
 | openreasoning-nemotron:14b | 12.7 / 8.4 / 8.3 | **1.51×** | **1.76×** | 2.12× | 1.45× |
 | qwen:14b | 12.2 / 8.1 / 8.9 | **1.51×** | **1.60×** | 2.11× | 1.21× |
+| qwen3:14b | 12.8 / 8.5 / 7.6 | **1.51×** | **1.69×** | 2.08× | 1.44× |
 | phi4-reasoning:14b | 12.3 / 8.2 / 8.3 | **1.49×** | **1.65×** | 2.11× | 1.42× |
 | phi4:14b | 11.7 / 7.9 / – | **1.47×** | **1.66×** | 2.14× | 1.50× |
 | deepseek-r1:14b | 11.9 / 8.4 / 8.9 | **1.42×** | **1.71×** | 2.03× | 1.46× |
@@ -63,6 +65,7 @@ Medians over the 21 models (above 1× means DynaLM is faster):
 |---|---:|---:|
 | apriel-thinker:15b | 16.1 / – / – | 22.9 / – / – |
 | codellama:13b | – / – / 8.9 | – / – / 8.8 |
+| deepseek-coder-v2:16b | – / 66.3 / – | – / 87.8 / 83.7 |
 | deepseek-r1:14b | 16.4 / 16.3 / 16.4 | 23.5 / 24.7 / 23.8 |
 | falcon3:10b | 22.8 / 22.8 / – | 33.5 / 34.4 / 33.8 |
 | gemma3:12b | 18.6 / 18.4 / – | 26.9 / 28.2 / – |
@@ -79,12 +82,14 @@ Medians over the 21 models (above 1× means DynaLM is faster):
 | qwen2.5-coder:14b-base | 14.3 / 16.4 / – | 21.7 / 24.8 / – |
 | qwen2.5:14b | 16.4 / 16.3 / 13.7 | 23.2 / 24.9 / 22.9 |
 | qwen2.5:14b-1m | 16.2 / 16.5 / – | 23.2 / 24.9 / 22.7 |
+| qwen3:14b | 16.4 / 16.7 / 15.4 | 22.9 / 25.1 / 23.2 |
 | qwen:14b | – / – / 0.2 | – / – / 3.6 |
 | solar:10.7b | 21.1 / 21.2 / – | 30.0 / 32.2 / – |
 | virtuoso-lite:10b | 22.6 / 23.0 / 22.8 | 32.4 / 35.7 / 33.1 |
 | wizardlm:13b | – / – / 6.4 | – / – / 5.7 |
 
-– : not measured. On Metal, llama2:13b, codellama:13b, wizardlm:13b and qwen:14b do not fit 4 users of
+– : not measured. deepseek-coder-v2:16b runs on DynaLM's CPU kernels only (multi-head latent attention), so
+it has no DynaLM Metal value and no next-token agreement check. On Metal, llama2:13b, codellama:13b, wizardlm:13b and qwen:14b do not fit 4 users of
 4,096 tokens on a 24 GB Mac in DynaLM or llama.cpp (no grouped-query attention; #83). An Ollama value is left
 out when one of its replies stopped before 128 tokens.
 
@@ -92,3 +97,4 @@ out when one of its replies stopped before 128 tokens.
 
 - mistral-nemo:12b: did not load: the file omits `attention.key_length` (fixed in #85, to be measured again).
 - apriel-thinker:15b: llama.cpp b11695 cannot parse its chat template, so there is no comparison.
+- codestral:22b, devstral:24b, magistral:24b and mistral-small:24b: not measured yet.

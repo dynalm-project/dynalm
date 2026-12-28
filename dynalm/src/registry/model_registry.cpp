@@ -69,6 +69,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/QuantFactory/DeepScaleR-1.5B-Preview-GGUF/resolve/main/"
      "DeepScaleR-1.5B-Preview.Q4_K_M.gguf",
      1117 * kMB, "DeepScaleR 1.5B Preview"},
+    {"deepseek-coder-v2:16b", "deepseek2", "Q4_K_M",
+     "https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/"
+     "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+     10362 * kMB, "DeepSeek Coder V2 Lite Instruct"},
     {"deepseek-coder:1.3b", "llama", "Q4_K_M",
      "https://huggingface.co/mradermacher/deepseek-coder-1.3b-instruct-i1-GGUF/resolve/main/"
      "deepseek-coder-1.3b-instruct.i1-Q4_K_M.gguf",
@@ -442,6 +446,9 @@ constexpr RegistryEntry kEntries[] = {
     {"qwen3:1.7b-q8_0", "qwen3", "Q8_0",
      "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf",
      1830 * kMB, "Qwen3 1.7B (thinking model), 8-bit"},
+    {"qwen3:14b", "qwen3", "Q4_K_M",
+     "https://huggingface.co/ggml-org/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf",
+     8998 * kMB, "Qwen3 14B"},
     {"qwen3:4b", "qwen3", "Q4_K_M",
      "https://huggingface.co/ggml-org/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
      2497 * kMB, "Qwen3 4B"},
