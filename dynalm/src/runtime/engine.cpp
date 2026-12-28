@@ -162,7 +162,10 @@ void prefault_weights(const TensorRegistry& weights, int64_t weight_bytes, Threa
   };
   constexpr size_t kChunk = size_t{2} << 20;
   std::vector<Range> chunks;
+  // The PLE (engram) table is read a few rows per token: never touched whole.
+  const Tensor* table = weights.find(TensorRole::kPerLayerTokenEmbd);
   weights.for_each([&](const Tensor& t) {
+    if (table != nullptr && t.data() == table->data()) return;
     const auto* p = static_cast<const volatile unsigned char*>(t.data());
     const auto n = static_cast<size_t>(t.view().span_bytes());
     for (size_t off = 0; off < n; off += kChunk) chunks.push_back({p + off, std::min(kChunk, n - off)});
@@ -231,7 +234,7 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions opts) {
   const bool choose = opts.backend_auto || (opts.backend == DeviceKind::kCpu && opts.cpu_ggml);
   if (!choose) return create_on(std::move(opts));
   // Pick devices (runtime/device_select.h), then open them in order.
-  ENGINE_ASSIGN_OR_RETURN(auto probe, load_model(opts.model_path));
+  ENGINE_ASSIGN_OR_RETURN(auto probe, load_model(opts.model_path, opts.engram_path));
   const DeviceRequest req{opts.backend, opts.backend_auto, opts.backend_require_gpu, opts.cpu_ggml, opts.kv_dtype};
   const std::vector<DeviceKind> compiled = compiled_devices();
   const DevicePlan plan =
@@ -260,7 +263,7 @@ constexpr int32_t kRecurrentMaxRunning = 8;
 Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   request_full_speed_process();  // DD-052
   std::unique_ptr<Engine> e(new Engine());
-  ENGINE_ASSIGN_OR_RETURN(e->model_, load_model(opts.model_path));
+  ENGINE_ASSIGN_OR_RETURN(e->model_, load_model(opts.model_path, opts.engram_path));
   const ModelConfig& c = e->model_->config;
   if (opts.backend != DeviceKind::kCpu) ENGINE_RETURN_IF_ERROR(gpu_model_support(c, opts.kv_dtype, opts.backend));
   // Default threads: every physical core, except for ggml's CPU kernels on a
