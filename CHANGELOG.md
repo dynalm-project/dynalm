@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- Other quantizations of a registry model (#79, step 1): `dynalm pull qwen3:8b --quant q8_0`, or
+  the name `qwen3:8b-q8_0`, fetches that file from the same Hugging Face repository. `run` and
+  `serve` accept the same names and `--quant`. Pull reads the repository's file list, handles the
+  file naming of different uploaders and split files, and checks the SHA-256 against the LFS
+  object id. These files are not benchmarked, and pull says so. When the file does not exist, pull
+  lists the quantizations that do. `dynalm models --quants <name>` lists them too.
 - 24 model names from 10B to 16B (116 → 140 names), for example `dynalm pull qwen2.5-coder:14b`,
   `phi4:14b`, `gemma3:12b` and `llama2:13b`. Each downloads the exact file measured in the 6–16 GB
   CPU sweep ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)):

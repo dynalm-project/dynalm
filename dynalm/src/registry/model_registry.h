@@ -7,6 +7,8 @@
 //   qwen3:4b                   a registry name (family:size)
 //   gemma:270m, llama:3b       aliases of registry names
 //   qwen3                      a family alone: its default size
+//   qwen3:8b-q8_0              another quantization from the same repository
+//                              (registry/hf_quants.h; not benchmarked)
 // Registry names map to one verified GGUF download each. The registry is a
 // DynaLM concept; DynaCore never sees names, only the loaded tensors.
 //
@@ -58,11 +60,15 @@ struct ResolvedModel {
   std::string path;                      // file or directory to load (store target if not downloaded)
   const RegistryEntry* entry = nullptr;  // set for registry names and known files
   bool downloaded = false;
+  // Set for a quantization tag (qwen3:8b-q8_0, registry/hf_quants.h): `entry`
+  // is the registry model and `quant` the other quantization ("Q8_0"), which
+  // is not benchmarked. `path` is "" until it is downloaded.
+  std::string quant;
 };
 
-// Resolves a reference. Paths must exist. Registry names resolve whether or
-// not they are downloaded (see `downloaded`); unknown names are kNotFound
-// with the list of known names.
+// Resolves a reference. Paths must exist. Registry names and quantization
+// tags resolve whether or not they are downloaded (see `downloaded`); unknown
+// names are kNotFound with the list of known names.
 Result<ResolvedModel> resolve_model(std::string_view ref);
 
 }  // namespace dynalm

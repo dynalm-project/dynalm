@@ -27,6 +27,7 @@
 #include "loader/model_loader.h"
 #include "loader/model_source.h"
 #include "model/architecture.h"
+#include "registry/hf_quants.h"
 #include "registry/model_registry.h"
 #include "common/core.h"
 #if ENGINE_HAS_SERVER
@@ -85,7 +86,8 @@ void scan_dir(const std::string& dir, std::vector<ModelRow>& rows) {
   for (const fs::path& p : files) {
     ModelRow r;
     const RegistryEntry* e = registry_entry_for_file(p.filename().string());
-    r.name = e != nullptr ? std::string(e->name) : fs::relative(p, dir, ec).generic_string();
+    const std::string tag = e != nullptr ? std::string() : quant_ref_for_file(p.filename().string());
+    r.name = e != nullptr ? std::string(e->name) : !tag.empty() ? tag : fs::relative(p, dir, ec).generic_string();
     r.format = "GGUF";
     r.location = loc;
     auto g = gguf::GgufFile::open(p.string());
@@ -190,6 +192,13 @@ int cmd_models(std::span<const std::string_view> args) {
   if (!args.empty() && (args[0] == "ls" || args[0] == "list")) args = args.subspan(1);
   const auto has = [&](std::string_view flag) { return std::find(args.begin(), args.end(), flag) != args.end(); };
   if (has("--available") || has("-a")) return has("--json") ? list_available_json() : list_available();
+  if (auto q = std::find(args.begin(), args.end(), std::string_view("--quants")); q != args.end()) {
+    if (q + 1 == args.end() || (q + 1)->starts_with("-")) {
+      std::fprintf(stderr, "usage: dynalm models --quants <name> [--json]\n");
+      return 1;
+    }
+    return list_model_quants(*(q + 1), has("--json"));
+  }
   std::vector<std::string> dirs;
   for (size_t i = 0; i < args.size(); ++i) {
     if (args[i] == "--dir" && i + 1 < args.size()) {
@@ -199,10 +208,12 @@ int cmd_models(std::span<const std::string_view> args) {
     } else {
       std::fprintf(stderr,
                    "usage: dynalm models [ls] [--dir DIR] [--available [--json]]\n"
+                   "       dynalm models --quants <name> [--json]\n"
                    "       dynalm models rm <name>... [-y]\n"
                    "       dynalm models pull <name>\n"
                    "Lists local models in %s and ./models (or DIR).\n"
-                   "--available lists the model names `dynalm pull` and `dynalm run` accept.\n",
+                   "--available lists the model names `dynalm pull` and `dynalm run` accept.\n"
+                   "--quants lists the other quantizations of a name in its Hugging Face repository.\n",
                    models_dir().c_str());
       return 1;
     }
@@ -265,6 +276,12 @@ int cmd_rm(std::span<const std::string_view> args) {
     fs::path target;
     std::vector<fs::path> candidates = {fs::path(name)};
     const RegistryEntry* entry = is_model_name(name) ? find_registry_entry(name) : nullptr;
+    if (entry == nullptr && is_model_name(name)) {
+      // Another quantization (qwen3:8b-q8_0): its file in the model store.
+      if (auto q = parse_quant_ref(name)) {
+        if (std::string p = find_downloaded_quant(*q); !p.empty()) candidates.emplace_back(p);
+      }
+    }
     for (const std::string& dir : dirs) {
       if (entry != nullptr) {
         candidates.push_back(fs::path(dir) / std::string(entry->file()));
@@ -316,6 +333,19 @@ int cmd_rm(std::span<const std::string_view> args) {
       continue;
     }
     std::printf("deleted %s (%.1f MiB freed)\n", target.string().c_str(), mib);
+    // The first part of a split file (NAME-00001-of-0000N.gguf): its other parts too.
+    if (const size_t at = fname.rfind("-00001-of-"); at != std::string::npos && fname.ends_with(".gguf") &&
+        fname.size() == at + 20) {
+      const int count = std::atoi(fname.substr(at + 10, 5).c_str());
+      for (int k = 2; k <= count; ++k) {
+        char tail[32];
+        std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", k, count);
+        const fs::path other = target.parent_path() / (fname.substr(0, at) + tail);
+        if (fs::is_regular_file(other, ec) && fs::remove(other, ec)) {
+          std::printf("deleted %s\n", other.string().c_str());
+        }
+      }
+    }
   }
   return failed ? 1 : 0;
 }

@@ -30,4 +30,8 @@ int cmd_cpu_report(std::span<const std::string_view> args);  // needs the server
 // `pull_if_missing`; otherwise it is a kNotFound naming the pull command.
 Result<std::string> ensure_model(std::string_view ref, bool pull_if_missing);
 
+// dynalm models --quants <name>: the quantizations in a registry model's
+// Hugging Face repository (one listing request; --json for tools).
+int list_model_quants(std::string_view name, bool as_json);
+
 }  // namespace dynalm::cli

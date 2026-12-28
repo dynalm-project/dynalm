@@ -12,6 +12,7 @@
 #include "dynacore/device/device_registry.h"
 #include "cli/chat.h"
 #include "cli/commands.h"
+#include "registry/hf_quants.h"
 #include "cli/size_arg.h"
 #include "config/config.h"
 #include "dynacore/base/timer.h"
@@ -36,6 +37,8 @@ void usage() {
                "usage: dynalm run <model> -p <prompt> [options]   one answer, then exit\n"
                "       dynalm run <model> [options]               interactive chat (same as dynalm chat)\n"
                "  -p, --prompt TEXT     prompt text\n"
+               "  --quant Q             another quantization of a model name from its Hugging Face repository\n"
+               "                        (e.g. --quant q8_0; same as the name qwen3:8b-q8_0); not benchmarked\n"
                "  -n, --max-tokens N    tokens to generate (default: until the model stops or the context\n"
                "                        is full; chat: 2048 per reply)\n"
                "  --chat                wrap the prompt in the model's chat template (default)\n"
@@ -217,7 +220,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   const std::vector<std::string_view> arg_views(merged->begin(), merged->end());
   const std::span<const std::string_view> args(arg_views);
   bool max_set = false, sampling_set = false;
-  std::string path, prompt, system, config_model;
+  std::string path, prompt, system, config_model, quant;
   int max_tokens = 128, threads = 0, ctx = 4096, batch = 0;  // batch 0 = the device default
   bool chat = true, stream = true;
   std::string spec;
@@ -233,6 +236,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     auto value = [&]() -> std::string_view { return i + 1 < args.size() ? args[++i] : std::string_view(); };
     bool ok = true;
     if (a == "-p" || a == "--prompt") prompt = value();
+    else if (a == "--quant") quant = value();
     else if (a == "--system") system = value();
     else if (a == "--stop") params.stop.emplace_back(value());
     else if (a == "-n" || a == "--max-tokens") ok = parse_int(value(), max_tokens), max_set = true;
@@ -322,6 +326,14 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   if (path.empty() || max_tokens <= 0 || threads < 0 || ctx <= 0 || batch <= 0) {
     usage();
     return 1;
+  }
+  if (!quant.empty()) {
+    auto tag = quant_ref_name(path, quant);
+    if (!tag.ok()) {
+      std::fprintf(stderr, "run: %s\n", tag.status().message().c_str());
+      return 1;
+    }
+    path = *tag;
   }
   if (auto resolved = ensure_model(path, true); resolved.ok()) {
     path = *resolved;
