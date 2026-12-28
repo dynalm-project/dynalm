@@ -334,4 +334,41 @@ void dequantize_iq1_s(const BlockIQ1_S* x, float* y, int64_t nb) {
   }
 }
 
+void dequantize_mxfp4(const BlockMXFP4* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i, y += kQK) {
+    const float d = e8m0_to_fp32_half(x[i].e);
+    for (int j = 0; j < kQK / 2; ++j) {
+      y[j] = static_cast<float>(kMXFP4Values[x[i].qs[j] & 0x0F]) * d;
+      y[j + kQK / 2] = static_cast<float>(kMXFP4Values[x[i].qs[j] >> 4]) * d;
+    }
+  }
+}
+
+float vec_dot_mxfp4_q8_0(const BlockMXFP4* x, const BlockQ8_0* y, int64_t nb) {
+  // Block integer dots; any summation order gives the same int32.
+  auto isum = [&](int64_t ib) {
+    int32_t s = 0;
+    for (int j = 0; j < kQK / 2; ++j) {
+      s += y[ib].qs[j] * kMXFP4Values[x[ib].qs[j] & 0x0F];
+      s += y[ib].qs[j + kQK / 2] * kMXFP4Values[x[ib].qs[j] >> 4];
+    }
+    return s;
+  };
+  int64_t ib = 0;
+  float sumf = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+  // ggml's NEON loop: two blocks per step, one expression (kept verbatim so
+  // the compiler contracts it the same way).
+  for (; ib + 1 < nb; ib += 2) {
+    sumf += e8m0_to_fp32_half(x[ib + 0].e) * fp16_to_fp32(y[ib + 0].d) * static_cast<float>(isum(ib + 0)) +
+            e8m0_to_fp32_half(x[ib + 1].e) * fp16_to_fp32(y[ib + 1].d) * static_cast<float>(isum(ib + 1));
+  }
+#endif
+  for (; ib < nb; ++ib) {
+    const float d = fp16_to_fp32(y[ib].d) * e8m0_to_fp32_half(x[ib].e);
+    sumf += d * static_cast<float>(isum(ib));
+  }
+  return sumf;
+}
+
 }  // namespace dynacore::quant

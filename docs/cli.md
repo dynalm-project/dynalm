@@ -37,6 +37,7 @@ Wherever a command takes `<model>`, any of these work:
 |---|---|
 | Registry name `family:size` | `qwen3:4b`, `llama3.2:3b`, `gemma3:270m`, `granite3.1-moe:1b` |
 | Alias or family | `qwen3`, `llama:3b`, `gemma:270m`, `phi` |
+| Another quantization `name-quant` | `qwen3:8b-q8_0`, `llama3.1:8b-q5_k_m` (see [Other quantizations](#other-quantizations)) |
 | GGUF file | `./models/qwen3-4b.gguf` |
 | Hugging Face model folder | `./models/st/qwen2.5-0.5b-instruct` |
 
@@ -70,13 +71,14 @@ dynalm help | --help | --version
 ### `dynalm pull`: download a model
 
 ```text
-dynalm pull <name|link> [-o DIR] [--force] [--check]
+dynalm pull <name|link> [--quant Q] [-o DIR] [--force] [--check]
 ```
 
 | Option | Meaning |
 |---|---|
 | `<name>` | A registry name: `qwen3:4b`, `llama:3b`, ... (`dynalm models --available`) |
 | `<link>` | A Hugging Face file link (page or download link), the short form `<owner>/<repo>/<file>.gguf`, or any http(s) URL to a `.gguf` |
+| `--quant Q` | Another quantization of `<name>` from the same Hugging Face repository, e.g. `--quant q8_0`. Same as the name `qwen3:8b-q8_0`. Not benchmarked; see [Other quantizations](#other-quantizations) |
 | `-o DIR` | Where to save (default `$DYNALM_MODELS_DIR` or `~/.dynalm/models`) |
 | `--check` | Only check whether DynaLM can run it (reads 256 KiB, saves nothing): the architecture, and the tokenizer when its keys are in those bytes |
 | `--force` | Download even if it looks unsupported, or download again |
@@ -98,12 +100,55 @@ dynalm pull unsloth/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf --check
 
 Which models to pick: run `dynalm models --available` or see the README catalog.
 
+### Other quantizations
+
+Each registry name is one measured file, usually Q4_K_M. The Hugging Face repository it comes
+from often has other quantizations too. You can pull, run and serve them by adding the
+quantization to the name, or with `--quant`:
+
+```sh
+dynalm models --quants qwen3:8b            # what the repository has (one listing request)
+dynalm pull qwen3:8b --quant q8_0          # same as: dynalm pull qwen3:8b-q8_0
+dynalm run qwen3:8b-q8_0 -p "Hello"
+dynalm serve qwen3:8b --quant q5_k_m       # /v1/models reports qwen3:8b-q5_k_m
+dynalm rm qwen3:8b-q8_0
+```
+
+```text
+qwen3:8b: unsloth/Qwen3-8B-GGUF (main)
+
+NAME                QUANT             SIZE  PARTS  STATUS
+qwen3:8b-q3_k_m     Q3_K_M          4.1 GB      1  not benchmarked
+qwen3:8b            Q4_K_M          5.0 GB      1  benchmarked
+qwen3:8b-q8_0       Q8_0            8.7 GB      1  not benchmarked
+qwen3:8b-ud-iq3_xxs UD-IQ3_XXS      3.4 GB      1  not benchmarked
+...
+```
+
+- **Not benchmarked.** DynaLM measures speed and accuracy only for the registry file. Pull prints
+  this note, and `run` and `serve` print it again when they start one of these files.
+- **Checked.** The file list (Hugging Face tree API) gives each file's SHA-256 (its LFS object
+  id). The download must match it, and the `X-Linked-ETag` header if the server sends one too.
+- **Names.** The quantization is read from the file name, so the different naming styles of
+  bartowski, unsloth, lmstudio-community, mradermacher (`.i1-Q4_K_M`) and Qwen (`q4_k_m`) all
+  work. Unsloth's dynamic files are `ud-q4_k_xl` and similar. Case does not matter.
+- **Split files** (`Q8_0/Model-Q8_0-00001-of-00002.gguf`, ...) are downloaded part by part into
+  the model store and loaded from the first part.
+- **Errors.** When the repository has no such file, pull fails and lists the quantizations it
+  has. Quantizations DynaLM cannot run yet (IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XS,
+  TQ1_0, TQ2_0) are refused before the download; `--force` downloads them anyway.
+- A name that is already in the registry wins: `qwen3:0.6b --quant q8_0` is the measured
+  `qwen3:0.6b-q8_0`.
+- `dynalm models --quants <name> --json` prints the list as JSON (name, quant, repo, size,
+  status, files with path, size and sha256).
+
 ### `dynalm models`: local models
 
 ```text
 dynalm models [--dir DIR]          (aliases: dynalm list, dynalm ls)
 dynalm models --available          names that pull/run accept
 dynalm models --available --json   the same, as JSON (name, arch, quant, url, file, size)
+dynalm models --quants <name>      other quantizations in the name's Hugging Face repository
 dynalm models rm <name>... [-y]
 ```
 
@@ -114,7 +159,8 @@ st/qwen2.5-0.5b-instruct/                SafeTensors    988 MB  models          
 ```
 
 Lists GGUF files, Hugging Face model folders and unfinished downloads in the model store and
-`./models`. Files from the registry show their name. Nothing is loaded into RAM.
+`./models`. Files from the registry show their name, and other quantizations of a registry
+model show their tag (`qwen3:8b-q8_0`). Nothing is loaded into RAM.
 
 ### `dynalm rm`: delete models
 
@@ -207,6 +253,7 @@ dynalm run <model> -p <prompt> [options]
 | Option | Meaning |
 |---|---|
 | `-p, --prompt TEXT` | The prompt (without it, `run` starts a chat) |
+| `--quant Q` | Another quantization of a registry name, pulled if missing ([Other quantizations](#other-quantizations)) |
 | `-n, --max-tokens N` | Tokens to generate (default: until the model stops or the context is full; chat: 2048 per reply) |
 | `--system TEXT` | System message |
 | `--chat` / `--raw` | Use the model's chat template (default) / send the text as is |
@@ -264,6 +311,7 @@ dynalm serve <model> [options]
 | `--host ADDR` | Bind address (default `127.0.0.1`). A non-loopback address (`0.0.0.0`, a LAN IP) needs an API key ([security.md](security.md)) |
 | `--port N` | Port (default 8000) |
 | `--model-id NAME` | Name reported by `/v1/models` (default: file name) |
+| `--quant Q` | Another quantization of a registry name, pulled if missing ([Other quantizations](#other-quantizations)) |
 | `-t, --threads N\|auto` | Compute threads |
 | `-c, --ctx N\|auto` | KV cache capacity in tokens (auto: sized from free RAM) |
 | `--batch N\|auto` | Max tokens per forward pass |

@@ -30,6 +30,7 @@ bool dequant_supported(DType type) {
     case DType::kIQ3_S:
     case DType::kIQ1_S:
     case DType::kIQ3_XXS:
+    case DType::kMXFP4:
       return true;
     default:
       return false;
@@ -71,6 +72,7 @@ bool dequantize_row(DType type, const void* src, float* dst, int64_t n) {
     case DType::kIQ3_S: dequantize_iq3_s(static_cast<const BlockIQ3_S*>(src), dst, nb); return true;
     case DType::kIQ1_S: dequantize_iq1_s(static_cast<const BlockIQ1_S*>(src), dst, nb); return true;
     case DType::kIQ3_XXS: dequantize_iq3_xxs(static_cast<const BlockIQ3_XXS*>(src), dst, nb); return true;
+    case DType::kMXFP4: dequantize_mxfp4(static_cast<const BlockMXFP4*>(src), dst, nb); return true;
     default:
       return false;
   }

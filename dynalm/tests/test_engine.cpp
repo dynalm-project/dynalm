@@ -27,6 +27,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -34,6 +35,7 @@
 #include <vector>
 
 #include "api/json.h"
+#include "api/openai.h"
 #include "bench/cpu_report.h"
 #include "chat_template/chat_template.h"
 #include "sampling/json_constraint.h"
@@ -58,6 +60,7 @@
 #include "runtime/autotune.h"
 #include "tokenizer/pretokenizer.h"
 #include "runtime/engine.h"
+#include "runtime/reasoning.h"
 #include "sampling/sampler.h"
 #include "tests/tiny_gguf.h"
 
@@ -1127,6 +1130,113 @@ void test_chat_templates() {
   CHECK(!by_name("", "some-model-chat.gguf").ok());
 }
 
+// Reasoning replies: the thinking and the answer are told apart. Qwen4's prompt opens "<think>"
+// itself and its think tags are control tokens: the engine renders them and puts the opening tag
+// back in front of the reply, so it splits like a Qwen3 reply (run, chat, the API).
+ReasoningSplitter::Delta split_all(std::string_view text, size_t piece) {
+  ReasoningSplitter sp;
+  ReasoningSplitter::Delta all;
+  for (size_t i = 0; i < text.size(); i += piece) {
+    ReasoningSplitter::Delta d = sp.feed(text.substr(i, piece));
+    all.reasoning += d.reasoning;
+    all.content += d.content;
+  }
+  ReasoningSplitter::Delta d = sp.finish();
+  all.reasoning += d.reasoning;
+  all.content += d.content;
+  return all;
+}
+
+std::string display_all(std::string_view text, size_t piece) {
+  ThinkDisplay td;
+  std::string out;
+  for (size_t i = 0; i < text.size(); i += piece) out += td.feed(text.substr(i, piece));
+  return out + td.finish();
+}
+
+void test_reasoning(const std::filesystem::path& dir) {
+  CHECK(reply_opening("<|im_start|>assistant\n<think>") == "<think>");
+  CHECK(reply_opening("<｜Assistant｜><think>\n") == "<think>\n");
+  CHECK(reply_opening("<|im_start|>assistant\n<think></think>").empty());  // reasoning off
+  CHECK(reply_opening("<|im_start|>assistant\n").empty());
+
+  struct Case {
+    const char* text;
+    const char* reasoning;
+    const char* content;
+  };
+  const Case cases[] = {
+      {"<think>The user asks 5+46. Answer briefly.</think>51", "The user asks 5+46. Answer briefly.", "51"},
+      {"<think>\nstep one\n\nstep two\n</think>\n\nThe answer.", "step one\n\nstep two", "The answer."},
+      {"<think>\n\n</think>\n\nDirect answer.", "", "Direct answer."},  // Qwen3 /no_think
+      {"No thinking here.", "", "No thinking here."},
+      {"  <thin", "", "  <thin"},                          // not a think block after all
+      {"<think>cut off by max_tokens  </th", "cut off by max_tokens  </th", ""},
+      {"<think>a < b and </thinker> too</think>ok", "a < b and </thinker> too", "ok"},
+      {"<think>x</think>y <think>z</think>", "x", "y <think>z</think>"},  // only a leading block
+  };
+  for (const Case& c : cases) {
+    for (size_t piece : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{1000}}) {
+      const ReasoningSplitter::Delta d = split_all(c.text, piece);
+      if (d.reasoning != c.reasoning || d.content != c.content) {
+        std::fprintf(stderr, "split '%s' (pieces of %zu): reasoning '%s' content '%s'\n", c.text, piece,
+                     d.reasoning.c_str(), d.content.c_str());
+      }
+      CHECK(d.reasoning == c.reasoning && d.content == c.content);
+    }
+  }
+  for (size_t piece : {size_t{1}, size_t{5}, size_t{1000}}) {
+    CHECK(display_all("<think>The user asks 5+46. Answer briefly.</think>51", piece) ==
+          "<think>\nThe user asks 5+46. Answer briefly.\n</think>\n\n51");
+    CHECK(display_all("<think>\n\n</think>\n\nDirect answer.", piece) == "Direct answer.");
+    CHECK(display_all("<think>still thinking", piece) == "<think>\nstill thinking\n</think>");
+    CHECK(display_all("Plain reply.", piece) == "Plain reply.");
+  }
+
+  // The API: reasoning_content beside the content; reasoning_format.
+  const std::string full = api::chat_completion_json("id", "m", 1, "51", StreamFinish::kStop, {}, "thought");
+  CHECK(full.find("\"reasoning_content\":\"thought\"") != std::string::npos && full.find("\"content\":\"51\"") != std::string::npos);
+  CHECK(api::chat_completion_json("id", "m", 1, "51", StreamFinish::kStop, {}).find("reasoning_content") == std::string::npos);
+  const std::string chunk = api::chat_chunk_json("id", "m", 1, "", false, StreamFinish::kNone, "th");
+  CHECK(chunk.find("\"reasoning_content\":\"th\"") != std::string::npos && chunk.find("\"content\"") == std::string::npos);
+  auto req = [](const char* body) { return api::parse_chat_request(*json::parse(body), 16); };
+  CHECK(req(R"({"messages":[{"role":"user","content":"x"}]})")->split_reasoning);
+  CHECK(!req(R"({"messages":[{"role":"user","content":"x"}],"reasoning_format":"none"})")->split_reasoning);
+  CHECK(req(R"({"messages":[{"role":"user","content":"x"}],"reasoning_format":"deepseek"})")->split_reasoning);
+  CHECK(!req(R"({"messages":[{"role":"user","content":"x"}],"reasoning_format":"raw"})").ok());
+
+  // A tiny model with Qwen4's chat format and think control tokens.
+  test::TinyModelSpec spec;
+  spec.think_tokens = true;
+  spec.chat_template = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}";
+  const std::string path = (dir / "tiny-qwen4-chat.gguf").string();
+  CHECK(test::write_file(path, test::tiny_model_gguf(spec)));
+  EngineOptions o;
+  o.model_path = path;
+  o.threads = 2;
+  o.kv_tokens = 1024;
+  auto e = Engine::create(o);
+  CHECK(e.ok());
+  const Tokenizer& tok = *(*e)->model().tokenizer;
+  const TokenId close = tok.find_token("</think>");
+  CHECK(close != kNoToken && tok.token_type(close) == TokenType::kControl);
+  const TokenId ids[] = {close, tok.find_token("<|im_end|>")};
+  CHECK(tok.decode(ids) == "</think>");  // the reasoning marker renders, <|im_end|> does not
+  const ChatMessage msgs[] = {{"user", "hi"}};
+  auto s = (*e)->generate_chat(msgs, greedy(6));
+  CHECK(s.ok());
+  const Out reply = drain(*s);
+  CHECK(reply.text.starts_with("<think>") && reply.tokens == 6);
+  // Structured output never opens a think block.
+  GenerateParams pj = greedy(8);
+  auto any = JsonGrammar::compile(nullptr);  // any JSON object
+  CHECK(any.ok());
+  pj.json = *any;
+  s = (*e)->generate_chat(msgs, pj);
+  CHECK(s.ok());
+  CHECK(!drain(*s).text.starts_with("<think>"));
+}
+
 // A fused Q|K|V weight (Phi-3) gives the same text as separate Q, K, V
 // weights holding the same values, on the CPU and on graph devices (ggml-cpu,
 // the GPU), where rope writes Q inside the fused value and then reads K.
@@ -1425,12 +1535,14 @@ void test_qwen4exp(const std::filesystem::path& dir) {
   CHECK(c.num_layers == 4 && c.nextn_layers == 1 && c.hyper.streams == 4 && c.hyper.low_rank == 32);
   CHECK(c.delta_net.tiled_heads && c.delta_net.ba_concat && c.delta_net.gate_sigmoid);
   CHECK(c.delta_net.recurrent == std::vector<bool>({true, true, true, false}) && c.kv_layers() == 1);
-  CHECK(c.context_length == 2048 && !c.ple.enabled() && c.rope.dim == 8 && c.rope.style == RopeStyle::kHalfSplit);
+  CHECK(c.context_length == 4096 && !c.ple.enabled() && c.rope.dim == 8 && c.rope.style == RopeStyle::kHalfSplit);
+  CHECK(c.qsa.kpool == 4 && c.qsa.top_k == 8 && c.qsa.heads == 2 && c.qsa.head_dim == 32 && c.qsa.top_blocks() == 2);
+  CHECK(c.qsa.on(3) && !c.qsa.on(0) && !c.qsa.on(4));
   const auto& unmapped = (*model)->unmapped_tensors;
   auto has = [&](const char* n) { return std::find(unmapped.begin(), unmapped.end(), n) != unmapped.end(); };
-  // The MTP layer (blk.4) goes to its own registry; its indexer and the trunk's stay unmapped.
+  // The MTP layer (blk.4) goes to its own registry, its indexer too; the trunk's indexer is mapped.
   const TensorRegistry& mtp_w = (*model)->mtp_weights;
-  CHECK(!has("blk.4.attn_q.weight") && !has("blk.4.nextn.eh_proj.weight") && has("blk.3.indexer.q_proj.weight"));
+  CHECK(!has("blk.4.attn_q.weight") && !has("blk.4.nextn.eh_proj.weight") && !has("blk.3.indexer.q_proj.weight"));
   CHECK(mtp_w.num_layers() == 1 && mtp_w.has(TensorRole::kAttnQ, 0) && mtp_w.has(TensorRole::kNextnEhProj, 0) &&
         mtp_w.has(TensorRole::kNextnHcHeadUp, 0) && mtp_w.has(TensorRole::kFfnGateExperts, 0));
 
@@ -1541,6 +1653,90 @@ void test_qwen4exp(const std::filesystem::path& dir) {
     auto g = open(q8, DeviceKind::kGgmlCpu, 0);
     CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
   }
+}
+
+// qwen4exp sparse attention (QSA) past the indexer's dense range: the tiny
+// model keeps 2 blocks of 4 tokens (top_k 8), so from position 11 on a token
+// attends to a subset of the earlier ones. Logits after a 54-token prompt (they
+// differ from dense attention by 0.04 in the reference) and 8 greedy tokens
+// (decoded one by one: the block keys carried across steps) match
+// tools/ref_qwen4exp.py; a chunked prefill equals one pass.
+void test_qwen4exp_qsa(const std::filesystem::path& dir) {
+  test::TinyQwen4ExpSpec spec;
+  spec.f32_weights = true;
+  const std::string path = (dir / "tiny-q4x-qsa.gguf").string();
+  CHECK(test::write_file(path, test::tiny_qwen4exp_gguf(spec)));
+  // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-f32.gguf --steps 8
+  //   --tokens (the bytes of "Sparse attention keeps the best blocks of four tokens.")
+  const std::string text = "Sparse attention keeps the best blocks of four tokens.";
+  const std::vector<TokenId> prompt(text.begin(), text.end());
+  const std::vector<TokenId> want_greedy = {139, 108, 251, 183, 143, 230, 155, 202};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {139, 1.253030f}, {207, 1.171863f}, {210, 1.109997f}, {163, 1.085822f}, {156, 1.035867f}, {118, 1.032581f},
+      {58, 0.897768f},  {112, 0.894696f}, {176, 0.887381f}, {166, 0.849816f}, {214, 0.782689f}, {92, 0.775550f},
+      {188, 0.737424f}, {88, 0.715315f},  {9, 0.706634f},   {12, 0.698893f},  {10, 0.680938f},  {102, 0.637819f},
+      {182, 0.624753f}, {81, 0.585831f},  {144, 0.582935f}, {55, 0.580226f},  {227, 0.568888f}, {20, 0.567381f},
+      {68, 0.559045f},  {239, 0.544116f}, {115, 0.494413f}, {128, 0.493481f}, {95, 0.467114f},  {35, 0.455625f},
+      {161, 0.454162f}, {195, 0.444168f}};
+  const double want_sum = -22.994118, want_sumsq = 62.755922;
+  CHECK(prompt.size() == 54);
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto mdl = load_model(path);
+  CHECK(mdl.ok());
+  const ModelConfig& mc = (*mdl)->config;
+  auto run = [&](size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto t = Transformer::create(mc, (*mdl)->weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 64), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;  // 62 positions: 4 blocks of 16
+    for (int i = 0; i < 4; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    std::iota(pos.begin(), pos.end(), 0);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, n), std::span(pos).subspan(b, n), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked;
+  std::vector<TokenId> greedy_one, greedy_chunked;
+  run(prompt.size(), one, greedy_one);
+  run(5, chunked, greedy_chunked);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 1e-3 || std::fabs(sum - want_sum) > 5e-3 || greedy_one != want_greedy) {
+    std::fprintf(stderr, "qwen4exp QSA vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f), greedy",
+                 worst, sum, want_sum, sumsq, want_sumsq);
+    for (TokenId g : greedy_one) std::fprintf(stderr, " %d", g);
+    std::fprintf(stderr, "\n");
+  }
+  CHECK(worst <= 1e-3);
+  CHECK(std::fabs(sum - want_sum) <= 5e-3 && std::fabs(sumsq - want_sumsq) <= 5e-3 * want_sumsq);
+  CHECK(greedy_one == want_greedy && greedy_chunked == want_greedy);
+  for (size_t i = 0; i < one.size(); ++i) CHECK(std::fabs(one[i] - chunked[i]) <= 1e-4f);
 }
 
 // qwen4exp with PLE (engram) n-gram embeddings: the tiny model's logits and
@@ -2836,6 +3032,9 @@ int main() {
   set_env("DYNALM_AUTOTUNE_CACHE", (dir / "none.json").string());
   test_autotune(dir);
   test_chat_templates();
+  test_reasoning(dir);
+  std::printf("reasoning replies: <think> split (any piece size), terminal display, reasoning_content, "
+              "Qwen4 think control tokens and reply prefix\n");
   test_gpt4o_pretokenizer();
   test_deepseek_pretokenizers();
   test_bos_default(dir);
@@ -2886,6 +3085,8 @@ int main() {
     test_qwen4exp(dir);
     std::printf("  qwen4exp: logits == NumPy reference, MTP layer kept apart, merged == split weights, "
                 "chunked == one pass\n");
+    test_qwen4exp_qsa(dir);
+    std::printf("  qwen4exp sparse attention past the indexer range: logits == NumPy reference, chunked == one pass\n");
     test_qwen4exp_ple(dir);
     std::printf("  qwen4exp PLE: logits == NumPy reference, chunked / batched == one pass, table in the model, "
                 "--engram or beside it\n");

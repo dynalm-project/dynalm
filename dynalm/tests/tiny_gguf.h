@@ -41,6 +41,10 @@ struct TinyModelSpec {
   // rope.dimension_count = hidden / heads, as early Mistral-Nemo conversions do.
   int32_t head_dim = 0;
   int key_length = 1;
+  // tokenizer.chat_template; empty: plain ChatML. think_tokens: "<think>" and
+  // "</think>" as control tokens before the other specials (as Qwen4 has them).
+  std::string chat_template;
+  bool think_tokens = false;
 };
 
 class GgufWriter {
@@ -259,6 +263,12 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
   }
   std::vector<std::string> toks = byte_tokens();
   std::vector<int32_t> types(toks.size(), 1);
+  if (m.think_tokens) {
+    for (const char* special : {"<think>", "</think>"}) {
+      toks.emplace_back(special);
+      types.push_back(3);
+    }
+  }
   for (const char* special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
     toks.emplace_back(special);
     types.push_back(3);
@@ -274,6 +284,7 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
   if (m.add_bos >= 0) w.kv_bool("tokenizer.ggml.add_bos_token", m.add_bos == 1);
   if (m.add_bos != 0) w.kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(vocab - 3));
   w.kv_str("tokenizer.chat_template",
+           !m.chat_template.empty() ? m.chat_template :
            "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
            "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
 

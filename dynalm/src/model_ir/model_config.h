@@ -122,6 +122,26 @@ struct PleConfig {
   int32_t conv_history() const { return (conv_kernel - 1) * ngram_size; }
 };
 
+// Sparse attention (qwen4exp QSA, a lightning-indexer variant). In each layer
+// with layers[l], the keys of a sequence are grouped in blocks of `kpool`
+// tokens from its first token. A block's key is the mean of its tokens'
+// indexer keys (k_proj, kept rounded to fp16), RMS-normed and rotated to the
+// block's first position. A query scores each complete block before it as
+// sum_h relu(q_h . key) / sqrt(head_dim), q from q_proj (per-head RMS norm,
+// RoPE), and attends to the tokens of the top_k / kpool best blocks plus its
+// own incomplete block. Up to top_k + kpool - 1 tokens that is every earlier
+// token: dense causal attention.
+struct QsaConfig {
+  std::vector<bool> layers;  // compress_ratios[l] > 0
+  int32_t heads = 0;         // attention.indexer.head_count
+  int32_t head_dim = 0;      // attention.indexer.key_length
+  int32_t top_k = 0;         // attention.indexer.top_k (tokens)
+  int32_t kpool = 0;         // the compress ratio
+  bool enabled() const { return kpool > 0; }
+  bool on(int32_t l) const { return enabled() && l >= 0 && static_cast<size_t>(l) < layers.size() && layers[static_cast<size_t>(l)]; }
+  int32_t top_blocks() const { return top_k / kpool; }
+};
+
 // Precision is tracked per concept, never conflated. Weight dtypes are per
 // tensor (see TensorRegistry); these are the runtime-chosen compute types.
 struct PrecisionConfig {
@@ -195,6 +215,7 @@ struct ModelConfig {
   DeltaNetConfig delta_net;
   HyperConnConfig hyper;
   PleConfig ple;
+  QsaConfig qsa;
   // Multi-token prediction layers stored after the trunk (nextn_predict_layers):
   // blk.<num_layers ...> in the file, not run.
   int32_t nextn_layers = 0;

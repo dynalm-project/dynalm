@@ -26,6 +26,7 @@ std::string_view tensor_role_name(TensorRole r) {
       "hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject", "hc_attn_down_inject",
       "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject", "hc_ffn_down_inject",
       "ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d",
+      "indexer_q_proj", "indexer_k_proj", "indexer_q_norm", "indexer_k_norm",
       "nextn_eh_proj", "nextn_enorm", "nextn_hnorm", "nextn_hc_head_norm", "nextn_hc_head_down", "nextn_hc_head_up",
   };
   static_assert(std::size(kNames) == static_cast<size_t>(TensorRole::kCount));

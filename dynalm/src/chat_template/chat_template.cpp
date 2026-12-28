@@ -323,4 +323,11 @@ Result<std::string> ChatTemplate::apply(std::span<const ChatMessage> msgs, bool 
   return out;
 }
 
+std::string_view reply_opening(std::string_view prompt) {
+  for (std::string_view open : {std::string_view("<think>\n"), std::string_view("<think>")}) {
+    if (prompt.ends_with(open)) return open;
+  }
+  return {};
+}
+
 }  // namespace dynalm

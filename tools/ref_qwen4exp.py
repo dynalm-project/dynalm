@@ -10,10 +10,13 @@ head), the qwen4exp Gated DeltaNet (merged or separate projections), gated
 full attention with Q/K norm and partial NeoX RoPE (interleaved M-RoPE for
 text positions), the routed MoE with a sigmoid-gated shared expert, and the
 PLE (engram) n-gram hash embeddings with their gated, dilated-conv block
-(text tokens only). Dense attention only (exact up to 2051 tokens). With
---mtp, also the multi-token prediction layer (qwen4exp.cpp graph_mtp): row p
-reads the trunk's residual streams at p and the token at p + 1, at position
-p; its logits at the last prompt row (predicting the token after the next).
+(text tokens only), and the QSA sparse attention of the full-attention layers
+(build_qsa_sel / build_qsa_mask: fp16 indexer keys, blocks of compress_ratio
+tokens, the top_k / compress_ratio best blocks plus the query's own incomplete
+block; ties go to the earlier block). With --mtp, also the multi-token
+prediction layer (qwen4exp.cpp graph_mtp, dense attention): row p reads the
+trunk's residual streams at p and the token at p + 1, at position p; its
+logits at the last prompt row (predicting the token after the next).
 
     python tools/ref_qwen4exp.py tiny-qwen4exp.gguf --tokens 1 2 3 --steps 8 --out ref.txt
     (--engram FILE: the PLE table from a separate GGUF; --mtp: the MTP logits too)
@@ -72,6 +75,12 @@ class Model:
             n = g("full_attention_interval", 4)
             rec = [(l + 1) % n != 0 for l in range(self.L)]
         self.recurrent = [bool(x) for x in rec[: self.L]]
+        ratios = array_field(path, "qwen4exp.attention.compress_ratios") or []
+        self.qsa = [l < len(ratios) and ratios[l] > 0 for l in range(self.L)]
+        self.kpool = max([int(r) for r in ratios[: self.L]] + [0])
+        if self.kpool:
+            self.ix_heads, self.ix_dim = g("attention.indexer.head_count"), g("attention.indexer.key_length")
+            self.top_blocks = g("attention.indexer.top_k") // self.kpool
 
     def pair(self, merged, a, b, n_a):
         """Rows of a merged [a | b] weight, or the two separate weights."""
@@ -135,8 +144,36 @@ class Model:
         out = rms_norm(out, w[p + "ssm_norm.weight"], self.eps) * sigmoid(z.reshape(T, nv, sh))  # sigmoid gate
         return out.reshape(T, vd) @ w[p + "ssm_out.weight"].T
 
-    # qwen4exp.cpp build_layer_attn (dense).
-    def attention(self, a, p):
+    # qwen4exp.cpp build_qsa_sel + build_qsa_mask: which earlier tokens each token attends to.
+    def qsa_keep(self, a, p):
+        w = self.w
+        T, hd, nh, kp, top = a.shape[0], self.ix_dim, self.ix_heads, self.kpool, self.top_blocks
+        f16 = lambda x: x.astype(np.float16).astype(np.float32)  # the F16 indexer cache
+        kraw = f16(a @ w[p + "indexer.k_proj.weight"].T)  # raw keys: no norm, no rope
+        nb = T // kp
+        blk = kraw[: nb * kp].reshape(nb, kp, hd)
+        pooled = blk[:, 0].copy()
+        for j in range(1, kp):  # the mean of the members, summed in order
+            pooled = pooled + blk[:, j]
+        pooled = pooled * np.float32(1.0 / kp)
+        pooled = rms_norm(pooled, w[p + "indexer.k_norm.weight"], self.eps)
+        pooled = f16(rope(pooled[:, None, :], np.arange(nb) * kp, self.base, self.rot, "half")[:, 0])
+        q = (a @ w[p + "indexer.q_proj.weight"].T).reshape(T, nh, hd)
+        q = rope(rms_norm(q, w[p + "indexer.q_norm.weight"], self.eps), np.arange(T), self.base, self.rot, "half")
+        keep = np.zeros((T, T), bool)
+        for t in range(T):
+            nbt = (t + 1) // kp  # complete blocks, all at or before t
+            if nbt <= top:
+                keep[t, : t + 1] = True
+                continue
+            sc = (np.maximum(q[t] @ pooled[:nbt].T, 0) * np.float32(1 / np.sqrt(hd))).sum(0)
+            for b in sorted(range(nbt), key=lambda b: (-sc[b], b))[:top]:
+                keep[t, b * kp : (b + 1) * kp] = True
+            keep[t, nbt * kp : t + 1] = True  # the token's own incomplete block
+        return keep
+
+    # qwen4exp.cpp build_layer_attn: dense causal, or the QSA selection.
+    def attention(self, a, p, qsa=False):
         w = self.w
         T, NH, NKV, hd = a.shape[0], self.NH, self.NKV, self.hd
         qg = (a @ w[p + "attn_q.weight"].T).reshape(T, NH, 2 * hd)
@@ -150,6 +187,8 @@ class Model:
         k, v = np.repeat(k, rep, axis=1), np.repeat(v, rep, axis=1)
         s = np.einsum("thd,shd->hts", q, k) / np.float32(np.sqrt(hd))
         causal = np.arange(T)[None, :] <= np.arange(T)[:, None]
+        if qsa:
+            causal = self.qsa_keep(a, p)
         s = np.where(causal[None], s, -np.inf)
         s = np.exp(s - s.max(-1, keepdims=True))
         s /= s.sum(-1, keepdims=True)
@@ -207,7 +246,7 @@ class Model:
             if l in self.ple_layers:
                 R = self.ple(R, tokens, p)
             a, inj = self.hc_mix(R, p + "hc_attn", True)
-            y = self.deltanet(a, p) if self.recurrent[l] else self.attention(a, p)
+            y = self.deltanet(a, p) if self.recurrent[l] else self.attention(a, p, self.qsa[l])
             R = self.hc_combine(R, y, inj)
             f, inj = self.hc_mix(R, p + "hc_ffn", True)
             R = self.hc_combine(R, moe(f, w, p, self.n_used, True, silu), inj)

@@ -46,6 +46,9 @@ enum class DType : uint8_t {
   kIQ3_S,
   kIQ1_S,
   kIQ3_XXS,
+  // MXFP4 (OCP microscaling, ggml type 39): 32 FP4 (E2M1) values per block
+  // with one shared power-of-two E8M0 scale. gpt-oss and NemoChonk experts.
+  kMXFP4,
   kCount,
 };
 

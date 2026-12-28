@@ -108,6 +108,35 @@ Status read_qwen4exp(const GgufFile& f, const std::string& arch, ModelConfig& c)
     p.conv_kernel = static_cast<int32_t>(kernel);
     p.head_dim = static_cast<int32_t>(head_dim);
   }
+
+  // Sparse attention (QSA): one compress ratio for all its layers.
+  ENGINE_ASSIGN_OR_RETURN(int64_t ix_heads, arch_int_or(f, arch, "attention.indexer.head_count", 0));
+  if (ix_heads > 0) {
+    QsaConfig& q = c.qsa;
+    ENGINE_ASSIGN_OR_RETURN(int64_t ix_dim, arch_int(f, arch, "attention.indexer.key_length"));
+    ENGINE_ASSIGN_OR_RETURN(int64_t top_k, arch_int(f, arch, "attention.indexer.top_k"));
+    ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> ratios, arch_ints_or_empty(f, arch, "attention.compress_ratios"));
+    if (ix_heads > 256 || ix_dim <= 0 || ix_dim > 4096 || ix_dim % 2 != 0 || top_k <= 0 || top_k > (int64_t{1} << 30)) {
+      return Corrupt("qwen4exp: invalid attention.indexer.* hyperparameters");
+    }
+    int64_t kpool = 0;
+    q.layers.assign(static_cast<size_t>(c.num_layers), false);
+    for (int32_t l = 0; l < c.num_layers && static_cast<size_t>(l) < ratios.size(); ++l) {
+      const int64_t r = ratios[static_cast<size_t>(l)];
+      if (r <= 0) continue;
+      if (kpool != 0 && r != kpool) return Corrupt("qwen4exp: the sparse attention layers must share one compress ratio");
+      kpool = r;
+      q.layers[static_cast<size_t>(l)] = true;
+    }
+    if (kpool == 1 || kpool > 64 || (kpool > 0 && top_k % kpool != 0)) {
+      return Corrupt("qwen4exp: the compress ratio must be above 1 and divide attention.indexer.top_k");
+    }
+    q.heads = static_cast<int32_t>(ix_heads);
+    q.head_dim = static_cast<int32_t>(ix_dim);
+    q.top_k = static_cast<int32_t>(top_k);
+    q.kpool = static_cast<int32_t>(kpool);
+    if (kpool == 0) q = QsaConfig{};
+  }
   return Status::Ok();
 }
 
@@ -421,6 +450,10 @@ constexpr NameRole kLayer[] = {
     {"ple_norm_query.weight", TensorRole::kPleNormQuery},
     {"ple_norm_conv.weight", TensorRole::kPleNormConv},
     {"ple_conv1d.weight", TensorRole::kPleConv1d},
+    {"indexer.q_proj.weight", TensorRole::kIdxQProj},
+    {"indexer.k_proj.weight", TensorRole::kIdxKProj},
+    {"indexer.q_norm.weight", TensorRole::kIdxQNorm},
+    {"indexer.k_norm.weight", TensorRole::kIdxKNorm},
     {"nextn.eh_proj.weight", TensorRole::kNextnEhProj},
     {"nextn.enorm.weight", TensorRole::kNextnEnorm},
     {"nextn.hnorm.weight", TensorRole::kNextnHnorm},
@@ -465,6 +498,7 @@ std::string_view file_type_name(uint32_t ft) {
     case 32: return "BF16";
     case 36: return "TQ1_0";
     case 37: return "TQ2_0";
+    case 38: return "MXFP4_MOE";
     default: return "unknown";
   }
 }

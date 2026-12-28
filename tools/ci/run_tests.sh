@@ -22,6 +22,7 @@ TESTS=(
   dynacore/test_packed_8rows
   dynacore/test_int_kernels
   dynacore/test_qmm
+  dynacore/test_mxfp4
   dynacore/test_cpu_attention
   dynacore/test_thread_pool
   dynacore/test_ggml_device
@@ -65,7 +66,7 @@ for t in "${TESTS[@]}"; do
   fi
 done
 PY="$(command -v python3 || command -v python)"
-for t in tools/test_compare_engines.py tools/test_bench_analyze.py tools/test_bench_report.py tools/test_e2e_report.py tools/test_model_matrix.py tools/test_ab.py tools/test_llama_parity.py tools/test_moe_ssd_bench.py tools/test_release.py; do
+for t in tools/test_compare_engines.py tools/test_bench_analyze.py tools/test_bench_report.py tools/test_e2e_report.py tools/test_model_matrix.py tools/test_ab.py tools/test_llama_parity.py tools/test_moe_ssd_bench.py tools/test_release.py tools/test_quality_check.py; do
   out="$("$PY" "$t" 2>&1)"
   code=$?
   ran=$((ran + 1))

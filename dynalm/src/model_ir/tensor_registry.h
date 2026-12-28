@@ -129,6 +129,11 @@ enum class TensorRole : uint8_t {
   kPleNormQuery,  // [hc * hidden]
   kPleNormConv,   // [hc * hidden]
   kPleConv1d,     // [hc * hidden, ple conv_kernel]
+  // Sparse attention indexer (qwen4exp QSA) of a full-attention layer.
+  kIdxQProj,  // [indexer heads * indexer head_dim, hidden]
+  kIdxKProj,  // [indexer head_dim, hidden]
+  kIdxQNorm,  // [indexer head_dim]
+  kIdxKNorm,  // [indexer head_dim]
   // Multi-token prediction layer (blk.<trunk layers>.nextn.*, qwen4exp): kept
   // apart from the trunk (LoadedModel::mtp_weights, layer 0).
   kNextnEhProj,      // [hidden, 2 * hidden]: [enorm(embed) | hnorm(h)_s] -> hidden, per hc stream
