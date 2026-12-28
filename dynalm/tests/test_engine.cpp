@@ -1672,6 +1672,42 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
     CHECK(r->greedy == want_greedy);
     for (size_t i = 0; i < one.first.size(); ++i) CHECK(std::fabs(one.first[i] - r->first[i]) <= 1e-4f);
   }
+  // Speculative rollback (DeltaNet conv / delta-rule state, PLE token and conv
+  // history): a pass of 4 tokens kept back to after its first `keep`, then
+  // one more token, gives the logits of running only those tokens.
+  for (int32_t keep : {1, 2, 3}) {
+    const ModelConfig& mc = (*model)->config;
+    auto t = Transformer::create(mc, (*model)->weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 128), **dev);
+    CHECK(kv.ok());
+    std::vector<float> lg(static_cast<size_t>(mc.vocab_size) * 4), want(static_cast<size_t>(mc.vocab_size));
+    const std::vector<TokenId> pass = {12, 258, 34, 56}, next = {77};
+    const auto np = static_cast<int32_t>(prompt.size());
+    std::vector<int32_t> a, b;  // two sequences: speculative and plain
+    for (int i = 0; i < 2; ++i) {
+      a.push_back(*(*kv)->allocate());
+      b.push_back(*(*kv)->allocate());
+    }
+    for (const auto* blocks : {&a, &b}) {
+      const SeqBatch sb{prompt, 0, *blocks, true, 1};
+      CHECK((*t)->forward_batch({&sb, 1}, **kv, std::span(lg).first(static_cast<size_t>(mc.vocab_size))).ok());
+    }
+    (*t)->set_recurrent_checkpoints(3);
+    const SeqBatch sa{pass, np, a, true, 4};
+    CHECK((*t)->forward_batch({&sa, 1}, **kv, lg).ok());
+    CHECK((*t)->restore_recurrent(a[0], keep - 1).ok());
+    CHECK(!(*t)->restore_recurrent(a[0], keep - 1).ok());  // used up
+    const SeqBatch sb{std::span(pass).first(static_cast<size_t>(keep)), np, b, true, 1};
+    CHECK((*t)->forward_batch({&sb, 1}, **kv, want).ok());
+    const SeqBatch sa2{next, np + keep, a, true, 1}, sb2{next, np + keep, b, true, 1};
+    CHECK((*t)->forward_batch({&sb2, 1}, **kv, want).ok());
+    CHECK((*t)->forward_batch({&sa2, 1}, **kv, std::span(lg).first(static_cast<size_t>(mc.vocab_size))).ok());
+    float worst_rb = 0;
+    for (size_t i = 0; i < want.size(); ++i) worst_rb = std::max(worst_rb, std::fabs(lg[i] - want[i]));
+    if (worst_rb > 1e-4f) std::fprintf(stderr, "qwen4exp PLE rollback to row %d: max logit diff %g\n", keep - 1, worst_rb);
+    CHECK(worst_rb <= 1e-4f);
+  }
 
   auto open = [&](int32_t batch) {
     EngineOptions o;

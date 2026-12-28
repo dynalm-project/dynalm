@@ -13,7 +13,10 @@
 // file into an N MiB cache (models larger than RAM, as --experts-from-disk);
 // BENCH_TOKENS=N new tokens per run (default 96); BENCH_ADAPTIVE=0 fixes the
 // draft length at k (default: chosen per round from measured speed);
-// BENCH_NGRAM=0 skips the n-gram drafter.
+// BENCH_NGRAM=0 skips the n-gram drafter; BENCH_ORACLE=1 adds a drafter that
+// proposes the plain greedy tokens (all accepted: isolates the cost and the
+// arithmetic of multi-row verification); BENCH_INT8_ROWS=N sets the int8
+// activation rows (default: the engine's).
 
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +31,9 @@
 #include "dynacore/hardware/isa.h"
 #include "runtime/generator.h"
 #include "runtime/sequence.h"
+#include "runtime/engine.h"
 #include "runtime/speculative.h"
+#include "dynacore/cpu/qmm.h"
 #include "common/core.h"
 
 using namespace dynalm;
@@ -58,6 +63,22 @@ bool load(const std::string& path, CpuDevice& be, Model& out, bool mtp = false, 
   }
   out.kv = std::move(*kv);
   out.tf = std::move(*tf);
+  // The engine's int8 activation rows (EngineOptions::int8_decode_rows; on
+  // ARM64 every row count with the qmm kernels), so verification passes run
+  // the decode arithmetic per row. BENCH_INT8_ROWS=N overrides (-1: the plan default).
+  int64_t int8_rows = env_int("BENCH_INT8_ROWS", -2);
+  if (int8_rows == -2) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    int8_rows = dynacore::qmm::accelerated() && KernelPlan::defaults().qmm ? kQmmInt8Rows : kNeonInt8Rows;
+#else
+    int8_rows = -1;
+#endif
+  }
+  if (int8_rows >= 0) {
+    KernelPlan base = KernelPlan::defaults();
+    base.int8_decode_max_rows = static_cast<int32_t>(int8_rows);
+    out.tf->set_kernel_base(base);
+  }
   if (mtp) {
     if (Status st = out.tf->enable_mtp(out.m->mtp_weights); !st.ok()) {
       return std::fprintf(stderr, "MTP: %s\n", st.to_string().c_str()), false;
@@ -139,10 +160,47 @@ int main(int argc, char** argv) {
       const double tps = secs > 0 ? static_cast<double>(out.size() - 1) / secs : 0;
       std::printf("%-6s %-8s %9.1f %8.2fx %10.0f%% %10.2f %7s  (k %d)\n", name, std::string(d.name()).c_str(), tps,
                   tps / base, 100 * st.acceptance(), st.tokens_per_pass(), out == ref ? "yes" : "NO", st.final_k);
+      if (out != ref) {
+        // Where they part, and how close plain decoding's top two were there
+        // (recomputed by one prefill pass; a near tie is summation order).
+        size_t i = 0;
+        while (i < out.size() && i < ref.size() && out[i] == ref[i]) ++i;
+        std::vector<TokenId> ctx(prompt);
+        ctx.insert(ctx.end(), ref.begin(), ref.begin() + static_cast<std::ptrdiff_t>(i));
+        KvBlockTable kt(*target.kv);
+        std::vector<float> lg(static_cast<size_t>(target.m->config.vocab_size));
+        bool ok = kt.reserve(static_cast<int64_t>(ctx.size())).ok();
+        for (size_t b = 0; ok && b < ctx.size(); b += 64) {
+          const size_t n = std::min<size_t>(64, ctx.size() - b);
+          const SeqBatch sb{std::span(ctx).subspan(b, n), static_cast<int32_t>(b), kt.block_table(), b + n == ctx.size(), 1};
+          ok = target.tf->forward_batch({&sb, 1}, *target.kv, std::span(lg).first(b + n == ctx.size() ? lg.size() : 0)).ok();
+        }
+        if (ok && i < out.size() && i < ref.size()) {
+          std::printf("       first difference at token %zu: plain %d (%.4f), speculative %d (%.4f)\n", i, ref[i],
+                      lg[static_cast<size_t>(ref[i])], out[i], lg[static_cast<size_t>(out[i])]);
+        }
+      }
     };
     if (with_ngram) {
       NgramDrafter ngram;
       run(ngram);
+    }
+    if (env_int("BENCH_ORACLE", 0) != 0) {
+      // Drafts the plain greedy tokens themselves: every draft is accepted, so
+      // any difference comes from verifying several rows per pass.
+      struct Oracle final : Drafter {
+        const std::vector<TokenId>& want;
+        size_t base;
+        Oracle(const std::vector<TokenId>& w, size_t n) : want(w), base(n) {}
+        std::string_view name() const override { return "oracle"; }
+        void propose(std::span<const TokenId> ctx, int32_t kk, std::vector<TokenId>& out) override {
+          out.clear();
+          for (size_t i = ctx.size() - base; i < want.size() && static_cast<int32_t>(out.size()) < kk; ++i) {
+            out.push_back(want[i]);
+          }
+        }
+      } oracle(ref, prompt.size());
+      run(oracle);
     }
     if (use_mtp) {
       auto md = MtpDrafter::create(*target.tf, be, 4096);

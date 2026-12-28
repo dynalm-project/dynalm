@@ -7,9 +7,14 @@
   mixer), the qwen4exp Gated DeltaNet (tiled heads, beta/alpha halves, sigmoid gate, merged or
   separate projections), the per-layer n-gram embeddings (PLE / engram) with their table in the
   model, in a separate file (`--engram FILE`) or beside the model, the multi-token prediction
-  layer skipped, and the context capped at 2048 tokens (dense attention, exact below the sparse
+  layer not run by the trunk, and the context capped at 2048 tokens (dense attention, exact below the sparse
   indexer's range). Checked against a NumPy port of llama.cpp's qwen4exp graph
   (`tools/ref_qwen4exp.py`) on a tiny synthetic model.
+- Multi-token prediction (MTP) drafting for `qwen4exp`: the model's own MTP layer (`nextn`
+  tensors) drafts tokens for single-stream speculative decoding (`MtpDrafter`, `bench_speculative
+  MODEL mtp`). The MTP logits match a NumPy port of llama.cpp's MTP graph on a tiny model.
+  Speculative decoding on DeltaNet models now rolls the recurrent state back after rejected drafts,
+  so greedy output is the same with and without drafting. Not in `dynalm serve` / `run` yet.
 - `qwen35` and `qwen4` pre-tokenizers (llama.cpp's QWEN35 split; `qwen4` with ignore_merges).
   Token ids equal llama-tokenize (b13741) on a 152 KB mixed-script text with the Qwen4 vocabulary.
 - IQ3_XXS weights on the CPU (bit-exact with ggml's dequantization).
