@@ -18,8 +18,9 @@ constexpr int64_t kMB = 1000 * 1000;
 // Every URL resolved (HTTP 200) when it was added. Sizes are approximate, for
 // messages only. Supported architectures only (docs/dynalm.md). Plain names
 // (family:size) are the files measured in the December 2026 CPU sweep
-// (docs/perf/cpu-model-sweep-2026-12.md), except gemma3:270m and gemma3:1b;
-// a -q8_0 suffix is the 8-bit file the name gave before. Sorted by name.
+// (docs/perf/cpu-model-sweep-2026-12.md) or, from 10B up, the 6–16 GB sweep
+// (docs/perf/cpu-model-sweep-2026-12-6-16gb.md), except gemma3:270m and
+// gemma3:1b; a -q8_0 suffix is the 8-bit file the name gave before. Sorted by name.
 constexpr RegistryEntry kEntries[] = {
     {"aceinstruct:1.5b", "qwen2", "Q4_K_M",
      "https://huggingface.co/lmstudio-community/AceInstruct-1.5B-GGUF/resolve/main/"
@@ -48,6 +49,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/lmstudio-community/codegemma-7b-GGUF/resolve/main/"
      "codegemma-7b-Q4_K_M.gguf",
      5330 * kMB, "CodeGemma 7B"},
+    {"codellama:13b", "llama", "Q4_K_M",
+     "https://huggingface.co/mradermacher/CodeLlama-13b-Instruct-hf-GGUF/resolve/main/"
+     "CodeLlama-13b-Instruct-hf.Q4_K_M.gguf",
+     7871 * kMB, "CodeLlama 13B Instruct"},
     {"codellama:7b", "llama", "Q4_K_M",
      "https://huggingface.co/QuantFactory/CodeLlama-7b-Instruct-hf-GGUF/resolve/main/"
      "CodeLlama-7b-Instruct-hf.Q4_K_M.gguf",
@@ -64,6 +69,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/QuantFactory/DeepScaleR-1.5B-Preview-GGUF/resolve/main/"
      "DeepScaleR-1.5B-Preview.Q4_K_M.gguf",
      1117 * kMB, "DeepScaleR 1.5B Preview"},
+    {"deepseek-coder-v2:16b", "deepseek2", "Q4_K_M",
+     "https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/"
+     "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+     10362 * kMB, "DeepSeek Coder V2 Lite Instruct"},
     {"deepseek-coder:1.3b", "llama", "Q4_K_M",
      "https://huggingface.co/mradermacher/deepseek-coder-1.3b-instruct-i1-GGUF/resolve/main/"
      "deepseek-coder-1.3b-instruct.i1-Q4_K_M.gguf",
@@ -80,6 +89,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/"
      "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
      1117 * kMB, "DeepSeek R1 Distill Qwen 1.5B"},
+    {"deepseek-r1:14b", "qwen2", "Q4_K_M",
+     "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF/resolve/main/"
+     "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+     8987 * kMB, "DeepSeek R1 Distill Qwen 14B"},
     {"deepseek-r1:7b", "qwen2", "Q4_K_M",
      "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/main/"
      "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
@@ -96,6 +109,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Dolphin3.0-Llama3.1-8B-GGUF/resolve/main/"
      "Dolphin3.0-Llama3.1-8B-Q4_K_M.gguf",
      4921 * kMB, "Dolphin3.0 Llama3.1 8B"},
+    {"falcon3:10b", "llama", "Q4_K_M",
+     "https://huggingface.co/bartowski/Falcon3-10B-Instruct-GGUF/resolve/main/"
+     "Falcon3-10B-Instruct-Q4_K_M.gguf",
+     6292 * kMB, "Falcon3 10B Instruct"},
     {"falcon3:1b", "llama", "Q4_K_M",
      "https://huggingface.co/bartowski/Falcon3-1B-Instruct-GGUF/resolve/main/"
      "Falcon3-1B-Instruct-Q4_K_M.gguf",
@@ -114,6 +131,13 @@ constexpr RegistryEntry kEntries[] = {
     {"gemma2:9b-base", "gemma2", "Q4_K_M",
      "https://huggingface.co/fedric95/gemma-2-9b-GGUF/resolve/main/gemma-2-9b-Q4_K_M.gguf",
      5761 * kMB, "Gemma 2 9B"},
+    {"gemma3:12b", "gemma3", "Q4_K_M",
+     "https://huggingface.co/ggml-org/gemma-3-12b-it-GGUF/resolve/main/gemma-3-12b-it-Q4_K_M.gguf",
+     7301 * kMB, "Gemma 3 12B Instruct"},
+    {"gemma3:12b-base", "gemma3", "Q4_K_M",
+     "https://huggingface.co/mradermacher/gemma-3-12b-pt-GGUF/resolve/main/"
+     "gemma-3-12b-pt.Q4_K_M.gguf",
+     7301 * kMB, "Gemma 3 12B base"},
     {"gemma3:1b", "gemma3", "Q4_K_M",
      "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf",
      806 * kMB, "Gemma 3 1B instruct (Gemma license)"},
@@ -188,9 +212,16 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Hermes-3-Llama-3.1-8B-GGUF/resolve/main/"
      "Hermes-3-Llama-3.1-8B-Q4_K_M.gguf",
      4921 * kMB, "Hermes 3 Llama 3.1 8B"},
+    {"januscoder:14b", "qwen3", "Q4_K_M",
+     "https://huggingface.co/unsloth/JanusCoder-14B-GGUF/resolve/main/JanusCoder-14B-Q4_K_M.gguf",
+     8998 * kMB, "JanusCoder 14B"},
     {"januscoder:8b", "qwen3", "Q4_K_M",
      "https://huggingface.co/unsloth/JanusCoder-8B-GGUF/resolve/main/JanusCoder-8B-Q4_K_M.gguf",
      5028 * kMB, "JanusCoder 8B"},
+    {"llama2:13b", "llama", "Q4_K_M",
+     "https://huggingface.co/QuantFactory/Llama-2-13b-chat-hf-GGUF/resolve/main/"
+     "Llama-2-13b-chat-hf.Q4_K_M.gguf",
+     7871 * kMB, "Llama 2 13B chat"},
     {"llama2:7b", "llama", "Q4_K_M",
      "https://huggingface.co/QuantFactory/Llama-2-7b-chat-hf-GGUF/resolve/main/"
      "Llama-2-7b-chat-hf.Q4_K_M.gguf",
@@ -237,6 +268,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Mistral-NeMo-Minitron-8B-Instruct-GGUF/resolve/main/"
      "Mistral-NeMo-Minitron-8B-Instruct-Q4_K_M.gguf",
      5145 * kMB, "Mistral NeMo Minitron 8B Instruct"},
+    {"mistral-nemo:12b", "llama", "Q4_K_M",
+     "https://huggingface.co/bartowski/Mistral-Nemo-Instruct-2407-GGUF/resolve/main/"
+     "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+     7473 * kMB, "Mistral Nemo Instruct 2407 GGUF"},
     {"mistral:7b", "mistral", "Q4_K_M",
      "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/"
      "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
@@ -261,6 +296,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/lmstudio-community/OpenReasoning-Nemotron-1.5B-GGUF/resolve/main/"
      "OpenReasoning-Nemotron-1.5B-Q4_K_M.gguf",
      986 * kMB, "OpenReasoning Nemotron 1.5B"},
+    {"openreasoning-nemotron:14b", "qwen2", "Q4_K_M",
+     "https://huggingface.co/lmstudio-community/OpenReasoning-Nemotron-14B-GGUF/resolve/main/"
+     "OpenReasoning-Nemotron-14B-Q4_K_M.gguf",
+     8987 * kMB, "OpenReasoning Nemotron 14B"},
     {"openthinker:7b", "qwen2", "Q4_K_M",
      "https://huggingface.co/bartowski/OpenThinker-7B-GGUF/resolve/main/OpenThinker-7B-Q4_K_M.gguf",
      4683 * kMB, "OpenThinker 7B"},
@@ -271,6 +310,14 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/"
      "Phi-3.5-mini-instruct-Q4_K_M.gguf",
      2393 * kMB, "Phi 3.5 mini instruct"},
+    {"phi3:14b", "phi3", "Q4_K_M",
+     "https://huggingface.co/bartowski/Phi-3-medium-4k-instruct-GGUF/resolve/main/"
+     "Phi-3-medium-4k-instruct-Q4_K_M.gguf",
+     8568 * kMB, "Phi 3 medium 4k instruct"},
+    {"phi3:14b-128k", "phi3", "Q4_K_M",
+     "https://huggingface.co/bartowski/Phi-3-medium-128k-instruct-GGUF/resolve/main/"
+     "Phi-3-medium-128k-instruct-Q4_K_M.gguf",
+     8568 * kMB, "Phi 3 medium 128k instruct"},
     {"phi3:3.8b", "phi3", "Q4_K_M",
      "https://huggingface.co/bartowski/Phi-3-mini-4k-instruct-GGUF/resolve/main/"
      "Phi-3-mini-4k-instruct-Q4_K_M.gguf",
@@ -283,6 +330,16 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/lmstudio-community/Phi-4-mini-instruct-GGUF/resolve/main/"
      "Phi-4-mini-instruct-Q4_K_M.gguf",
      2492 * kMB, "Phi 4 mini instruct"},
+    {"phi4-reasoning:14b", "phi3", "Q4_K_M",
+     "https://huggingface.co/unsloth/Phi-4-reasoning-GGUF/resolve/main/phi-4-reasoning-Q4_K_M.gguf",
+     9052 * kMB, "Phi 4 reasoning"},
+    {"phi4-reasoning:14b-plus", "phi3", "Q4_K_M",
+     "https://huggingface.co/unsloth/Phi-4-reasoning-plus-GGUF/resolve/main/"
+     "Phi-4-reasoning-plus-Q4_K_M.gguf",
+     9052 * kMB, "Phi 4 reasoning plus"},
+    {"phi4:14b", "phi3", "Q4_K_M",
+     "https://huggingface.co/bartowski/phi-4-GGUF/resolve/main/phi-4-Q4_K_M.gguf",
+     9052 * kMB, "Phi 4"},
     {"qwen2.5-coder:0.5b", "qwen2", "Q4_K_M",
      "https://huggingface.co/bartowski/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/"
      "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M.gguf",
@@ -295,6 +352,14 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/QuantFactory/Qwen2.5-Coder-1.5B-GGUF/resolve/main/"
      "Qwen2.5-Coder-1.5B.Q4_K_M.gguf",
      986 * kMB, "Qwen2.5 Coder 1.5B"},
+    {"qwen2.5-coder:14b", "qwen2", "Q4_K_M",
+     "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF/resolve/main/"
+     "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+     8987 * kMB, "Qwen2.5 Coder 14B Instruct"},
+    {"qwen2.5-coder:14b-base", "qwen2", "Q4_K_M",
+     "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-GGUF/resolve/main/"
+     "Qwen2.5-Coder-14B-Q4_K_M.gguf",
+     8987 * kMB, "Qwen2.5 Coder 14B"},
     {"qwen2.5-coder:3b", "qwen2", "Q4_K_M",
      "https://huggingface.co/unsloth/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/"
      "Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf",
@@ -338,6 +403,14 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/"
      "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
      986 * kMB, "Qwen2.5 1.5B Instruct"},
+    {"qwen2.5:14b", "qwen2", "Q4_K_M",
+     "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/"
+     "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+     8987 * kMB, "Qwen2.5 14B Instruct"},
+    {"qwen2.5:14b-1m", "qwen2", "Q4_K_M",
+     "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-1M-GGUF/resolve/main/"
+     "Qwen2.5-14B-Instruct-1M-Q4_K_M.gguf",
+     8987 * kMB, "Qwen2.5 14B Instruct 1M"},
     {"qwen2.5:3b", "qwen2", "Q4_K_M",
      "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/"
      "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
@@ -377,6 +450,9 @@ constexpr RegistryEntry kEntries[] = {
     {"qwen3:1.7b-q8_0", "qwen3", "Q8_0",
      "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf",
      1830 * kMB, "Qwen3 1.7B (thinking model), 8-bit"},
+    {"qwen3:14b", "qwen3", "Q4_K_M",
+     "https://huggingface.co/ggml-org/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf",
+     8998 * kMB, "Qwen3 14B"},
     {"qwen3:4b", "qwen3", "Q4_K_M",
      "https://huggingface.co/ggml-org/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
      2497 * kMB, "Qwen3 4B"},
@@ -391,6 +467,10 @@ constexpr RegistryEntry kEntries[] = {
     {"qwen3:8b", "qwen3", "Q4_K_M",
      "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
      5028 * kMB, "Qwen3 8B"},
+    {"qwen:14b", "qwen2", "Q4_K_M",
+     "https://huggingface.co/mradermacher/Qwen1.5-14B-Chat-i1-GGUF/resolve/main/"
+     "Qwen1.5-14B-Chat.i1-Q4_K_M.gguf",
+     9191 * kMB, "Qwen1.5 14B chat"},
     {"qwen:7b", "qwen2", "Q4_K_M",
      "https://huggingface.co/bartowski/Qwen1.5-7B-Chat-GGUF/resolve/main/"
      "Qwen1.5-7B-Chat-Q4_K_M.gguf",
@@ -432,6 +512,10 @@ constexpr RegistryEntry kEntries[] = {
     {"smollm:135m-base", "llama", "Q4_K_M",
      "https://huggingface.co/QuantFactory/SmolLM-135M-GGUF/resolve/main/SmolLM-135M.Q4_K_M.gguf",
      105 * kMB, "SmolLM 135M"},
+    {"solar:10.7b", "llama", "Q4_K_M",
+     "https://huggingface.co/QuantFactory/SOLAR-10.7B-Instruct-v1.0-GGUF/resolve/main/"
+     "SOLAR-10.7B-Instruct-v1.0.Q4_K_M.gguf",
+     6464 * kMB, "SOLAR 10.7B Instruct"},
     {"starling-lm:7b", "mistral", "Q4_K_M",
      "https://huggingface.co/bartowski/Starling-LM-7B-beta-GGUF/resolve/main/"
      "Starling-LM-7B-beta-Q4_K_M.gguf",
@@ -452,6 +536,13 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/QuantFactory/vicuna-7b-v1.5-GGUF/resolve/main/"
      "vicuna-7b-v1.5.Q4_K_M.gguf",
      4081 * kMB, "Vicuna 7B v1.5"},
+    {"virtuoso-lite:10b", "llama", "Q4_K_M",
+     "https://huggingface.co/bartowski/Virtuoso-Lite-GGUF/resolve/main/Virtuoso-Lite-Q4_K_M.gguf",
+     6292 * kMB, "Virtuoso Lite 10B"},
+    {"wizardlm:13b", "llama", "Q4_K_M",
+     "https://huggingface.co/mradermacher/WizardLM-13B-V1.2-i1-GGUF/resolve/main/"
+     "WizardLM-13B-V1.2.i1-Q4_K_M.gguf",
+     7871 * kMB, "WizardLM 13B v1.2"},
     {"yi:9b", "llama", "Q4_K_M",
      "https://huggingface.co/bartowski/Yi-1.5-9B-Chat-GGUF/resolve/main/Yi-1.5-9B-Chat-Q4_K_M.gguf",
      5329 * kMB, "Yi 1.5 9B Chat"},

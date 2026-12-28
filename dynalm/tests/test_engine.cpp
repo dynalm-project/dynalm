@@ -826,6 +826,10 @@ void test_device_selection(const std::string& dir, bool gpu_usable, DeviceKind g
   CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
   c.architecture = "gemma3";
   CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
+  c.architecture = "qwen3moe";  // Q/K norm with routed experts (Qwen3-30B-A3B)
+  c.moe.num_experts = 8;
+  CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
+  c.moe.num_experts = 0;
   c.architecture = "olmo2";  // not verified on the GPU
   CHECK(!gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
   c = base;
@@ -865,6 +869,18 @@ void test_device_selection(const std::string& dir, bool gpu_usable, DeviceKind g
   {
     // Qwen3 (per-head Q/K norm): the GPU when one is usable; deterministic.
     auto e = on(qwen3, true, gpu_kind);
+    CHECK(e.ok());
+    CHECK(is_gpu(**e) == gpu_usable);
+    const Out o = gen(**e, kPrompts[0], 8), o2 = gen(**e, kPrompts[0], 8);
+    CHECK(o.finish == StreamFinish::kLength && o.tokens == 8 && o.text == o2.text);
+  }
+  {
+    // Qwen3-MoE (Q/K norm and routed experts): the GPU too, deterministic.
+    const std::string moe = dir + "/tiny-qwen3moe.gguf";
+    test::TinyModelSpec m;
+    m.experts = 4;
+    CHECK(test::write_file(moe, test::tiny_model_gguf(m)));
+    auto e = on(moe, true, gpu_kind);
     CHECK(e.ok());
     CHECK(is_gpu(**e) == gpu_usable);
     const Out o = gen(**e, kPrompts[0], 8), o2 = gen(**e, kPrompts[0], 8);
@@ -1132,6 +1148,37 @@ void test_fused_qkv(const std::filesystem::path& dir, DeviceKind dev) {
     return std::move(*e);
   };
   auto a = open(g_model), b = open(fused);
+  for (const char* p : {"alpha beta", "the quick brown fox jumps over"}) {
+    const Out x = gen(*a, p, 16), y = gen(*b, p, 16);
+    CHECK(y.finish == StreamFinish::kLength && x.text == y.text);
+  }
+}
+
+// A head size other than hidden / heads (Mistral-Nemo: 5120 wide, 32 heads of
+// 128). Early conversions omit attention.key_length and write
+// rope.dimension_count = hidden / heads; the loader then takes the head size
+// from attn_q and caps RoPE at one head, giving the same text as a file with
+// the keys.
+void test_head_dim_without_key_length(const std::filesystem::path& dir) {
+  test::TinyModelSpec spec;
+  spec.head_dim = 16;  // hidden 128 / 4 heads would be 32
+  const std::string with_keys = (dir / "tiny-headdim-keys.gguf").string();
+  CHECK(test::write_file(with_keys, test::tiny_model_gguf(spec)));
+  spec.key_length = 0;
+  const std::string without = (dir / "tiny-headdim-nokeys.gguf").string();
+  CHECK(test::write_file(without, test::tiny_model_gguf(spec)));
+  auto open = [&](const std::string& path) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    auto e = Engine::create(o);
+    if (!e.ok()) std::fprintf(stderr, "head_dim %s: %s\n", path.c_str(), e.status().to_string().c_str());
+    CHECK(e.ok());
+    return std::move(*e);
+  };
+  auto a = open(with_keys), b = open(without);
   for (const char* p : {"alpha beta", "the quick brown fox jumps over"}) {
     const Out x = gen(*a, p, 16), y = gen(*b, p, 16);
     CHECK(y.finish == StreamFinish::kLength && x.text == y.text);
@@ -2690,6 +2737,8 @@ int main() {
     test_qwen4exp_ple(dir);
     std::printf("  qwen4exp PLE: logits == NumPy reference, chunked / batched == one pass, table in the model, "
                 "--engram or beside it\n");
+    test_head_dim_without_key_length(dir);
+    std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);

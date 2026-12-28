@@ -13,6 +13,10 @@
 - `qwen35` and `qwen4` pre-tokenizers (llama.cpp's QWEN35 split; `qwen4` with ignore_merges).
   Token ids equal llama-tokenize (b13741) on a 152 KB mixed-script text with the Qwen4 vocabulary.
 - IQ3_XXS weights on the CPU (bit-exact with ggml's dequantization).
+- 24 model names from 10B to 16B (116 → 140 names), for example `dynalm pull qwen2.5-coder:14b`,
+  `phi4:14b`, `gemma3:12b` and `llama2:13b`. Each downloads the exact file measured in the 6–16 GB
+  CPU sweep ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)):
+  at least 1.2× llama.cpp per request with 1 and 4 users on an Apple M4 Pro CPU.
 - `bert` (`bge`) architecture support on CPU for `/v1/embeddings`: learned
   `position_embd.weight`, no RoPE, plain GELU MLP with biases, separate Q/K/V with biases,
   default CLS pooling, and `[CLS]` / `seperator_token_id` / `[SEP]` tokenizer fallback.
@@ -21,6 +25,19 @@
   `token_types` + `token_embd_norm`, post-LayerNorm (`attn_output_norm`, `layer_output_norm`),
   fused QKV, NEOX RoPE, and SwiGLU FFN. Verified against `llama.cpp` b13633 on
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
+
+### Fixed
+- The cpp-httplib download retries at configure time now work. Each attempt used
+  `EXPECTED_HASH`, and a failed attempt raised a CMake error that failed the configure step even when
+  a later attempt succeeded, so one transient HTTP error from `raw.githubusercontent.com` broke the
+  build. The hash is now checked after the download. CI also caches the header.
+- Qwen3-MoE models (`qwen3moe`, for example Qwen3-30B-A3B) now run on Metal instead of falling
+  back to the CPU. Checked with bench_gpu_accuracy on Qwen3-30B-A3B Q3_K_M: mean KL 0.0018 nats,
+  top-1 agreement 99.47% with the CPU reference, greedy output identical for 64 tokens on 4 prompts.
+- GGUF files that omit `attention.key_length` although the head size is not
+  hidden / heads (early Mistral-Nemo-Instruct-2407 conversions: 5120 wide, 32 heads of 128) now
+  load: the head size comes from `blk.0.attn_q`, and `rope.dimension_count` is capped at the head
+  size. They failed with "weight attn_q (layer 0) has shape [4096, 5120], expected [5120, 5120]".
 
 ## [0.7.1] - 2026-12-23
 

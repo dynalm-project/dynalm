@@ -79,7 +79,8 @@ if(ENABLE_SERVER)
   # pinned version; checked against the hash below).
   # v0.61.0: the 0.1.4 pin (v0.18.3) is affected by published advisories, among them
   # header shadowing, CRLF injection and unbounded allocation (docs/security.md, S9).
-  set(DYNALM_HTTPLIB_HEADER "" CACHE FILEPATH "Local cpp-httplib v0.61.0 httplib.h (offline builds)")
+  # The DYNALM_HTTPLIB_HEADER environment variable sets the default (CI caches the header there).
+  set(DYNALM_HTTPLIB_HEADER "$ENV{DYNALM_HTTPLIB_HEADER}" CACHE FILEPATH "Local cpp-httplib v0.61.0 httplib.h (offline builds)")
   set(_httplib_dir ${CMAKE_BINARY_DIR}/_deps/httplib)
   set(_httplib_sha256 bc77114769db3b3c97e4a6d753dab797c3cadaaa48beead3806298b09702df18)
   # A header left in the build tree by an earlier pin (or modified) is re-verified, not trusted.
@@ -98,21 +99,33 @@ if(ENABLE_SERVER)
     file(COPY "${DYNALM_HTTPLIB_HEADER}" DESTINATION ${_httplib_dir})
   endif()
   if(NOT EXISTS ${_httplib_dir}/httplib.h)
-    # A few attempts: transient DNS / connection failures are common in
-    # containers and CI.
-    foreach(_attempt 1 2 3 4)
-      file(DOWNLOAD https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.61.0/httplib.h ${_httplib_dir}/httplib.h
-           EXPECTED_HASH SHA256=${_httplib_sha256}
+    # A few attempts: transient DNS / connection / HTTP errors are common in
+    # containers and CI. The hash is checked after the download, not with
+    # EXPECTED_HASH: on a failed download EXPECTED_HASH raises a CMake error,
+    # which fails the configure step even when a later attempt succeeds.
+    set(_httplib_tmp ${_httplib_dir}/httplib.h.part)
+    set(_httplib_err "")
+    foreach(_attempt 1 2 3 4 5)
+      file(REMOVE ${_httplib_tmp})
+      file(DOWNLOAD https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.61.0/httplib.h ${_httplib_tmp}
            TLS_VERIFY ON TIMEOUT 60 STATUS _dl)
       list(GET _dl 0 _dl_code)
       if(_dl_code EQUAL 0)
-        break()
+        file(SHA256 ${_httplib_tmp} _dl_hash)
+        if(_dl_hash STREQUAL _httplib_sha256)
+          file(RENAME ${_httplib_tmp} ${_httplib_dir}/httplib.h)
+          break()
+        endif()
+        set(_httplib_err "SHA256 mismatch (got ${_dl_hash})")
+      else()
+        set(_httplib_err "${_dl}")
       endif()
-      message(STATUS "cpp-httplib download attempt ${_attempt} failed: ${_dl}")
-      execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 3)
+      message(STATUS "cpp-httplib download attempt ${_attempt} failed: ${_httplib_err}")
+      execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 5)
     endforeach()
-    if(NOT _dl_code EQUAL 0)
-      message(FATAL_ERROR "failed to download cpp-httplib: ${_dl} "
+    file(REMOVE ${_httplib_tmp})
+    if(NOT EXISTS ${_httplib_dir}/httplib.h)
+      message(FATAL_ERROR "failed to download cpp-httplib: ${_httplib_err} "
                           "(offline? pass -DDYNALM_HTTPLIB_HEADER=/path/to/httplib.h or -DENABLE_SERVER=OFF)")
     endif()
   endif()

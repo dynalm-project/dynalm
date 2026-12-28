@@ -52,6 +52,7 @@ jobs:
           - { name: windows-arm64 (MSVC, NEON), os: windows-11-arm, preset: msvc-release, msvc_arch: arm64 }
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - name: Install toolchain (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang
@@ -90,6 +91,7 @@ jobs:
         preset: [linux-asan-ubsan, linux-tsan]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - name: Allow TSAN on recent kernels
         if: matrix.preset == 'linux-tsan'
@@ -118,6 +120,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - run: brew install ninja
       - run: cmake --preset macos-metal
       - run: cmake --build --preset macos-metal
@@ -143,6 +146,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - run: sudo apt-get update && sudo apt-get install -y ninja-build libvulkan-dev glslc spirv-headers mesa-vulkan-drivers
       - run: cmake --preset linux-vulkan
       - run: cmake --build --preset linux-vulkan
@@ -171,6 +175,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - run: sudo apt-get update && sudo apt-get install -y ninja-build nvidia-cuda-toolkit
       - run: cmake --preset linux-cuda -DCMAKE_CUDA_ARCHITECTURES=75
       - run: cmake --build --preset linux-cuda
@@ -182,6 +187,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - name: Secret scan (tracked files)
         run: python3 tools/ci/scan_secrets.py
@@ -218,6 +224,7 @@ jobs:
           - { name: windows-x86_64-vulkan, os: windows-2022, vulkan: true, cmake_args: -DENABLE_VULKAN=ON }
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/httplib
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build
       - if: runner.os == 'macOS'

@@ -1,0 +1,28 @@
+name: cpp-httplib header
+description: >
+  Restore the pinned cpp-httplib header from the Actions cache (downloading it on a miss) and
+  point DYNALM_HTTPLIB_HEADER at it, so CMake does not download it on every job.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/httplib
+        key: cpp-httplib-v0.61.0-bc77114769db3b3c
+    - shell: bash
+      run: |
+        dir="${RUNNER_TEMP}/httplib"
+        want=bc77114769db3b3c97e4a6d753dab797c3cadaaa48beead3806298b09702df18
+        mkdir -p "$dir"
+        have() { [ -f "$dir/httplib.h" ] && [ "$(cmake -E sha256sum "$dir/httplib.h" | cut -d' ' -f1)" = "$want" ]; }
+        if ! have; then
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/httplib.h" \
+            https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.61.0/httplib.h || true
+        fi
+        if have; then
+          echo "DYNALM_HTTPLIB_HEADER=$dir/httplib.h" >> "$GITHUB_ENV"
+        else
+          # Leave it to CMake, which retries on its own.
+          rm -f "$dir/httplib.h"
+          echo "::warning::cpp-httplib header not cached; CMake will download it"
+        fi

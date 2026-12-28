@@ -36,6 +36,11 @@ struct TinyModelSpec {
   // Routed mixture of experts (qwen3moe, implies qwen3): `experts` experts of
   // FFN `expert_ffn` per layer, `experts_used` per token, no dense FFN.
   int32_t experts = 0, experts_used = 2, expert_ffn = 64;
+  // Per-head Q/K/V size; 0: hidden / heads. key_length: 1 writes
+  // attention.key_length/value_length, 0 omits them and writes
+  // rope.dimension_count = hidden / heads, as early Mistral-Nemo conversions do.
+  int32_t head_dim = 0;
+  int key_length = 1;
 };
 
 class GgufWriter {
@@ -241,6 +246,12 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
   w.kv_u32(a + ".attention.head_count_kv", static_cast<uint32_t>(m.kv_heads));
   w.kv_f32(a + ".rope.freq_base", 10000.0f);
   w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  if (m.head_dim > 0 && m.key_length == 1) {
+    w.kv_u32(a + ".attention.key_length", static_cast<uint32_t>(m.head_dim));
+    w.kv_u32(a + ".attention.value_length", static_cast<uint32_t>(m.head_dim));
+  } else if (m.head_dim > 0) {
+    w.kv_u32(a + ".rope.dimension_count", static_cast<uint32_t>(m.hidden / m.heads));
+  }
   if (moe) {
     w.kv_u32(a + ".expert_count", static_cast<uint32_t>(m.experts));
     w.kv_u32(a + ".expert_used_count", static_cast<uint32_t>(m.experts_used));
@@ -278,20 +289,21 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
     return v;
   };
   const auto H = static_cast<uint64_t>(m.hidden), F = static_cast<uint64_t>(m.ffn);
-  const uint64_t hd = H / static_cast<uint64_t>(m.heads), kvd = hd * static_cast<uint64_t>(m.kv_heads);
+  const uint64_t hd = m.head_dim > 0 ? static_cast<uint64_t>(m.head_dim) : H / static_cast<uint64_t>(m.heads);
+  const uint64_t Q = hd * static_cast<uint64_t>(m.heads), kvd = hd * static_cast<uint64_t>(m.kv_heads);
   w.tensor("token_embd.weight", 8, {H, static_cast<uint64_t>(vocab)}, q8_0_bytes(rnd(H * static_cast<uint64_t>(vocab), 1.0f)));
   w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
   for (int l = 0; l < m.layers; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
-    std::vector<float> wq = rnd(H * H, 0.15f), wk = rnd(H * kvd, 0.15f), wv = rnd(H * kvd, 0.15f);
+    std::vector<float> wq = rnd(H * Q, 0.15f), wk = rnd(H * kvd, 0.15f), wv = rnd(H * kvd, 0.15f);
     if (m.fused_qkv) {
       std::vector<float> qkv = wq;
       qkv.insert(qkv.end(), wk.begin(), wk.end());
       qkv.insert(qkv.end(), wv.begin(), wv.end());
-      w.tensor(p + "attn_qkv.weight", 8, {H, H + 2 * kvd}, q8_0_bytes(qkv));
+      w.tensor(p + "attn_qkv.weight", 8, {H, Q + 2 * kvd}, q8_0_bytes(qkv));
     } else {
-      w.tensor(p + "attn_q.weight", 8, {H, H}, q8_0_bytes(wq));
+      w.tensor(p + "attn_q.weight", 8, {H, Q}, q8_0_bytes(wq));
       w.tensor(p + "attn_k.weight", 8, {H, kvd}, q8_0_bytes(wk));
       w.tensor(p + "attn_v.weight", 8, {H, kvd}, q8_0_bytes(wv));
     }
@@ -299,18 +311,18 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
       w.tensor(p + "attn_q_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
       w.tensor(p + "attn_k_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
     } else {
-      std::vector<float> bq = rnd(H, 0.05f), bk = rnd(kvd, 0.05f), bv = rnd(kvd, 0.05f);
+      std::vector<float> bq = rnd(Q, 0.05f), bk = rnd(kvd, 0.05f), bv = rnd(kvd, 0.05f);
       if (m.fused_qkv) {
         bq.insert(bq.end(), bk.begin(), bk.end());
         bq.insert(bq.end(), bv.begin(), bv.end());
-        w.tensor(p + "attn_qkv.bias", 0, {H + 2 * kvd}, f32_bytes(bq));
+        w.tensor(p + "attn_qkv.bias", 0, {Q + 2 * kvd}, f32_bytes(bq));
       } else {
-        w.tensor(p + "attn_q.bias", 0, {H}, f32_bytes(bq));
+        w.tensor(p + "attn_q.bias", 0, {Q}, f32_bytes(bq));
         w.tensor(p + "attn_k.bias", 0, {kvd}, f32_bytes(bk));
         w.tensor(p + "attn_v.bias", 0, {kvd}, f32_bytes(bv));
       }
     }
-    w.tensor(p + "attn_output.weight", 8, {H, H}, q8_0_bytes(rnd(H * H, 0.1f)));
+    w.tensor(p + "attn_output.weight", 8, {Q, H}, q8_0_bytes(rnd(Q * H, 0.1f)));
     w.tensor(p + "ffn_norm.weight", 0, {H}, f32_bytes(ones(H)));
     if (moe) {
       const auto E = static_cast<uint64_t>(m.experts), EF = static_cast<uint64_t>(m.expert_ffn);
