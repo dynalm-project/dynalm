@@ -17,6 +17,12 @@
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
 ### Fixed
+- Metal: MoE decode is faster. The routed-expert graph is now built in the order ggml-metal fuses
+  (top-k routing in one kernel, the weighted expert sum in one kernel), and paged attention reads
+  only the KV cells from the lowest to the highest block in use, not every cell from the start of
+  the pool (blocks held by the prefix cache pushed new requests to ever higher cells). Qwen3-30B-A3B
+  Q3_K_M on an M4 Pro: 40.0 -> 42.0 tok/s with 1 user and 52.2 -> 56.0 with 4 users (llama.cpp
+  b11695: 43.0 and 59.9 in the same session).
 - The cpp-httplib download retries at configure time now work. Each attempt used
   `EXPECTED_HASH`, and a failed attempt raised a CMake error that failed the configure step even when
   a later attempt succeeded, so one transient HTTP error from `raw.githubusercontent.com` broke the
