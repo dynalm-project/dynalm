@@ -9,9 +9,8 @@
 // and PLE gammas already include the +1, and pairs of projections may be
 // merged into one weight.
 //
-// Not run yet: the sparse attention indexer (exact dense attention up to 2051
-// tokens, so the context is capped at 2048) and the multi-token prediction
-// layer (skipped by the loader).
+// The full-attention layers run the sparse attention indexer (QsaConfig).
+// Not run: the multi-token prediction layer (skipped by the loader).
 
 #include <algorithm>
 #include <array>
@@ -23,10 +22,6 @@
 
 namespace dynalm {
 namespace {
-
-// The indexer picks every visible key block while there are at most 512 of
-// them (blocks of 4 tokens), which is dense causal attention up to 2051 tokens.
-constexpr int64_t kDenseContext = 2048;
 
 class Qwen4ExpArchitecture final : public ModelArchitecture {
  public:
@@ -58,10 +53,10 @@ class Qwen4ExpArchitecture final : public ModelArchitecture {
     c.attn_output_gate = true;
     c.moe.normalize_topk = true;
     c.tied_embeddings = !w.has(TensorRole::kOutput);
-    if (c.context_length > kDenseContext) {
-      LOG_INFO("qwen4exp: context capped at {} tokens (sparse attention beyond it is not implemented yet)",
-               kDenseContext);
-      c.context_length = kDenseContext;
+    for (int l = 0; l < c.num_layers; ++l) {
+      if (c.qsa.on(l) && c.delta_net.is_recurrent(l)) {
+        return Corrupt("qwen4exp: compress_ratios marks recurrent layer " + std::to_string(l));
+      }
     }
     return Status::Ok();
   }
@@ -146,6 +141,14 @@ class Qwen4ExpArchitecture final : public ModelArchitecture {
         ENGINE_RETURN_IF_ERROR(need(TensorRole::kAttnOutput, l, {H, nh * hd}));
         ENGINE_RETURN_IF_ERROR(need(TensorRole::kAttnQNorm, l, {hd}));
         ENGINE_RETURN_IF_ERROR(need(TensorRole::kAttnKNorm, l, {hd}));
+        if (c.qsa.on(l)) {
+          const int64_t ih = c.qsa.heads, id = c.qsa.head_dim;
+          ENGINE_RETURN_IF_ERROR(need(TensorRole::kIdxQProj, l, {ih * id, H}));
+          ENGINE_RETURN_IF_ERROR(need(TensorRole::kIdxKProj, l, {id, H}));
+          ENGINE_RETURN_IF_ERROR(need(TensorRole::kIdxQNorm, l, {id}));
+          ENGINE_RETURN_IF_ERROR(need(TensorRole::kIdxKNorm, l, {id}));
+          if (c.rope.dim > id) return Corrupt("qwen4exp: the indexer head is smaller than the rotary dimensions");
+        }
       }
       const int64_t ne = c.moe.num_experts, fe = c.moe.expert_intermediate_size;
       ENGINE_RETURN_IF_ERROR(need(TensorRole::kFfnRouter, l, {ne, H}));

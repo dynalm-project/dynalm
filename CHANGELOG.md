@@ -12,8 +12,9 @@
   mixer), the qwen4exp Gated DeltaNet (tiled heads, beta/alpha halves, sigmoid gate, merged or
   separate projections), the per-layer n-gram embeddings (PLE / engram) with their table in the
   model, in a separate file (`--engram FILE`) or beside the model, the multi-token prediction
-  layer skipped, and the context capped at 2048 tokens (dense attention, exact below the sparse
-  indexer's range). Checked against a NumPy port of llama.cpp's qwen4exp graph
+  layer skipped, and the sparse attention (QSA) of the full-attention layers: past 2051 tokens a
+  token attends to the 512 best blocks of 4 earlier tokens and its own block, so the context is
+  no longer capped at 2048. Checked against a NumPy port of llama.cpp's qwen4exp graph
   (`tools/ref_qwen4exp.py`) on a tiny synthetic model.
 - `qwen35` and `qwen4` pre-tokenizers (llama.cpp's QWEN35 split; `qwen4` with ignore_merges).
   Token ids equal llama-tokenize (b13741) on a 152 KB mixed-script text with the Qwen4 vocabulary.
