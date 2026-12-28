@@ -113,6 +113,13 @@ class Transformer {
   void reset_profile() { profile_ = ForwardProfile{}; }
 
  private:
+  // A hyper-connection mixer: per-stream RMSNorm gammas (host), the low-rank
+  // down / up projections and the per-stream inject projection, or one merged
+  // down|inject weight. No inject for the output head.
+  struct HcMixer {
+    std::vector<float> norm;
+    TensorView down, up, inject, down_inject;
+  };
   struct Layer {
     TensorView attn_norm, attn_norm_b;
     TensorView wq, wk, wv, wqkv, wo;
@@ -142,7 +149,10 @@ class Transformer {
     // the output projection, and the small per-channel / per-head constants
     // on the host.
     TensorView ssm_in, ssm_qkv, ssm_z, ssm_ba, ssm_out;
+    TensorView ssm_qkvz, ssm_beta, ssm_alpha;  // qwen4exp: merged [Q | K | V | z]; separate beta, alpha
     std::vector<float> conv_w, dt_bias, ssm_a, ssm_norm;
+    // Hyper-connection mixers (HyperConnConfig) before the token mixer and the FFN.
+    HcMixer hc_attn, hc_ffn;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -155,6 +165,12 @@ class Transformer {
   // MLA attention for rows of `xn` into `attn_out` ([m, hidden], before the residual).
   void mla_attention(int layer, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
                      KvBlockPool& cache, const TensorView& attn_out, int64_t m);
+  // Hyper-connections: the block input `out` ([m, hidden]) from the residual
+  // streams `res` ([m, streams * hidden]); with `inject`, also each row's
+  // stream weights for hc_combine (hc_w_).
+  void hc_mix(const HcMixer& M, const TensorView& res, const TensorView& out, int64_t m, bool inject);
+  // Adds a block output `y` ([m, hidden]) to every residual stream, weighted.
+  void hc_combine(const TensorView& y, int64_t m);
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
@@ -193,6 +209,12 @@ class Transformer {
   Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
   Tensor qg_;                                       // gated attention: [Q | gate] per head
   Tensor dn_proj_, dn_mix_, dn_z_, dn_ba_, dn_o_;   // DeltaNet scratch
+  // Hyper-connections: the residual streams, their normalized copy, the
+  // low-rank activations, the stream gates, the inject projections; the
+  // output head mixer; per row and stream, the weight of the block output.
+  Tensor hc_res_, hc_xn_, hc_lo_, hc_gate_, hc_di_;
+  HcMixer hc_head_;
+  std::vector<float> hc_w_;
   std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
   std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
   // Per-sequence DeltaNet state, keyed by the sequence's first KV block: a
