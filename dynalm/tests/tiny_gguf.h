@@ -41,7 +41,7 @@ struct TinyModelSpec {
 class GgufWriter {
  public:
   // GGUF value types.
-  enum : uint32_t { kU16 = 2, kU32 = 4, kI32 = 5, kF32 = 6, kBool = 7, kStr = 8, kArr = 9 };
+  enum : uint32_t { kU16 = 2, kU32 = 4, kI32 = 5, kF32 = 6, kBool = 7, kStr = 8, kArr = 9, kU64 = 10 };
 
   void kv_u16(const std::string& k, uint16_t v) { key(k, kU16); put(v); ++n_kv_; }
   void kv_i32(const std::string& k, int32_t v) { key(k, kI32); put(v); ++n_kv_; }
@@ -62,6 +62,13 @@ class GgufWriter {
     put(kI32);
     put(static_cast<uint64_t>(v.size()));
     for (int32_t x : v) put(x);
+    ++n_kv_;
+  }
+  void kv_u64s(const std::string& k, const std::vector<uint64_t>& v) {
+    key(k, kArr);
+    put(kU64);
+    put(static_cast<uint64_t>(v.size()));
+    for (uint64_t x : v) put(x);
     ++n_kv_;
   }
   void kv_bools(const std::string& k, const std::vector<bool>& v) {
@@ -820,14 +827,37 @@ inline std::vector<uint8_t> tiny_qwen3next_gguf(const TinyQwen3NextSpec& m = {})
 // 32, and attention indexer tensors (unused below 2052 tokens). The byte
 // vocabulary with ChatML. `split`: the separate attn_qkv + attn_gate,
 // ssm_beta + ssm_alpha and hc_*_down + hc_*_inject weights instead of the
-// merged ones, holding the same values (same logits). `ple`: also PLE
-// (engram) metadata and tensors, which DynaLM does not run yet.
+// merged ones, holding the same values (same logits). `ple`: per-layer n-gram
+// embeddings before layer 1 (3-grams, 2 heads per n-gram of 16, a 70-row
+// table, 45-bit multipliers as uint64 arrays, EOS <|im_end|>), the table in
+// the model file or (`ple_sidecar`) only in tiny_qwen4exp_engram_gguf().
 struct TinyQwen4ExpSpec {
   bool split = false;
   bool f32_weights = false;  // every matrix f32 (comparisons with a reference without quantized activations)
   bool ple = false;
+  bool ple_sidecar = false;
   uint32_t seed = 11;
 };
+
+// The PLE table [70 rows of 16], the same values in either layout.
+inline std::vector<float> tiny_qwen4exp_ple_table() {
+  Rng rng{1234};
+  std::vector<float> v(16 * 70);
+  for (float& x : v) x = rng.next() * 0.5f;
+  return v;
+}
+
+// The PLE table alone, as unsloth's separate engram files store it (split.*
+// keys copied from the whole model, which a reader must ignore).
+inline std::vector<uint8_t> tiny_qwen4exp_engram_gguf() {
+  GgufWriter w;
+  w.kv_str("general.architecture", "qwen4exp");
+  w.kv_u16("split.no", 0);
+  w.kv_u16("split.count", 1);
+  w.kv_i32("split.tensors.count", 882);
+  w.tensor("per_layer_token_embd.weight", 0, {16, 70}, f32_bytes(tiny_qwen4exp_ple_table()));
+  return w.bytes();
+}
 
 inline std::vector<uint8_t> tiny_qwen4exp_gguf(const TinyQwen4ExpSpec& m = {}) {
   constexpr uint64_t L = 4, H = 64, HC = 4, D = HC * H, R = 32, NH = 4, NKV = 2, HD = 32, ROPE = 8;
@@ -874,9 +904,9 @@ inline std::vector<uint8_t> tiny_qwen4exp_gguf(const TinyQwen4ExpSpec& m = {}) {
     w.kv_u32(a + ".ple.conv_kernel", 4);
     w.kv_u32(a + ".ple.eos_token_id", 258);
     w.kv_u32(a + ".embedding_length_per_layer_input", 16);
-    w.kv_i32s(a + ".ple.layer_multipliers", {1000003, 999983, 1000033});
-    w.kv_i32s(a + ".ple.head_offsets", {0, 13, 30, 49});
-    w.kv_i32s(a + ".ple.head_vocab_sizes", {13, 17, 19, 15});
+    w.kv_u64s(a + ".ple.layer_multipliers", {35184372088891ull, 28147497671065ull, 31525197391593ull});
+    w.kv_u64s(a + ".ple.head_offsets", {0, 13, 30, 49});
+    w.kv_u64s(a + ".ple.head_vocab_sizes", {13, 17, 19, 15});
   }
   std::vector<std::string> toks = byte_tokens();
   std::vector<int32_t> types(toks.size(), 1);
@@ -931,7 +961,7 @@ inline std::vector<uint8_t> tiny_qwen4exp_gguf(const TinyQwen4ExpSpec& m = {}) {
   w.tensor("token_embd.weight", mt, {H, V}, mat(rnd(H * V, 1.0f)));
   mixer("output_hc", false);
   w.tensor("output.weight", mt, {H, V}, mat(rnd(H * V, 0.2f)));
-  if (m.ple) w.tensor("per_layer_token_embd.weight", 0, {16, 64}, f32_bytes(rnd(16 * 64, 0.5f)));
+  if (m.ple && !m.ple_sidecar) w.tensor("per_layer_token_embd.weight", 0, {16, 70}, f32_bytes(tiny_qwen4exp_ple_table()));
   for (uint64_t l = 0; l <= L; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     mixer(p + "hc_attn", true);
@@ -957,7 +987,21 @@ inline std::vector<uint8_t> tiny_qwen4exp_gguf(const TinyQwen4ExpSpec& m = {}) {
       }
       w.tensor(p + "ssm_norm.weight", 0, {SH}, f32_bytes(ones(SH)));
       w.tensor(p + "ssm_out.weight", mt, {VD, H}, mat(rnd(VD * H, 0.15f)));
-      if (m.ple && l == 1) w.tensor(p + "ple_key.weight", 0, {64, D}, f32_bytes(rnd(64 * D, 0.1f)));
+      if (m.ple && l == 1) {
+        // Gammas already 1 + w (as the converter writes them); the conv kernel in f16.
+        w.tensor(p + "ple_key.weight", mt, {H, D}, mat(rnd(H * D, 0.15f)));
+        w.tensor(p + "ple_value.weight", mt, {H, H}, mat(rnd(H * H, 0.3f)));
+        w.tensor(p + "ple_norm_key.weight", 0, {D}, f32_bytes(ones(D)));
+        w.tensor(p + "ple_norm_query.weight", 0, {D}, f32_bytes(ones(D)));
+        w.tensor(p + "ple_norm_conv.weight", 0, {D}, f32_bytes(ones(D)));
+        std::vector<uint8_t> conv;
+        for (float x : rnd(4 * D, 0.4f)) {
+          const uint16_t h = to_half(x);
+          conv.push_back(static_cast<uint8_t>(h & 0xff));
+          conv.push_back(static_cast<uint8_t>(h >> 8));
+        }
+        w.tensor(p + "ple_conv1d.weight", 1, {4, D}, conv);
+      }
     } else {
       w.tensor(p + "attn_q.weight", mt, {H, 2 * NH * HD}, mat(rnd(2 * NH * HD * H, 0.15f)));
       w.tensor(p + "attn_k.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));

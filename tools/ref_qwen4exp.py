@@ -8,11 +8,13 @@ runtime), in fp32 with no cache (full recompute per step), as ref_model.py.
 Covered: hyper-connections (the mixers around every block and the output
 head), the qwen4exp Gated DeltaNet (merged or separate projections), gated
 full attention with Q/K norm and partial NeoX RoPE (interleaved M-RoPE for
-text positions), the routed MoE with a sigmoid-gated shared expert. Dense
-attention only (exact up to 2051 tokens); no PLE / engram; the multi-token
-prediction layers are skipped.
+text positions), the routed MoE with a sigmoid-gated shared expert, and the
+PLE (engram) n-gram hash embeddings with their gated, dilated-conv block
+(text tokens only). Dense attention only (exact up to 2051 tokens); the
+multi-token prediction layers are skipped.
 
     python tools/ref_qwen4exp.py tiny-qwen4exp.gguf --tokens 1 2 3 --steps 8 --out ref.txt
+    (--engram FILE: the PLE table from a separate GGUF)
 
 Output file: as ref_model.py (tokens, greedy, top 32 logits, stats).
 """
@@ -41,11 +43,20 @@ def array_field(path, key):
 
 
 class Model:
-    def __init__(self, path):
+    def __init__(self, path, engram=None):
         self.kv, self.w = load(path)
         g = lambda k, d=None: self.kv.get(f"qwen4exp.{k}", d)
-        if array_field(path, "qwen4exp.ple.layers"):
-            raise SystemExit("PLE (engram) is not covered by this reference")
+        self.ple_layers = array_field(path, "qwen4exp.ple.layers") or []
+        if self.ple_layers:
+            self.ngram, self.per_ngram = g("ple.ngram_size"), g("ple.heads_per_ngram")
+            self.ple_k, self.ple_eos = g("ple.conv_kernel"), g("ple.eos_token_id")
+            self.mult = [int(x) for x in array_field(path, "qwen4exp.ple.layer_multipliers")]
+            self.offs = [int(x) for x in array_field(path, "qwen4exp.ple.head_offsets")]
+            self.vocab = [int(x) for x in array_field(path, "qwen4exp.ple.head_vocab_sizes")]
+            if engram:
+                _, ew = load(engram)
+                name = "per_layer_token_embd.weight"
+                (self.w.raw if name in ew.raw else self.w.quant)[name] = (ew.raw if name in ew.raw else ew.quant)[name]
         self.L = g("block_count") - g("nextn_predict_layers", 0)
         self.H, self.NH, self.NKV = g("embedding_length"), g("attention.head_count"), g("attention.head_count_kv")
         self.hd = g("attention.key_length")
@@ -143,12 +154,56 @@ class Model:
         o = np.einsum("hts,shd->thd", s, v).reshape(T, NH * hd) * sigmoid(gate)
         return o @ w[p + "attn_output.weight"].T
 
+    # qwen4exp.cpp llm_graph_input_qwen4exp_ple::set_input: the table rows of each token.
+    def ple_rows(self, tokens):
+        M = (1 << 64) - 1
+        n_heads = (self.ngram - 1) * self.per_ngram
+        rows = np.zeros((len(tokens), n_heads), np.int64)
+        for i, tok in enumerate(tokens):
+            ctx, cut = [tok], False
+            for s in range(1, self.ngram):
+                t = -1 if cut or i - s < 0 else tokens[i - s]  # before the sequence: missing
+                cut = cut or t < 0 or t == self.ple_eos
+                ctx.append(self.ple_eos if cut else t)
+            for n in range(2, self.ngram + 1):
+                mixed = (ctx[0] * self.mult[0]) & M
+                for j in range(1, n):
+                    mixed ^= (ctx[j] * self.mult[j]) & M
+                for gi in range(self.per_ngram):
+                    h = (n - 2) * self.per_ngram + gi
+                    rows[i, h] = mixed % self.vocab[h] + self.offs[h]
+        return rows
+
+    # qwen4exp.cpp build_ple.
+    def ple(self, R, tokens, p):
+        w = self.w
+        T, S, H = R.shape
+        rows = self.ple_rows(tokens)
+        emb = w.rows("per_layer_token_embd.weight", rows.reshape(-1)).reshape(T, -1)
+        key = (emb @ w[p + "ple_key.weight"].T).reshape(T, S, H)
+        value = emb @ w[p + "ple_value.weight"].T
+        kn = rms_norm(key, w[p + "ple_norm_key.weight"].reshape(S, H), self.eps)
+        qn = rms_norm(R, w[p + "ple_norm_query.weight"].reshape(S, H), self.eps)
+        sc = (kn * qn).sum(-1) / np.float32(np.sqrt(H))  # [T, S]
+        gate = sigmoid(np.sign(sc) * np.sqrt(np.maximum(np.abs(sc), 1e-6)))
+        G = value[:, None, :] * gate[:, :, None]
+        cn = rms_norm(G, w[p + "ple_norm_conv.weight"].reshape(S, H), self.eps).reshape(T, S * H)
+        K, dil = self.ple_k, self.ngram
+        cw = w[p + "ple_conv1d.weight"]  # [S*H, K]
+        pad = np.concatenate([np.zeros(((K - 1) * dil, S * H), np.float32), cn])
+        conv = np.zeros_like(cn)
+        for k in range(K):  # tap k reads (K-1-k)*dil tokens back
+            conv += pad[k * dil : k * dil + T] * cw[:, k]
+        return R + (G + silu(conv).reshape(T, S, H))
+
     def forward(self, tokens):
         w = self.w
         e = w.rows("token_embd.weight", tokens)
         R = np.repeat(e[:, None, :], self.S, axis=1)  # hc copies of the embedding
         for l in range(self.L):
             p = f"blk.{l}."
+            if l in self.ple_layers:
+                R = self.ple(R, tokens, p)
             a, inj = self.hc_mix(R, p + "hc_attn", True)
             y = self.deltanet(a, p) if self.recurrent[l] else self.attention(a, p)
             R = self.hc_combine(R, y, inj)
@@ -165,8 +220,9 @@ def main():
     ap.add_argument("--tokens", type=int, nargs="+", required=True)
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--engram")
     a = ap.parse_args()
-    m = Model(a.model)
+    m = Model(a.model, a.engram)
     tokens = list(a.tokens)
     logits0 = m.forward(tokens)
     greedy, logits = [], logits0

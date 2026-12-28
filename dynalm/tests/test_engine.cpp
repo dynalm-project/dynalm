@@ -1234,7 +1234,7 @@ void test_qwen3next(const std::filesystem::path& dir) {
 // the tiny model (f32 weights) match tools/ref_qwen4exp.py, an independent
 // NumPy port of llama.cpp's qwen4exp graph, and so do 8 greedy tokens;
 // chunked prefill == one pass; the separate projections == the merged ones;
-// a model with PLE is refused; through the engine (Q8_0): the text is
+// through the engine (Q8_0): the text is
 // deterministic, chunked == one pass, merged == split; graph devices refuse it.
 void test_qwen4exp(const std::filesystem::path& dir) {
   auto write = [&](const char* name, bool split, bool f32, bool ple) {
@@ -1248,8 +1248,7 @@ void test_qwen4exp(const std::filesystem::path& dir) {
   };
   const std::string f32 = write("tiny-q4x-f32.gguf", false, true, false),
                     f32_split = write("tiny-q4x-f32-split.gguf", true, true, false),
-                    q8 = write("tiny-q4x.gguf", false, false, false), q8_split = write("tiny-q4x-split.gguf", true, false, false),
-                    ple = write("tiny-q4x-ple.gguf", false, false, true);
+                    q8 = write("tiny-q4x.gguf", false, false, false), q8_split = write("tiny-q4x-split.gguf", true, false, false);
 
   auto model = load_model(f32);
   if (!model.ok()) std::fprintf(stderr, "qwen4exp: %s\n", model.status().to_string().c_str());
@@ -1342,10 +1341,6 @@ void test_qwen4exp(const std::filesystem::path& dir) {
     CHECK(cap.code() == StatusCode::kUnsupported);  // EAGLE-3 reads one residual stream
   }
 
-  auto bad = load_model(ple);
-  CHECK(!bad.ok() && bad.status().code() == StatusCode::kUnsupported &&
-        bad.status().message().find("PLE") != std::string::npos);
-
   auto open = [&](const std::string& path, DeviceKind d, int32_t batch) {
     EngineOptions o;
     o.model_path = path;
@@ -1373,6 +1368,159 @@ void test_qwen4exp(const std::filesystem::path& dir) {
     auto g = open(q8, DeviceKind::kGgmlCpu, 0);
     CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
   }
+}
+
+// qwen4exp with PLE (engram) n-gram embeddings: the tiny model's logits and
+// greedy tokens (f32 weights, a prompt with EOS tokens that cut the n-grams)
+// match tools/ref_qwen4exp.py; chunked prefill (the token history and the
+// conv history carried across steps) == one pass; two sequences in one batch
+// == each alone; the table in a separate file (--engram, or the one engram
+// file beside the model) == the table in the model, and is not counted as
+// resident weights; a missing or ambiguous table is an error naming
+// --engram; through the engine (Q8_0): deterministic, chunked == one pass,
+// concurrent == alone.
+void test_qwen4exp_ple(const std::filesystem::path& dir) {
+  namespace fs = std::filesystem;
+  auto write = [&](const fs::path& path, bool f32, bool sidecar) {
+    test::TinyQwen4ExpSpec spec;
+    spec.f32_weights = f32;
+    spec.ple = true;
+    spec.ple_sidecar = sidecar;
+    CHECK(test::write_file(path.string(), test::tiny_qwen4exp_gguf(spec)));
+    return path.string();
+  };
+  const fs::path side = dir / "q4x-side", two = dir / "q4x-two";
+  fs::create_directories(side);
+  fs::create_directories(two);
+  const std::string in_file = write(dir / "tiny-q4x-ple-f32.gguf", true, false);
+  const std::string q8 = write(dir / "tiny-q4x-ple.gguf", false, false);
+  const std::string beside = write(side / "tiny-q4x-ple-f32.gguf", true, true);
+  const std::string ambiguous = write(two / "tiny-q4x-ple-f32.gguf", true, true);
+  const std::string engram = (side / "tiny-q4x-engram-f32.gguf_file").string();
+  CHECK(test::write_file(engram, test::tiny_qwen4exp_engram_gguf()));
+  CHECK(test::write_file((two / "a-engram.gguf_file").string(), test::tiny_qwen4exp_engram_gguf()));
+  CHECK(test::write_file((two / "b-engram.gguf_file").string(), test::tiny_qwen4exp_engram_gguf()));
+
+  auto model = load_model(in_file);
+  if (!model.ok()) std::fprintf(stderr, "qwen4exp PLE: %s\n", model.status().to_string().c_str());
+  CHECK(model.ok());
+  const ModelConfig& c = (*model)->config;
+  CHECK(c.ple.layers == std::vector<int32_t>({1}) && c.ple.num_heads() == 4 && c.ple.conv_history() == 9);
+  CHECK(c.ple.layer_multipliers[0] == 35184372088891ll && c.ple.eos_token == 258);
+  auto side_model = load_model(beside);  // the engram file found beside it
+  CHECK(side_model.ok());
+  CHECK((*side_model)->weight_bytes == (*model)->weight_bytes);  // the table is not resident weight
+  auto amb = load_model(ambiguous);
+  CHECK(!amb.ok() && amb.status().message().find("--engram") != std::string::npos);
+  auto explicit_engram = load_model(ambiguous, engram);
+  CHECK(explicit_engram.ok());
+  const fs::path lone = dir / "q4x-lone";
+  fs::create_directories(lone);
+  auto missing = load_model(write(lone / "m.gguf", true, true));
+  CHECK(!missing.ok() && missing.status().code() == StatusCode::kNotFound);
+
+  // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-ple-f32.gguf
+  //   --tokens 72 101 258 108 111 32 258 258 114 108 100 --steps 8
+  // (the same with the table from tiny_qwen4exp_engram_gguf via --engram).
+  const std::vector<TokenId> prompt = {72, 101, 258, 108, 111, 32, 258, 258, 114, 108, 100};
+  const std::vector<TokenId> want_greedy = {199, 5, 208, 238, 187, 85, 30, 219};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {199, 1.227933f}, {183, 1.021334f}, {3, 1.002221f},   {204, 0.976477f}, {18, 0.926331f},  {111, 0.809613f},
+      {241, 0.808966f}, {4, 0.794284f},   {101, 0.785539f}, {244, 0.760331f}, {74, 0.748148f},  {192, 0.726082f},
+      {169, 0.720937f}, {122, 0.712266f}, {143, 0.696716f}, {173, 0.656038f}, {34, 0.633560f},  {239, 0.627043f},
+      {108, 0.617693f}, {119, 0.612513f}, {145, 0.593704f}, {221, 0.541293f}, {40, 0.529160f},  {201, 0.511689f},
+      {110, 0.510109f}, {56, 0.504657f},  {120, 0.498437f}, {216, 0.492165f}, {49, 0.489608f},  {177, 0.476598f},
+      {206, 0.464589f}, {72, 0.430408f}};
+  const double want_sum = -6.718460, want_sumsq = 43.673162;
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  struct Run {
+    std::vector<float> first;
+    std::vector<TokenId> greedy;
+  };
+  // `other`: a second sequence in the same batches (its own blocks and state).
+  auto run = [&](const LoadedModel& mdl, size_t chunk, bool other) {
+    const ModelConfig& mc = mdl.config;
+    auto t = Transformer::create(mc, mdl.weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 128), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks[2];
+    for (auto& b : blocks) {
+      for (int i = 0; i < 2; ++i) {
+        auto blk = (*kv)->allocate();
+        CHECK(blk.ok());
+        b.push_back(*blk);
+      }
+    }
+    const std::vector<TokenId> p2 = {65, 258, 66, 67, 258, 68, 69, 70, 71, 72, 73};
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size) * (other ? 2 : 1));
+    Run out;
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      std::vector<SeqBatch> seqs = {{std::span(prompt).subspan(b, n), static_cast<int32_t>(b), blocks[0], true, 1}};
+      if (other) seqs.push_back({std::span(p2).subspan(b, n), static_cast<int32_t>(b), blocks[1], true, 1});
+      CHECK((*t)->forward_batch(seqs, **kv, logits).ok());
+    }
+    out.first.assign(logits.begin(), logits.begin() + mc.vocab_size);
+    std::vector<TokenId> toks[2];
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      for (int s = 0; s < (other ? 2 : 1); ++s) {
+        const auto* lg = logits.data() + s * mc.vocab_size;
+        toks[s].push_back(static_cast<TokenId>(std::max_element(lg, lg + mc.vocab_size) - lg));
+      }
+      std::vector<SeqBatch> seqs = {{std::span(toks[0]).last(1), p, blocks[0], true, 1}};
+      if (other) seqs.push_back({std::span(toks[1]).last(1), p, blocks[1], true, 1});
+      CHECK((*t)->forward_batch(seqs, **kv, logits).ok());
+    }
+    out.greedy = toks[0];
+    return out;
+  };
+  const Run one = run(**model, prompt.size(), false), chunked = run(**model, 3, false), single = run(**model, 1, false),
+            batched = run(**model, 4, true), sidecar = run(**side_model, prompt.size(), false),
+            exp_engram = run(**explicit_engram, 5, false);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one.first) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one.first[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 1e-3 || std::fabs(sum - want_sum) > 5e-3 || std::fabs(sumsq - want_sumsq) > 5e-3 * want_sumsq) {
+    std::fprintf(stderr, "qwen4exp PLE vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f)\n", worst,
+                 sum, want_sum, sumsq, want_sumsq);
+  }
+  CHECK(worst <= 1e-3);
+  CHECK(std::fabs(sum - want_sum) <= 5e-3 && std::fabs(sumsq - want_sumsq) <= 5e-3 * want_sumsq);
+  for (const Run* r : {&one, &chunked, &single, &batched, &sidecar, &exp_engram}) {
+    CHECK(r->greedy == want_greedy);
+    for (size_t i = 0; i < one.first.size(); ++i) CHECK(std::fabs(one.first[i] - r->first[i]) <= 1e-4f);
+  }
+
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = q8;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(0), small = open(16);
+  for (auto* e : {&a, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "qwen4exp PLE: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && z.text == x.text && again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "qwen4exp-ple");
 }
 
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
@@ -2495,8 +2643,11 @@ int main() {
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
     test_qwen4exp(dir);
-    std::printf("  qwen4exp (stage 1): logits == NumPy reference, MTP layer skipped, merged == split weights, "
-                "chunked == one pass, PLE refused\n");
+    std::printf("  qwen4exp: logits == NumPy reference, MTP layer skipped, merged == split weights, "
+                "chunked == one pass\n");
+    test_qwen4exp_ple(dir);
+    std::printf("  qwen4exp PLE: logits == NumPy reference, chunked / batched == one pass, table in the model, "
+                "--engram or beside it\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);
