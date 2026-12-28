@@ -83,6 +83,9 @@ struct EngineOptions {
   // directory with config.json and model.safetensors trained for this
   // model. Drafts up to scheduler.spec_k tokens (4 when 0). CPU only.
   std::string eagle_path;
+  // qwen4exp: the PLE (engram) table file (--engram); empty = the model's own,
+  // or the one engram file beside it.
+  std::string engram_path;
   DType kv_dtype = DType::kF16;
   // Max tokens per forward pass; 0 = the device default: max(256, both step
   // budgets + 1, the solo-prefill chunk) (256 on the CPU with default budgets).

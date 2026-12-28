@@ -36,7 +36,9 @@ struct LoadedModel {
   int64_t weight_bytes = 0;
 };
 
-Result<std::unique_ptr<LoadedModel>> load_model(const std::string& path);
+// `engram_path`: the PLE (engram) table file of a qwen4exp model, in place of
+// the model's own or the one found beside it (empty: none).
+Result<std::unique_ptr<LoadedModel>> load_model(const std::string& path, const std::string& engram_path = {});
 
 // Whether the engine can tokenize for a model, by the load path's own code
 // (the file's tokenizer data, then Tokenizer::create), without its weights.

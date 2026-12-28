@@ -35,6 +35,82 @@ Result<double> arch_float_or(const GgufFile& f, const std::string& arch, std::st
   return r;
 }
 
+// Optional integer array: empty if missing, error if present but not integers.
+Result<std::vector<int64_t>> arch_ints_or_empty(const GgufFile& f, const std::string& arch, std::string_view suffix) {
+  auto a = f.get_array(arch + "." + std::string(suffix));
+  if (!a.ok()) {
+    if (a.status().code() == StatusCode::kNotFound) return std::vector<int64_t>{};
+    return a.status();
+  }
+  return GgufFile::array_ints(*a);
+}
+
+// qwen4exp: hyper-connections, PLE metadata (stored, not run yet) and the
+// multi-token prediction layers after the trunk.
+Status read_qwen4exp(const GgufFile& f, const std::string& arch, ModelConfig& c) {
+  ENGINE_ASSIGN_OR_RETURN(int64_t nextn, arch_int_or(f, arch, "nextn_predict_layers", 0));
+  if (nextn < 0 || nextn >= c.num_layers) return Corrupt("qwen4exp: invalid nextn_predict_layers");
+  c.nextn_layers = static_cast<int32_t>(nextn);
+  c.num_layers -= c.nextn_layers;
+
+  ENGINE_ASSIGN_OR_RETURN(int64_t hc, arch_int_or(f, arch, "hyper_connection.count", 0));
+  ENGINE_ASSIGN_OR_RETURN(int64_t hc_rank, arch_int_or(f, arch, "hyper_connection.low_rank", 0));
+  if (hc <= 1 || hc > 64 || hc_rank <= 0 || hc_rank > (int64_t{1} << 16)) {
+    return Corrupt("qwen4exp: hyper_connection.count must be > 1 and low_rank > 0");
+  }
+  c.hyper.streams = static_cast<int32_t>(hc);
+  c.hyper.low_rank = static_cast<int32_t>(hc_rank);
+
+  // Text positions are (p, p, p, 0): interleaved M-RoPE is NeoX RoPE when every
+  // rotary pair falls in a t / h / w section (ggml's imrope sector rule).
+  ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> sec, arch_ints_or_empty(f, arch, "rope.dimension_sections"));
+  if (!sec.empty()) {
+    sec.resize(std::max<size_t>(sec.size(), 4), 0);
+    int64_t total = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      if (sec[i] < 0) return Corrupt("qwen4exp: negative rope.dimension_sections");
+      total += sec[i];
+    }
+    for (int64_t j = 0; total > 0 && j < c.rope.dim / 2; ++j) {
+      const int64_t s = j % total;
+      const bool text = (s % 3 == 0 && s < 3 * sec[0]) || (s % 3 == 1 && s < 3 * sec[1]) || (s % 3 == 2 && s < 3 * sec[2]);
+      if (!text) return Unsupported("qwen4exp: rope.dimension_sections with a fourth (vision) section");
+    }
+  }
+
+  ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> ple_layers, arch_ints_or_empty(f, arch, "ple.layers"));
+  PleConfig& p = c.ple;
+  for (int64_t l : ple_layers) {
+    if (l < 0 || l >= c.num_layers) return Corrupt("qwen4exp: PLE layer " + std::to_string(l) + " is out of range");
+    p.layers.push_back(static_cast<int32_t>(l));
+  }
+  if (p.enabled()) {
+    ENGINE_ASSIGN_OR_RETURN(int64_t ngram, arch_int(f, arch, "ple.ngram_size"));
+    ENGINE_ASSIGN_OR_RETURN(int64_t per_ngram, arch_int(f, arch, "ple.heads_per_ngram"));
+    ENGINE_ASSIGN_OR_RETURN(int64_t kernel, arch_int(f, arch, "ple.conv_kernel"));
+    ENGINE_ASSIGN_OR_RETURN(int64_t head_dim, arch_int(f, arch, "embedding_length_per_layer_input"));
+    ENGINE_ASSIGN_OR_RETURN(p.eos_token, arch_int(f, arch, "ple.eos_token_id"));
+    ENGINE_ASSIGN_OR_RETURN(p.image_token, arch_int_or(f, arch, "ple.image_token_id", p.eos_token));
+    ENGINE_ASSIGN_OR_RETURN(p.layer_multipliers, arch_ints_or_empty(f, arch, "ple.layer_multipliers"));
+    ENGINE_ASSIGN_OR_RETURN(p.head_offsets, arch_ints_or_empty(f, arch, "ple.head_offsets"));
+    ENGINE_ASSIGN_OR_RETURN(p.head_vocab_sizes, arch_ints_or_empty(f, arch, "ple.head_vocab_sizes"));
+    if (ngram < 2 || ngram > 16 || per_ngram <= 0 || per_ngram > 256 || kernel <= 0 || kernel > 16 || head_dim <= 0 ||
+        head_dim > 4096) {
+      return Corrupt("qwen4exp: invalid ple.* hyperparameters");
+    }
+    const auto heads = static_cast<size_t>((ngram - 1) * per_ngram);
+    if (p.layer_multipliers.size() < static_cast<size_t>(ngram) || p.head_offsets.size() < heads ||
+        p.head_vocab_sizes.size() < heads) {
+      return Corrupt("qwen4exp: ple.* arrays are shorter than the n-gram heads");
+    }
+    p.ngram_size = static_cast<int32_t>(ngram);
+    p.heads_per_ngram = static_cast<int32_t>(per_ngram);
+    p.conv_kernel = static_cast<int32_t>(kernel);
+    p.head_dim = static_cast<int32_t>(head_dim);
+  }
+  return Status::Ok();
+}
+
 }  // namespace
 
 Result<ModelConfig> read_model_config(const GgufFile& f) {
@@ -165,11 +241,15 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     c.mla.yarn_log_mul = static_cast<float>(log_mul / 0.1);  // llama.cpp: cancels the converter's 0.1
   }
 
-  // Gated DeltaNet (Qwen3-Next): recurrent layers, every full_attention_interval-th
-  // layer is full attention (llama.cpp's default interval: 4).
+  const bool qwen4exp = arch == "qwen4exp";
+  if (qwen4exp) ENGINE_RETURN_IF_ERROR(read_qwen4exp(f, arch, c));
+
+  // Gated DeltaNet (Qwen3-Next, qwen4exp): recurrent layers, every
+  // full_attention_interval-th layer is full attention (llama.cpp's default
+  // interval: 4), or (qwen4exp) the explicit attention.recurrent_layers list.
   ENGINE_ASSIGN_OR_RETURN(int64_t conv_k, arch_int_or(f, arch, "ssm.conv_kernel", 0));
-  if (conv_k > 0 && arch == "qwen3next") {
-    if (f.find(arch + ".attention.recurrent_layers") != nullptr) {
+  if (conv_k > 0 && (arch == "qwen3next" || qwen4exp)) {
+    if (!qwen4exp && f.find(arch + ".attention.recurrent_layers") != nullptr) {
       return Unsupported("attention.recurrent_layers (an explicit recurrent layer list) is not supported yet");
     }
     ENGINE_ASSIGN_OR_RETURN(int64_t state, arch_int_or(f, arch, "ssm.state_size", 0));
@@ -188,6 +268,20 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     d.v_heads = static_cast<int32_t>(dt_rank);
     d.recurrent.resize(static_cast<size_t>(c.num_layers));
     for (int32_t l = 0; l < c.num_layers; ++l) d.recurrent[static_cast<size_t>(l)] = (l + 1) % interval != 0;
+    if (qwen4exp) {
+      // One entry per stored layer (the MTP layers included); the trunk's come first.
+      ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> rec, arch_ints_or_empty(f, arch, "attention.recurrent_layers"));
+      if (!rec.empty()) {
+        if (rec.size() < static_cast<size_t>(c.num_layers)) {
+          return Corrupt("qwen4exp: attention.recurrent_layers has " + std::to_string(rec.size()) + " entries for " +
+                         std::to_string(c.num_layers) + " layers");
+        }
+        for (int32_t l = 0; l < c.num_layers; ++l) d.recurrent[static_cast<size_t>(l)] = rec[static_cast<size_t>(l)] != 0;
+      }
+      d.tiled_heads = true;
+      d.ba_concat = true;
+      d.gate_sigmoid = true;
+    }
   }
 
   // Granite multipliers (absent elsewhere: identity).
@@ -245,6 +339,11 @@ constexpr NameRole kGlobal[] = {
     {"position_embd.weight", TensorRole::kPositionEmbedding},
     {"token_embd_norm.weight", TensorRole::kTokenEmbdNorm},
     {"token_embd_norm.bias", TensorRole::kTokenEmbdNormBias},
+    // qwen4exp: the hyper-connection output head and the PLE table.
+    {"output_hc_norm.weight", TensorRole::kHcHeadNorm},
+    {"output_hc_down.weight", TensorRole::kHcHeadDown},
+    {"output_hc_up.weight", TensorRole::kHcHeadUp},
+    {"per_layer_token_embd.weight", TensorRole::kPerLayerTokenEmbd},
 };
 
 constexpr NameRole kLayer[] = {
@@ -301,6 +400,27 @@ constexpr NameRole kLayer[] = {
     {"ssm_ba.weight", TensorRole::kSsmBetaAlpha},
     {"ssm_norm.weight", TensorRole::kSsmNorm},
     {"ssm_out.weight", TensorRole::kSsmOut},
+    // qwen4exp: merged projections (newer converters) or the separate ones.
+    {"attn_qkv_gate.weight", TensorRole::kAttnQkvGate},
+    {"ssm_beta.weight", TensorRole::kSsmBeta},
+    {"ssm_alpha.weight", TensorRole::kSsmAlpha},
+    {"ssm_beta_alpha.weight", TensorRole::kSsmBetaAlphaCat},
+    {"hc_attn_norm.weight", TensorRole::kHcAttnNorm},
+    {"hc_attn_down.weight", TensorRole::kHcAttnDown},
+    {"hc_attn_up.weight", TensorRole::kHcAttnUp},
+    {"hc_attn_inject.weight", TensorRole::kHcAttnInject},
+    {"hc_attn_down_inject.weight", TensorRole::kHcAttnDownInject},
+    {"hc_ffn_norm.weight", TensorRole::kHcFfnNorm},
+    {"hc_ffn_down.weight", TensorRole::kHcFfnDown},
+    {"hc_ffn_up.weight", TensorRole::kHcFfnUp},
+    {"hc_ffn_inject.weight", TensorRole::kHcFfnInject},
+    {"hc_ffn_down_inject.weight", TensorRole::kHcFfnDownInject},
+    {"ple_key.weight", TensorRole::kPleKey},
+    {"ple_value.weight", TensorRole::kPleValue},
+    {"ple_norm_key.weight", TensorRole::kPleNormKey},
+    {"ple_norm_query.weight", TensorRole::kPleNormQuery},
+    {"ple_norm_conv.weight", TensorRole::kPleNormConv},
+    {"ple_conv1d.weight", TensorRole::kPleConv1d},
 };
 
 }  // namespace
@@ -343,6 +463,24 @@ std::string_view file_type_name(uint32_t ft) {
   }
 }
 
+namespace {
+
+// The layer of a "blk.<n>.<rest>" name.
+bool parse_layer_index(std::string_view name, int& layer) {
+  constexpr std::string_view kBlk = "blk.";
+  if (!name.starts_with(kBlk)) return false;
+  name.remove_prefix(kBlk.size());
+  const auto dot = name.find('.');
+  if (dot == std::string_view::npos || dot == 0) return false;
+  int l = 0;
+  const auto [ptr, ec] = std::from_chars(name.data(), name.data() + dot, l);
+  if (ec != std::errc() || ptr != name.data() + dot || l < 0) return false;
+  layer = l;
+  return true;
+}
+
+}  // namespace
+
 bool parse_tensor_name(std::string_view name, TensorRole& role, int& layer) {
   for (const auto& e : kGlobal) {
     if (name == e.suffix) {
@@ -370,18 +508,21 @@ bool parse_tensor_name(std::string_view name, TensorRole& role, int& layer) {
   return false;
 }
 
-Result<TensorMapping> map_tensors(const GgufFile& f, int num_layers) {
+Result<TensorMapping> map_tensors(const GgufFile& f, int num_layers, int extra_layers) {
   const GgufFile* one[] = {&f};
-  return map_tensors(one, num_layers);
+  return map_tensors(one, num_layers, extra_layers);
 }
 
-Result<TensorMapping> map_tensors(std::span<const GgufFile* const> parts, int num_layers) {
+Result<TensorMapping> map_tensors(std::span<const GgufFile* const> parts, int num_layers, int extra_layers) {
   TensorMapping m{TensorRegistry(num_layers), {}};
   for (const GgufFile* f : parts) {
     for (const TensorInfo& info : f->tensors()) {
       TensorRole role;
       int layer;
-      if (!parse_tensor_name(info.name, role, layer)) {
+      // Tensors of the layers stored after the trunk (multi-token prediction)
+      // are not run: unmapped, whatever their names.
+      const bool extra = parse_layer_index(info.name, layer) && layer >= num_layers && layer < num_layers + extra_layers;
+      if (extra || !parse_tensor_name(info.name, role, layer)) {
         m.unmapped.emplace_back(info.name);
         continue;
       }

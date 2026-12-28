@@ -1087,6 +1087,16 @@ void test_chat_templates() {
   CHECK(*dsv2->apply(msgs, true) == "User: hi\n\nAssistant: hello<｜end▁of▁sentence｜>User: sum\n\nAssistant:");
   CHECK(*dsv2->apply(with_sys, false) == "Be brief.\n\nUser: x\n\n");
 
+  // Qwen4: the template's own system turn, then ChatML; history as empty think blocks.
+  auto q4 = ChatTemplate::from_jinja("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}");
+  CHECK(q4.ok() && q4->format() == ChatFormat::kQwen4);
+  CHECK(*q4->apply(with_sys, true) ==
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n"
+        "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>");
+  CHECK(*q4->apply(msgs, false) ==
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nsum<|im_end|>\n");
+
   // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
   auto gcode = ChatTemplate::from_jinja(
       "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
@@ -1275,6 +1285,301 @@ void test_qwen3next(const std::filesystem::path& dir) {
   }
 }
 
+// qwen4exp (hyper-connections + the qwen4exp DeltaNet + gated attention +
+// MoE), stage 1 (no PLE, dense attention): the loader reads the metadata,
+// skips the multi-token prediction layer and caps the context; the logits of
+// the tiny model (f32 weights) match tools/ref_qwen4exp.py, an independent
+// NumPy port of llama.cpp's qwen4exp graph, and so do 8 greedy tokens;
+// chunked prefill == one pass; the separate projections == the merged ones;
+// through the engine (Q8_0): the text is
+// deterministic, chunked == one pass, merged == split; graph devices refuse it.
+void test_qwen4exp(const std::filesystem::path& dir) {
+  auto write = [&](const char* name, bool split, bool f32, bool ple) {
+    test::TinyQwen4ExpSpec spec;
+    spec.split = split;
+    spec.f32_weights = f32;
+    spec.ple = ple;
+    const std::string path = (dir / name).string();
+    CHECK(test::write_file(path, test::tiny_qwen4exp_gguf(spec)));
+    return path;
+  };
+  const std::string f32 = write("tiny-q4x-f32.gguf", false, true, false),
+                    f32_split = write("tiny-q4x-f32-split.gguf", true, true, false),
+                    q8 = write("tiny-q4x.gguf", false, false, false), q8_split = write("tiny-q4x-split.gguf", true, false, false);
+
+  auto model = load_model(f32);
+  if (!model.ok()) std::fprintf(stderr, "qwen4exp: %s\n", model.status().to_string().c_str());
+  CHECK(model.ok());
+  const ModelConfig& c = (*model)->config;
+  CHECK(c.num_layers == 4 && c.nextn_layers == 1 && c.hyper.streams == 4 && c.hyper.low_rank == 32);
+  CHECK(c.delta_net.tiled_heads && c.delta_net.ba_concat && c.delta_net.gate_sigmoid);
+  CHECK(c.delta_net.recurrent == std::vector<bool>({true, true, true, false}) && c.kv_layers() == 1);
+  CHECK(c.context_length == 2048 && !c.ple.enabled() && c.rope.dim == 8 && c.rope.style == RopeStyle::kHalfSplit);
+  const auto& unmapped = (*model)->unmapped_tensors;
+  auto has = [&](const char* n) { return std::find(unmapped.begin(), unmapped.end(), n) != unmapped.end(); };
+  CHECK(has("blk.4.attn_q.weight") && has("blk.4.nextn.eh_proj.weight") && has("blk.3.indexer.q_proj.weight"));
+
+  // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-f32.gguf
+  //   --tokens 72 101 108 108 111 32 119 111 114 108 100 --steps 8
+  const std::vector<TokenId> prompt = {72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100};
+  const std::vector<TokenId> want_greedy = {130, 192, 16, 200, 239, 143, 156, 142};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {130, 1.545880f}, {110, 1.025684f}, {58, 1.006834f},  {96, 0.997902f},  {101, 0.988961f}, {183, 0.929310f},
+      {32, 0.887202f},  {57, 0.864877f},  {65, 0.843946f},  {222, 0.833154f}, {219, 0.746288f}, {15, 0.730674f},
+      {188, 0.724004f}, {106, 0.723763f}, {119, 0.715624f}, {5, 0.708679f},   {177, 0.674125f}, {74, 0.671465f},
+      {3, 0.669309f},   {200, 0.667868f}, {226, 0.660409f}, {27, 0.656199f},  {46, 0.649491f},  {252, 0.644509f},
+      {208, 0.639905f}, {72, 0.622544f},  {185, 0.620195f}, {103, 0.608295f}, {156, 0.604657f}, {14, 0.573545f},
+      {34, 0.546687f},  {187, 0.511543f}};
+  const double want_sum = 1.712908, want_sumsq = 55.683421;
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  // Prefill in chunks of `chunk` tokens, then 8 greedy steps; the logits after the prompt.
+  auto run = [&](const std::string& path, size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto mdl = load_model(path);
+    CHECK(mdl.ok());
+    const ModelConfig& mc = (*mdl)->config;
+    auto t = Transformer::create(mc, (*mdl)->weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 64), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;  // 19 positions: 2 blocks of 16
+    for (int i = 0; i < 2; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = static_cast<int32_t>(i);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, n), std::span(pos).subspan(b, n), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked, split_logits;
+  std::vector<TokenId> greedy_one, greedy_chunked, greedy_split;
+  run(f32, prompt.size(), one, greedy_one);
+  run(f32, 3, chunked, greedy_chunked);
+  run(f32_split, prompt.size(), split_logits, greedy_split);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 1e-3 || std::fabs(sum - want_sum) > 5e-3 || std::fabs(sumsq - want_sumsq) > 5e-3 * want_sumsq) {
+    std::fprintf(stderr, "qwen4exp vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f)\n", worst,
+                 sum, want_sum, sumsq, want_sumsq);
+  }
+  CHECK(worst <= 1e-3);
+  CHECK(std::fabs(sum - want_sum) <= 5e-3 && std::fabs(sumsq - want_sumsq) <= 5e-3 * want_sumsq);
+  CHECK(greedy_one == want_greedy && greedy_chunked == want_greedy && greedy_split == want_greedy);
+  for (size_t i = 0; i < one.size(); ++i) {
+    CHECK(std::fabs(one[i] - chunked[i]) <= 1e-4f && std::fabs(one[i] - split_logits[i]) <= 1e-4f);
+  }
+
+  {
+    auto t = Transformer::create(c, (*model)->weights, **dev, 16, 512);
+    CHECK(t.ok());
+    const Status cap = (*t)->set_capture_layers({1});
+    CHECK(cap.code() == StatusCode::kUnsupported);  // EAGLE-3 reads one residual stream
+  }
+
+  auto open = [&](const std::string& path, DeviceKind d, int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = d;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(q8, DeviceKind::kCpu, 0), b = open(q8_split, DeviceKind::kCpu, 0), small = open(q8, DeviceKind::kCpu, 16);
+  for (auto* e : {&a, &b, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "qwen4exp: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), y = gen(**b, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && x.text == y.text);
+    CHECK(z.text == x.text);
+    CHECK(again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "qwen4exp");
+  if (ggml_cpu_usable()) {
+    auto g = open(q8, DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
+// qwen4exp with PLE (engram) n-gram embeddings: the tiny model's logits and
+// greedy tokens (f32 weights, a prompt with EOS tokens that cut the n-grams)
+// match tools/ref_qwen4exp.py; chunked prefill (the token history and the
+// conv history carried across steps) == one pass; two sequences in one batch
+// == each alone; the table in a separate file (--engram, or the one engram
+// file beside the model) == the table in the model, and is not counted as
+// resident weights; a missing or ambiguous table is an error naming
+// --engram; through the engine (Q8_0): deterministic, chunked == one pass,
+// concurrent == alone.
+void test_qwen4exp_ple(const std::filesystem::path& dir) {
+  namespace fs = std::filesystem;
+  auto write = [&](const fs::path& path, bool f32, bool sidecar) {
+    test::TinyQwen4ExpSpec spec;
+    spec.f32_weights = f32;
+    spec.ple = true;
+    spec.ple_sidecar = sidecar;
+    CHECK(test::write_file(path.string(), test::tiny_qwen4exp_gguf(spec)));
+    return path.string();
+  };
+  const fs::path side = dir / "q4x-side", two = dir / "q4x-two";
+  fs::create_directories(side);
+  fs::create_directories(two);
+  const std::string in_file = write(dir / "tiny-q4x-ple-f32.gguf", true, false);
+  const std::string q8 = write(dir / "tiny-q4x-ple.gguf", false, false);
+  const std::string beside = write(side / "tiny-q4x-ple-f32.gguf", true, true);
+  const std::string ambiguous = write(two / "tiny-q4x-ple-f32.gguf", true, true);
+  const std::string engram = (side / "tiny-q4x-engram-f32.gguf_file").string();
+  CHECK(test::write_file(engram, test::tiny_qwen4exp_engram_gguf()));
+  CHECK(test::write_file((two / "a-engram.gguf_file").string(), test::tiny_qwen4exp_engram_gguf()));
+  CHECK(test::write_file((two / "b-engram.gguf_file").string(), test::tiny_qwen4exp_engram_gguf()));
+
+  auto model = load_model(in_file);
+  if (!model.ok()) std::fprintf(stderr, "qwen4exp PLE: %s\n", model.status().to_string().c_str());
+  CHECK(model.ok());
+  const ModelConfig& c = (*model)->config;
+  CHECK(c.ple.layers == std::vector<int32_t>({1}) && c.ple.num_heads() == 4 && c.ple.conv_history() == 9);
+  CHECK(c.ple.layer_multipliers[0] == 35184372088891ll && c.ple.eos_token == 258);
+  auto side_model = load_model(beside);  // the engram file found beside it
+  CHECK(side_model.ok());
+  CHECK((*side_model)->weight_bytes == (*model)->weight_bytes);  // the table is not resident weight
+  auto amb = load_model(ambiguous);
+  CHECK(!amb.ok() && amb.status().message().find("--engram") != std::string::npos);
+  auto explicit_engram = load_model(ambiguous, engram);
+  CHECK(explicit_engram.ok());
+  const fs::path lone = dir / "q4x-lone";
+  fs::create_directories(lone);
+  auto missing = load_model(write(lone / "m.gguf", true, true));
+  CHECK(!missing.ok() && missing.status().code() == StatusCode::kNotFound);
+
+  // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-ple-f32.gguf
+  //   --tokens 72 101 258 108 111 32 258 258 114 108 100 --steps 8
+  // (the same with the table from tiny_qwen4exp_engram_gguf via --engram).
+  const std::vector<TokenId> prompt = {72, 101, 258, 108, 111, 32, 258, 258, 114, 108, 100};
+  const std::vector<TokenId> want_greedy = {199, 5, 208, 238, 187, 85, 30, 219};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {199, 1.227933f}, {183, 1.021334f}, {3, 1.002221f},   {204, 0.976477f}, {18, 0.926331f},  {111, 0.809613f},
+      {241, 0.808966f}, {4, 0.794284f},   {101, 0.785539f}, {244, 0.760331f}, {74, 0.748148f},  {192, 0.726082f},
+      {169, 0.720937f}, {122, 0.712266f}, {143, 0.696716f}, {173, 0.656038f}, {34, 0.633560f},  {239, 0.627043f},
+      {108, 0.617693f}, {119, 0.612513f}, {145, 0.593704f}, {221, 0.541293f}, {40, 0.529160f},  {201, 0.511689f},
+      {110, 0.510109f}, {56, 0.504657f},  {120, 0.498437f}, {216, 0.492165f}, {49, 0.489608f},  {177, 0.476598f},
+      {206, 0.464589f}, {72, 0.430408f}};
+  const double want_sum = -6.718460, want_sumsq = 43.673162;
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  struct Run {
+    std::vector<float> first;
+    std::vector<TokenId> greedy;
+  };
+  // `other`: a second sequence in the same batches (its own blocks and state).
+  auto run = [&](const LoadedModel& mdl, size_t chunk, bool other) {
+    const ModelConfig& mc = mdl.config;
+    auto t = Transformer::create(mc, mdl.weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 128), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks[2];
+    for (auto& b : blocks) {
+      for (int i = 0; i < 2; ++i) {
+        auto blk = (*kv)->allocate();
+        CHECK(blk.ok());
+        b.push_back(*blk);
+      }
+    }
+    const std::vector<TokenId> p2 = {65, 258, 66, 67, 258, 68, 69, 70, 71, 72, 73};
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size) * (other ? 2 : 1));
+    Run out;
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      std::vector<SeqBatch> seqs = {{std::span(prompt).subspan(b, n), static_cast<int32_t>(b), blocks[0], true, 1}};
+      if (other) seqs.push_back({std::span(p2).subspan(b, n), static_cast<int32_t>(b), blocks[1], true, 1});
+      CHECK((*t)->forward_batch(seqs, **kv, logits).ok());
+    }
+    out.first.assign(logits.begin(), logits.begin() + mc.vocab_size);
+    std::vector<TokenId> toks[2];
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      for (int s = 0; s < (other ? 2 : 1); ++s) {
+        const auto* lg = logits.data() + s * mc.vocab_size;
+        toks[s].push_back(static_cast<TokenId>(std::max_element(lg, lg + mc.vocab_size) - lg));
+      }
+      std::vector<SeqBatch> seqs = {{std::span(toks[0]).last(1), p, blocks[0], true, 1}};
+      if (other) seqs.push_back({std::span(toks[1]).last(1), p, blocks[1], true, 1});
+      CHECK((*t)->forward_batch(seqs, **kv, logits).ok());
+    }
+    out.greedy = toks[0];
+    return out;
+  };
+  const Run one = run(**model, prompt.size(), false), chunked = run(**model, 3, false), single = run(**model, 1, false),
+            batched = run(**model, 4, true), sidecar = run(**side_model, prompt.size(), false),
+            exp_engram = run(**explicit_engram, 5, false);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one.first) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one.first[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 1e-3 || std::fabs(sum - want_sum) > 5e-3 || std::fabs(sumsq - want_sumsq) > 5e-3 * want_sumsq) {
+    std::fprintf(stderr, "qwen4exp PLE vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f)\n", worst,
+                 sum, want_sum, sumsq, want_sumsq);
+  }
+  CHECK(worst <= 1e-3);
+  CHECK(std::fabs(sum - want_sum) <= 5e-3 && std::fabs(sumsq - want_sumsq) <= 5e-3 * want_sumsq);
+  for (const Run* r : {&one, &chunked, &single, &batched, &sidecar, &exp_engram}) {
+    CHECK(r->greedy == want_greedy);
+    for (size_t i = 0; i < one.first.size(); ++i) CHECK(std::fabs(one.first[i] - r->first[i]) <= 1e-4f);
+  }
+
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = q8;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(0), small = open(16);
+  for (auto* e : {&a, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "qwen4exp PLE: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength && z.text == x.text && again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "qwen4exp-ple");
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -1335,6 +1640,38 @@ void test_deepseek_pretokenizers() {
   CHECK(split(seed, "12") == (V{"1", "2"}));
   CHECK(split(tek, "I'm XMLHttp") == (V{"I", "'m", " XMLHttp"}));    // no contraction suffix
   CHECK(split(tek, "a123") == (V{"a", "1", "2", "3"}));
+  // qwen35 / qwen4 (llama.cpp's QWEN35 regex): as qwen2, with marks joining letters.
+  const auto q35 = PreTokenizer::kQwen35;
+  CHECK(*pretokenizer_from_name("qwen35") == q35 && *pretokenizer_from_name("qwen4") == q35);
+  CHECK(split(q35, "Hello world") == (V{"Hello", " world"}));
+  CHECK(split(q35, "x123") == (V{"x", "1", "2", "3"}));
+  CHECK(split(q35, "I'm here") == (V{"I", "'m", " here"}));
+  CHECK(split(q35, "x.\n\ny") == (V{"x", ".\n\n", "y"}));
+  CHECK(split(q35, "cafe\xCC\x81 ok") == (V{"cafe\xCC\x81", " ok"}));                  // e + U+0301 stays one word
+  CHECK(split(PreTokenizer::kQwen2, "cafe\xCC\x81 ok") == (V{"cafe", "\xCC\x81", " ok"}));
+  CHECK(split(q35, " \xCC\x81x") == (V{" \xCC\x81x"}));                                // prefix, then a mark
+  CHECK(split(q35, "(\xCC\x81") == (V{"(\xCC\x81"}));
+  CHECK(split(q35, "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87 a") ==
+        (V{"\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87", " a"}));  // Devanagari with vowel signs
+  CHECK(split(q35, "a  \n b") == (V{"a", "  \n", " b"}));
+  // qwen4's BPE (llama.cpp ignore_merges): a word that is a token whole is that
+  // token, even when the merges would not build it; qwen35 merges as usual.
+  for (const char* pre : {"qwen35", "qwen4"}) {
+    TokenizerData d;
+    d.pre = pre;
+    d.tokens = test::byte_tokens();
+    d.tokens.push_back("ab");
+    d.tokens.push_back("abc");
+    d.merges = {"a b"};
+    auto tk = Tokenizer::create(std::move(d));
+    CHECK(tk.ok());
+    const std::vector<TokenId> ids = (*tk)->encode("abc", false, false);
+    if (std::string_view(pre) == "qwen4") {
+      CHECK(ids == std::vector<TokenId>({257}));
+    } else {
+      CHECK(ids == std::vector<TokenId>({256, 'c'}));
+    }
+  }
 }
 
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
@@ -2394,6 +2731,12 @@ int main() {
     std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
+    test_qwen4exp(dir);
+    std::printf("  qwen4exp: logits == NumPy reference, MTP layer skipped, merged == split weights, "
+                "chunked == one pass\n");
+    test_qwen4exp_ple(dir);
+    std::printf("  qwen4exp PLE: logits == NumPy reference, chunked / batched == one pass, table in the model, "
+                "--engram or beside it\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);

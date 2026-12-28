@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <span>
 
 #include "loader/gguf/gguf.h"
 #include "loader/gguf/gguf_model.h"
@@ -75,7 +76,58 @@ Status finish(LoadedModel& m, TokenizerData tok_data, const std::string& chat_te
   return Status::Ok();
 }
 
-Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path) {
+// The PLE (engram) n-gram table of a model with ple.layers: from `engram_path`
+// (a single-tensor GGUF; its split.* keys are ignored, as unsloth writes them
+// for the whole model), else from the model's own parts, else from the one
+// "*engram*.gguf[_file]" file beside the model. The table is read a few rows
+// per token through the mapping, so it does not count as resident weights.
+Status attach_engram(LoadedModel& m, const std::string& model_path, const std::string& engram_path,
+                     std::span<const std::unique_ptr<gguf::GgufFile>> parts) {
+  constexpr std::string_view kName = "per_layer_token_embd.weight";
+  if (!m.config.ple.enabled()) {
+    if (!engram_path.empty()) return InvalidArgument("--engram: this model has no per-layer n-gram embeddings (PLE)");
+    return Status::Ok();
+  }
+  std::string file = engram_path;
+  if (file.empty() && !m.weights.has(TensorRole::kPerLayerTokenEmbd)) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> found;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::path(model_path).parent_path().empty()
+                                                    ? fs::path(".") : fs::path(model_path).parent_path(), ec)) {
+      const std::string n = e.path().filename().string();
+      if (!e.is_regular_file(ec) || n.find("engram") == std::string::npos) continue;
+      if (!n.ends_with(".gguf_file") && !n.ends_with(".gguf")) continue;
+      bool is_part = false;
+      for (const auto& p : parts) is_part = is_part || fs::equivalent(e.path(), p->file().path(), ec);
+      if (!is_part) found.push_back(e.path().string());
+    }
+    if (found.size() != 1) {
+      return NotFound("this model needs its PLE (engram) table, which is not in the model file" +
+                      std::string(found.empty() ? "" : " and more than one engram file is beside it") +
+                      ": pass --engram <file>");
+    }
+    file = found.front();
+    LOG_INFO("PLE table: {} (found beside the model; --engram chooses another)", file);
+  }
+  if (const Tensor* t = m.weights.find(TensorRole::kPerLayerTokenEmbd)) {
+    m.weight_bytes -= t->view().span_bytes();  // inside the model's parts
+    if (!file.empty()) m.unmapped_tensors.emplace_back(kName);  // replaced by --engram
+  }
+  if (file.empty()) return Status::Ok();
+  ENGINE_ASSIGN_OR_RETURN(auto g, gguf::GgufFile::open(file));
+  const gguf::TensorInfo* info = g->find_tensor(kName);
+  if (info == nullptr) return NotFound("--engram: '" + file + "' has no " + std::string(kName));
+  if (info->dtype && !dequant_supported(*info->dtype)) {
+    return Unsupported("--engram: the table has type " + std::string(dtype_name(*info->dtype)) +
+                       ", which has no CPU kernel yet");
+  }
+  ENGINE_ASSIGN_OR_RETURN(Tensor t, g->load_tensor(*info));  // keeps the mapping alive
+  (void)m.weights.take(TensorRole::kPerLayerTokenEmbd);
+  return m.weights.add(TensorRole::kPerLayerTokenEmbd, -1, std::move(t));
+}
+
+Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path, const std::string& engram_path) {
   // A split model (gguf-split): every part; the first holds the metadata.
   ENGINE_ASSIGN_OR_RETURN(auto parts, gguf::open_parts(path));
   const gguf::GgufFile* file = parts[0].get();
@@ -101,7 +153,7 @@ Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path) {
                    std::to_string(n_tensors) + " tensors in the file");
   }
   ENGINE_RETURN_IF_ERROR(find_adapter(*m));
-  ENGINE_ASSIGN_OR_RETURN(auto mapping, gguf::map_tensors(part_ptrs, m->config.num_layers));
+  ENGINE_ASSIGN_OR_RETURN(auto mapping, gguf::map_tensors(part_ptrs, m->config.num_layers, m->config.nextn_layers));
   m->weights = std::move(mapping.registry);
   m->unmapped_tensors = std::move(mapping.unmapped);
   m->weight_bytes = static_cast<int64_t>(tensor_bytes);
@@ -113,6 +165,7 @@ Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path) {
       }
     }
   }
+  ENGINE_RETURN_IF_ERROR(attach_engram(*m, path, engram_path, parts));
   ENGINE_ASSIGN_OR_RETURN(TokenizerData tok_data, gguf::read_tokenizer_data(*file));
   ENGINE_RETURN_IF_ERROR(finish(*m, std::move(tok_data), gguf::read_chat_template(*file)));
   return m;
@@ -330,10 +383,13 @@ Result<std::string> hf_tokenizer_support(const std::string& dir) {
   return what;
 }
 
-Result<std::unique_ptr<LoadedModel>> load_model(const std::string& path) {
+Result<std::unique_ptr<LoadedModel>> load_model(const std::string& path, const std::string& engram_path) {
   ENGINE_ASSIGN_OR_RETURN(std::string format, detect_format(path));
-  if (format == "safetensors") return load_safetensors(path);
-  return load_gguf(path);
+  if (format == "safetensors") {
+    if (!engram_path.empty()) return InvalidArgument("--engram: only GGUF models have a PLE table");
+    return load_safetensors(path);
+  }
+  return load_gguf(path, engram_path);
 }
 
 }  // namespace dynalm

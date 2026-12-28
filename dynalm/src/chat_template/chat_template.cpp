@@ -109,6 +109,7 @@ std::string_view chat_format_name(ChatFormat f) {
     case ChatFormat::kDeepSeekCoder: return "deepseek-coder";
     case ChatFormat::kDeepSeekChat: return "deepseek-chat";
     case ChatFormat::kGraniteCode: return "granite-code";
+    case ChatFormat::kQwen4: return "qwen4";
   }
   return "?";
 }
@@ -116,7 +117,7 @@ std::string_view chat_format_name(ChatFormat f) {
 Result<ChatFormat> parse_chat_format(std::string_view name) {
   for (ChatFormat f : {ChatFormat::kChatMl, ChatFormat::kLlama3, ChatFormat::kLlama2, ChatFormat::kMistral,
                        ChatFormat::kGemma, ChatFormat::kPhi3, ChatFormat::kPhi4, ChatFormat::kDeepSeek2, ChatFormat::kGranite, ChatFormat::kDeepSeekCoder,
-                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode}) {
+                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode, ChatFormat::kQwen4}) {
     if (chat_format_name(f) == name) return f;
   }
   return InvalidArgument("unknown chat template '" + std::string(name) + "'");
@@ -124,6 +125,8 @@ Result<ChatFormat> parse_chat_format(std::string_view name) {
 
 Result<ChatTemplate> ChatTemplate::from_jinja(std::string_view j) {
   if (j.empty()) return Unsupported("model has no chat template");
+  // Qwen4: its own system turn first (the reasoning effort), then ChatML.
+  if (contains(j, "<|im_start|>") && contains(j, "'Reasoning effort is set to '")) return ChatTemplate(ChatFormat::kQwen4);
   if (contains(j, "<|im_start|>")) return ChatTemplate(ChatFormat::kChatMl, extract_chatml_default_system(j));
   if (contains(j, "<|start_header_id|>")) return ChatTemplate(ChatFormat::kLlama3);
   if (contains(j, "<|start_of_role|>")) return granite_template(j);
@@ -182,6 +185,22 @@ Result<std::string> ChatTemplate::apply(std::span<const ChatMessage> msgs, bool 
       }
       for (const ChatMessage& m : msgs) out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
       if (gen) out += "<|im_start|>assistant\n";
+      break;
+
+    case ChatFormat::kQwen4:
+      // As the template with its defaults (no enable_thinking, no tools): reasoning effort high, an
+      // assistant turn of history as an empty think block and its trimmed content, the reply opening <think>.
+      out += "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
+      for (const ChatMessage& m : msgs) {
+        if (m.role == "assistant") {
+          const size_t b = m.content.find_first_not_of(" \t\r\n"), e = m.content.find_last_not_of(" \t\r\n");
+          const std::string body = b == std::string::npos ? std::string() : m.content.substr(b, e - b + 1);
+          out += "<|im_start|>assistant\n<think></think>" + body + "<|im_end|>\n";
+        } else {
+          out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+        }
+      }
+      if (gen) out += "<|im_start|>assistant\n<think>";
       break;
 
     case ChatFormat::kLlama3:

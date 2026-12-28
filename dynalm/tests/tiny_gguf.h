@@ -46,7 +46,7 @@ struct TinyModelSpec {
 class GgufWriter {
  public:
   // GGUF value types.
-  enum : uint32_t { kU16 = 2, kU32 = 4, kI32 = 5, kF32 = 6, kBool = 7, kStr = 8, kArr = 9 };
+  enum : uint32_t { kU16 = 2, kU32 = 4, kI32 = 5, kF32 = 6, kBool = 7, kStr = 8, kArr = 9, kU64 = 10 };
 
   void kv_u16(const std::string& k, uint16_t v) { key(k, kU16); put(v); ++n_kv_; }
   void kv_i32(const std::string& k, int32_t v) { key(k, kI32); put(v); ++n_kv_; }
@@ -67,6 +67,20 @@ class GgufWriter {
     put(kI32);
     put(static_cast<uint64_t>(v.size()));
     for (int32_t x : v) put(x);
+    ++n_kv_;
+  }
+  void kv_u64s(const std::string& k, const std::vector<uint64_t>& v) {
+    key(k, kArr);
+    put(kU64);
+    put(static_cast<uint64_t>(v.size()));
+    for (uint64_t x : v) put(x);
+    ++n_kv_;
+  }
+  void kv_bools(const std::string& k, const std::vector<bool>& v) {
+    key(k, kArr);
+    put(kBool);
+    put(static_cast<uint64_t>(v.size()));
+    for (bool x : v) put(static_cast<uint8_t>(x));
     ++n_kv_;
   }
   // ggml type ids: 0 = f32, 1 = f16, 8 = q8_0. dims innermost first.
@@ -811,6 +825,223 @@ inline std::vector<uint8_t> tiny_qwen3next_gguf(const TinyQwen3NextSpec& m = {})
     w.tensor(p + "ffn_gate_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
     w.tensor(p + "ffn_up_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
     w.tensor(p + "ffn_down_shexp.weight", mt, {SF, H}, mat(rnd(SF * H, 0.08f)));
+  }
+  return w.bytes();
+}
+
+// A tiny synthetic qwen4exp GGUF (Qwen4-35B-A3B's layout): 4 trunk layers
+// (3 Gated DeltaNet, then 1 gated full attention) plus one multi-token
+// prediction layer (blk.4, with nextn.* tensors, which the loader skips),
+// hidden 64 in 4 hyper-connection streams (low rank 32), 4 query heads / 2 KV
+// heads of 32 (RoPE 8, interleaved M-RoPE sections that equal NeoX for text),
+// DeltaNet heads of 16 (2 Q/K heads, 4 V heads tiled over them, conv kernel
+// 4), 8 routed experts (2 used) of 32 plus a sigmoid-gated shared expert of
+// 32, and attention indexer tensors (unused below 2052 tokens). The byte
+// vocabulary with ChatML. `split`: the separate attn_qkv + attn_gate,
+// ssm_beta + ssm_alpha and hc_*_down + hc_*_inject weights instead of the
+// merged ones, holding the same values (same logits). `ple`: per-layer n-gram
+// embeddings before layer 1 (3-grams, 2 heads per n-gram of 16, a 70-row
+// table, 45-bit multipliers as uint64 arrays, EOS <|im_end|>), the table in
+// the model file or (`ple_sidecar`) only in tiny_qwen4exp_engram_gguf().
+struct TinyQwen4ExpSpec {
+  bool split = false;
+  bool f32_weights = false;  // every matrix f32 (comparisons with a reference without quantized activations)
+  bool ple = false;
+  bool ple_sidecar = false;
+  uint32_t seed = 11;
+};
+
+// The PLE table [70 rows of 16], the same values in either layout.
+inline std::vector<float> tiny_qwen4exp_ple_table() {
+  Rng rng{1234};
+  std::vector<float> v(16 * 70);
+  for (float& x : v) x = rng.next() * 0.5f;
+  return v;
+}
+
+// The PLE table alone, as unsloth's separate engram files store it (split.*
+// keys copied from the whole model, which a reader must ignore).
+inline std::vector<uint8_t> tiny_qwen4exp_engram_gguf() {
+  GgufWriter w;
+  w.kv_str("general.architecture", "qwen4exp");
+  w.kv_u16("split.no", 0);
+  w.kv_u16("split.count", 1);
+  w.kv_i32("split.tensors.count", 882);
+  w.tensor("per_layer_token_embd.weight", 0, {16, 70}, f32_bytes(tiny_qwen4exp_ple_table()));
+  return w.bytes();
+}
+
+inline std::vector<uint8_t> tiny_qwen4exp_gguf(const TinyQwen4ExpSpec& m = {}) {
+  constexpr uint64_t L = 4, H = 64, HC = 4, D = HC * H, R = 32, NH = 4, NKV = 2, HD = 32, ROPE = 8;
+  constexpr uint64_t SH = 16, NK = 2, NV = 4, CK = 4, KD = SH * NK, VD = SH * NV, CC = 2 * KD + VD;
+  constexpr uint64_t NE = 8, NU = 2, EF = 32, SF = 32, IXH = 2, IXD = 32;
+  GgufWriter w;
+  const std::string a = "qwen4exp";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-qwen4exp-test");
+  w.kv_u32(a + ".block_count", L + 1);
+  w.kv_u32(a + ".nextn_predict_layers", 1);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_u32(a + ".feed_forward_length", 128);
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_u32(a + ".attention.head_count_kv", NKV);
+  w.kv_u32(a + ".attention.key_length", HD);
+  w.kv_u32(a + ".attention.value_length", HD);
+  w.kv_f32(a + ".rope.freq_base", 10000.0f);
+  w.kv_u32(a + ".rope.dimension_count", ROPE);
+  w.kv_i32s(a + ".rope.dimension_sections", {2, 1, 1, 0});
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  w.kv_bools(a + ".attention.recurrent_layers", {true, true, true, false, false});
+  w.kv_u32(a + ".full_attention_interval", 4);
+  w.kv_u32(a + ".attention.indexer.head_count", IXH);
+  w.kv_u32(a + ".attention.indexer.key_length", IXD);
+  w.kv_u32(a + ".attention.indexer.top_k", 8);
+  w.kv_i32s(a + ".attention.compress_ratios", {0, 0, 0, 4, 4});
+  w.kv_u32(a + ".hyper_connection.count", HC);
+  w.kv_u32(a + ".hyper_connection.low_rank", R);
+  w.kv_u32(a + ".expert_count", NE);
+  w.kv_u32(a + ".expert_used_count", NU);
+  w.kv_u32(a + ".expert_feed_forward_length", EF);
+  w.kv_u32(a + ".expert_shared_feed_forward_length", SF);
+  w.kv_u32(a + ".ssm.conv_kernel", CK);
+  w.kv_u32(a + ".ssm.state_size", SH);
+  w.kv_u32(a + ".ssm.group_count", NK);
+  w.kv_u32(a + ".ssm.time_step_rank", NV);
+  w.kv_u32(a + ".ssm.inner_size", VD);
+  if (m.ple) {
+    w.kv_i32s(a + ".ple.layers", {1});
+    w.kv_u32(a + ".ple.ngram_size", 3);
+    w.kv_u32(a + ".ple.heads_per_ngram", 2);
+    w.kv_u32(a + ".ple.conv_kernel", 4);
+    w.kv_u32(a + ".ple.eos_token_id", 258);
+    w.kv_u32(a + ".embedding_length_per_layer_input", 16);
+    w.kv_u64s(a + ".ple.layer_multipliers", {35184372088891ull, 28147497671065ull, 31525197391593ull});
+    w.kv_u64s(a + ".ple.head_offsets", {0, 13, 30, 49});
+    w.kv_u64s(a + ".ple.head_vocab_sizes", {13, 17, 19, 15});
+  }
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto V = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "qwen2");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(V - 1));
+  w.kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(V - 3));
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);
+  w.kv_str("tokenizer.chat_template",
+           "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
+           "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
+
+  Rng rng{m.seed};
+  const uint32_t mt = m.f32_weights ? 0 : 8;
+  auto mat = [&](const std::vector<float>& v) { return m.f32_weights ? f32_bytes(v) : q8_0_bytes(v); };
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  auto cat = [](std::vector<float> x, const std::vector<float>& y) {
+    x.insert(x.end(), y.begin(), y.end());
+    return x;
+  };
+  // A mixer: gammas, down and inject rows (merged or separate), up.
+  auto mixer = [&](const std::string& p, bool inject) {
+    w.tensor(p + "_norm.weight", 0, {D}, f32_bytes(ones(D)));
+    const std::vector<float> down = rnd(R * D, 0.1f), inj = inject ? rnd(HC * D, 0.1f) : std::vector<float>{};
+    if (!inject) {
+      w.tensor(p + "_down.weight", mt, {D, R}, mat(down));
+    } else if (m.split) {
+      w.tensor(p + "_down.weight", mt, {D, R}, mat(down));
+      w.tensor(p + "_inject.weight", mt, {D, HC}, mat(inj));
+    } else {
+      w.tensor(p + "_down_inject.weight", mt, {D, R + HC}, mat(cat(down, inj)));
+    }
+    w.tensor(p + "_up.weight", mt, {R, D}, mat(rnd(D * R, 0.3f)));
+  };
+  w.tensor("token_embd.weight", mt, {H, V}, mat(rnd(H * V, 1.0f)));
+  mixer("output_hc", false);
+  w.tensor("output.weight", mt, {H, V}, mat(rnd(H * V, 0.2f)));
+  if (m.ple && !m.ple_sidecar) w.tensor("per_layer_token_embd.weight", 0, {16, 70}, f32_bytes(tiny_qwen4exp_ple_table()));
+  for (uint64_t l = 0; l <= L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    mixer(p + "hc_attn", true);
+    if (l < 3) {
+      const std::vector<float> qkv = rnd(CC * H, 0.15f), z = rnd(VD * H, 0.15f);
+      if (m.split) {
+        w.tensor(p + "attn_qkv.weight", mt, {H, CC}, mat(qkv));
+        w.tensor(p + "attn_gate.weight", mt, {H, VD}, mat(z));
+      } else {
+        w.tensor(p + "attn_qkv_gate.weight", mt, {H, CC + VD}, mat(cat(qkv, z)));
+      }
+      std::vector<float> conv = rnd(CC * CK, 0.5f), dt = rnd(NV, 0.5f), A(NV);
+      for (float& x : A) x = -std::exp(rng.next());
+      w.tensor(p + "ssm_conv1d.weight", 0, {CK, CC}, f32_bytes(conv));
+      w.tensor(p + "ssm_dt.bias", 0, {NV}, f32_bytes(dt));
+      w.tensor(p + "ssm_a", 0, {NV}, f32_bytes(A));
+      const std::vector<float> beta = rnd(NV * H, 0.3f), alpha = rnd(NV * H, 0.3f);
+      if (m.split) {
+        w.tensor(p + "ssm_beta.weight", mt, {H, NV}, mat(beta));
+        w.tensor(p + "ssm_alpha.weight", mt, {H, NV}, mat(alpha));
+      } else {
+        w.tensor(p + "ssm_beta_alpha.weight", mt, {H, 2 * NV}, mat(cat(beta, alpha)));
+      }
+      w.tensor(p + "ssm_norm.weight", 0, {SH}, f32_bytes(ones(SH)));
+      w.tensor(p + "ssm_out.weight", mt, {VD, H}, mat(rnd(VD * H, 0.15f)));
+      if (m.ple && l == 1) {
+        // Gammas already 1 + w (as the converter writes them); the conv kernel in f16.
+        w.tensor(p + "ple_key.weight", mt, {H, D}, mat(rnd(H * D, 0.15f)));
+        w.tensor(p + "ple_value.weight", mt, {H, H}, mat(rnd(H * H, 0.3f)));
+        w.tensor(p + "ple_norm_key.weight", 0, {D}, f32_bytes(ones(D)));
+        w.tensor(p + "ple_norm_query.weight", 0, {D}, f32_bytes(ones(D)));
+        w.tensor(p + "ple_norm_conv.weight", 0, {D}, f32_bytes(ones(D)));
+        std::vector<uint8_t> conv;
+        for (float x : rnd(4 * D, 0.4f)) {
+          const uint16_t h = to_half(x);
+          conv.push_back(static_cast<uint8_t>(h & 0xff));
+          conv.push_back(static_cast<uint8_t>(h >> 8));
+        }
+        w.tensor(p + "ple_conv1d.weight", 1, {4, D}, conv);
+      }
+    } else {
+      w.tensor(p + "attn_q.weight", mt, {H, 2 * NH * HD}, mat(rnd(2 * NH * HD * H, 0.15f)));
+      w.tensor(p + "attn_k.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_v.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_output.weight", mt, {NH * HD, H}, mat(rnd(NH * HD * H, 0.1f)));
+      w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "indexer.q_proj.weight", 0, {H, IXH * IXD}, f32_bytes(rnd(IXH * IXD * H, 0.15f)));
+      w.tensor(p + "indexer.k_proj.weight", 0, {H, IXD}, f32_bytes(rnd(IXD * H, 0.15f)));
+      w.tensor(p + "indexer.q_norm.weight", 0, {IXD}, f32_bytes(ones(IXD)));
+      w.tensor(p + "indexer.k_norm.weight", 0, {IXD}, f32_bytes(ones(IXD)));
+    }
+    mixer(p + "hc_ffn", true);
+    w.tensor(p + "ffn_gate_inp.weight", 0, {H, NE}, f32_bytes(rnd(H * NE, 0.5f)));
+    w.tensor(p + "ffn_gate_exps.weight", mt, {H, EF, NE}, mat(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_up_exps.weight", mt, {H, EF, NE}, mat(rnd(H * EF * NE, 0.12f)));
+    w.tensor(p + "ffn_down_exps.weight", mt, {EF, H, NE}, mat(rnd(EF * H * NE, 0.08f)));
+    w.tensor(p + "ffn_gate_inp_shexp.weight", 0, {H}, f32_bytes(rnd(H, 0.3f)));
+    w.tensor(p + "ffn_gate_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
+    w.tensor(p + "ffn_up_shexp.weight", mt, {H, SF}, mat(rnd(H * SF, 0.12f)));
+    w.tensor(p + "ffn_down_shexp.weight", mt, {SF, H}, mat(rnd(SF * H, 0.08f)));
+    if (l == L) {
+      // The multi-token prediction head (not run by DynaLM).
+      w.tensor(p + "nextn.eh_proj.weight", mt, {2 * H, H}, mat(rnd(2 * H * H, 0.1f)));
+      w.tensor(p + "nextn.enorm.weight", 0, {H}, f32_bytes(ones(H)));
+      w.tensor(p + "nextn.hnorm.weight", 0, {D}, f32_bytes(ones(D)));
+      mixer(p + "nextn.hc_head", false);
+    }
   }
   return w.bytes();
 }

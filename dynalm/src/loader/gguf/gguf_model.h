@@ -25,10 +25,12 @@ struct TensorMapping {
   std::vector<std::string> unmapped;  // names with no known role (adapter decides if fatal)
 };
 
-// Zero-copy: every registry tensor views the file mapping.
-Result<TensorMapping> map_tensors(const GgufFile& file, int num_layers);
+// Zero-copy: every registry tensor views the file mapping. The tensors of
+// `extra_layers` layers after the trunk (ModelConfig::nextn_layers) go to
+// `unmapped`.
+Result<TensorMapping> map_tensors(const GgufFile& file, int num_layers, int extra_layers = 0);
 // The same over the parts of a split model (each tensor views its part).
-Result<TensorMapping> map_tensors(std::span<const GgufFile* const> parts, int num_layers);
+Result<TensorMapping> map_tensors(std::span<const GgufFile* const> parts, int num_layers, int extra_layers = 0);
 
 // A model split into parts by llama.cpp's gguf-split (NAME-00001-of-00003.gguf,
 // ...: keys split.no, split.count, split.tensors.count; the first part holds
