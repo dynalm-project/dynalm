@@ -35,6 +35,11 @@ enum class TensorRole : uint8_t {
   kPositionEmbedding,  // learned position embeddings (BERT / BGE)
   kTokenEmbdNorm,      // LayerNorm after token (+ type) embedding (BERT / Nomic-BERT)
   kTokenEmbdNormBias,
+  // Hyper-connection output head (qwen4exp): replaces output_norm.
+  kHcHeadNorm,         // [hc * hidden]: per-stream RMSNorm gammas, already (1 + w)
+  kHcHeadDown,         // [low_rank, hc * hidden]
+  kHcHeadUp,           // [hc * hidden, low_rank]
+  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp, unused yet)
 
   // Per layer: attention
   kAttnNorm,
@@ -99,6 +104,31 @@ enum class TensorRole : uint8_t {
   kSsmBetaAlpha,  // [per K head: beta | alpha, hidden]
   kSsmNorm,       // [head_dim]
   kSsmOut,        // [hidden, value_dim]
+
+  // Per layer: qwen4exp. The converter writes some pairs of projections that
+  // read the same input as one merged weight; older files keep them apart.
+  kAttnQkvGate,      // [conv_channels + value_dim, hidden]: [Q | K | V] then z (merged attn_qkv + attn_gate)
+  kSsmBeta,          // [v_heads, hidden]
+  kSsmAlpha,         // [v_heads, hidden]
+  kSsmBetaAlphaCat,  // [2 * v_heads, hidden]: all beta rows, then all alpha rows (merged ssm_beta + ssm_alpha)
+  // Hyper-connection mixers before the token mixer (attn) and the FFN.
+  kHcAttnNorm,        // [hc * hidden]: per-stream RMSNorm gammas, already (1 + w)
+  kHcAttnDown,        // [low_rank, hc * hidden]
+  kHcAttnUp,          // [hc * hidden, low_rank]
+  kHcAttnInject,      // [hc, hc * hidden]
+  kHcAttnDownInject,  // [low_rank + hc, hc * hidden]: down rows, then inject rows (merged)
+  kHcFfnNorm,
+  kHcFfnDown,
+  kHcFfnUp,
+  kHcFfnInject,
+  kHcFfnDownInject,
+  // Per-layer embeddings (PLE / engram) block; recognized, not run yet.
+  kPleKey,        // [hc * hidden, ple heads * head_dim]
+  kPleValue,      // [hidden, ple heads * head_dim]
+  kPleNormKey,    // [hc * hidden]
+  kPleNormQuery,  // [hc * hidden]
+  kPleNormConv,   // [hc * hidden]
+  kPleConv1d,     // [hc * hidden, ple conv_kernel]
 
   kCount,
 };

@@ -10,6 +10,7 @@ std::string_view tensor_role_name(TensorRole r) {
       "token_embedding", "output_norm", "output_norm_bias", "output", "rope_freqs", "rope_freqs_long",
       "dense_2_out", "dense_3_out",
       "token_types", "position_embedding", "token_embd_norm", "token_embd_norm_bias",
+      "hc_head_norm", "hc_head_down", "hc_head_up", "per_layer_token_embd",
       "attn_norm", "attn_norm_bias", "attn_q", "attn_k", "attn_v", "attn_qkv",
       "attn_q_bias", "attn_k_bias", "attn_v_bias", "attn_qkv_bias", "attn_output",
       "attn_output_bias", "attn_q_norm", "attn_k_norm", "post_attn_norm",
@@ -21,6 +22,10 @@ std::string_view tensor_role_name(TensorRole r) {
       "attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a", "attn_kv_a_norm", "attn_kv_b", "attn_k_b", "attn_v_b",
       "ffn_expert_bias",
       "ssm_in", "attn_gate", "ssm_conv1d", "ssm_dt_bias", "ssm_a", "ssm_beta_alpha", "ssm_norm", "ssm_out",
+      "attn_qkv_gate", "ssm_beta", "ssm_alpha", "ssm_beta_alpha_cat",
+      "hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject", "hc_attn_down_inject",
+      "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject", "hc_ffn_down_inject",
+      "ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d",
   };
   static_assert(std::size(kNames) == static_cast<size_t>(TensorRole::kCount));
   return kNames[static_cast<size_t>(r)];

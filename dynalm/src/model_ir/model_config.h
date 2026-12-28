@@ -71,18 +71,48 @@ struct MlaConfig {
 // sequence, the last conv_kernel - 1 inputs of a causal depthwise convolution
 // over [Q | K | V] and one [head_dim x head_dim] state per V head, updated
 // token by token (the delta rule); it has no KV cache rows. V head h reads
-// K/Q head h / (v_heads / k_heads).
+// K/Q head h / (v_heads / k_heads), or h % k_heads with `tiled_heads`.
 struct DeltaNetConfig {
   int32_t conv_kernel = 0;  // ssm.conv_kernel; 0 = no recurrent layers
   int32_t head_dim = 0;     // ssm.state_size: per-head Q, K and V dims
   int32_t k_heads = 0;      // ssm.group_count
   int32_t v_heads = 0;      // ssm.time_step_rank
   std::vector<bool> recurrent;  // per layer: DeltaNet (else full attention)
+  // qwen4exp differences from Qwen3-Next (all false there):
+  bool tiled_heads = false;   // V head h reads K/Q head h % k_heads (ggml_repeat), not h / (v_heads / k_heads)
+  bool ba_concat = false;     // beta|alpha is [all beta | all alpha], not per K head [beta | alpha]
+  bool gate_sigmoid = false;  // the output gate is sigmoid(z), not silu(z)
   bool enabled() const { return conv_kernel > 0; }
   bool is_recurrent(int layer) const { return enabled() && recurrent[static_cast<size_t>(layer)]; }
   int64_t key_dim() const { return static_cast<int64_t>(head_dim) * k_heads; }
   int64_t value_dim() const { return static_cast<int64_t>(head_dim) * v_heads; }
   int64_t conv_channels() const { return 2 * key_dim() + value_dim(); }
+};
+
+// Hyper-connections (qwen4exp): the residual is `streams` parallel copies of
+// the hidden state. Before each block a mixer RMS-normalizes every stream,
+// reads one input as a sigmoid-gated mean of the streams (the gates from a
+// rank-`low_rank` projection) and gives one inject weight per stream; the
+// block output is added to stream s times 2 * sigmoid(inject_s / streams).
+// A last mixer (no inject) replaces the output norm.
+struct HyperConnConfig {
+  int32_t streams = 0;   // hyper_connection.count; 0 = a plain residual
+  int32_t low_rank = 0;  // hyper_connection.low_rank
+  bool enabled() const { return streams > 0; }
+};
+
+// Per-layer n-gram hash embeddings (qwen4exp PLE / engram), as read from the
+// file. Stored for a later stage: the runtime does not run them yet, and the
+// adapter refuses a model that has them.
+struct PleConfig {
+  std::vector<int32_t> layers;  // ple.layers; empty = none
+  int32_t ngram_size = 0;
+  int32_t heads_per_ngram = 0;
+  int32_t conv_kernel = 0;
+  int32_t head_dim = 0;  // embedding_length_per_layer_input
+  int64_t eos_token = -1, image_token = -1;
+  std::vector<int64_t> layer_multipliers, head_offsets, head_vocab_sizes;
+  bool enabled() const { return !layers.empty(); }
 };
 
 // Precision is tracked per concept, never conflated. Weight dtypes are per
@@ -156,6 +186,11 @@ struct ModelConfig {
   MoeConfig moe;
   MlaConfig mla;
   DeltaNetConfig delta_net;
+  HyperConnConfig hyper;
+  PleConfig ple;
+  // Multi-token prediction layers stored after the trunk (nextn_predict_layers):
+  // blk.<num_layers ...> in the file, not run.
+  int32_t nextn_layers = 0;
 
   int32_t gqa_group() const { return num_kv_heads > 0 ? num_heads / num_kv_heads : 0; }
   const RopeConfig& layer_rope(int layer) const {

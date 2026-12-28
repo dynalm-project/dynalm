@@ -101,7 +101,7 @@ Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path) {
                    std::to_string(n_tensors) + " tensors in the file");
   }
   ENGINE_RETURN_IF_ERROR(find_adapter(*m));
-  ENGINE_ASSIGN_OR_RETURN(auto mapping, gguf::map_tensors(part_ptrs, m->config.num_layers));
+  ENGINE_ASSIGN_OR_RETURN(auto mapping, gguf::map_tensors(part_ptrs, m->config.num_layers, m->config.nextn_layers));
   m->weights = std::move(mapping.registry);
   m->unmapped_tensors = std::move(mapping.unmapped);
   m->weight_bytes = static_cast<int64_t>(tensor_bytes);
