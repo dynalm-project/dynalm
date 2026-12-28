@@ -1,6 +1,7 @@
 #include "registry/model_registry.h"
 
 #include "config/config.h"
+#include "registry/hf_quants.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -657,6 +658,14 @@ Result<ResolvedModel> resolve_model(std::string_view ref) {
   if (!is_model_name(ref)) return NotFound("model file not found: " + std::string(ref));
   r.entry = find_registry_entry(ref);
   if (r.entry == nullptr) {
+    if (auto q = parse_quant_ref(ref)) {
+      // Another quantization of a registry model (qwen3:8b-q8_0).
+      r.entry = q->entry;
+      r.quant = q->quant;
+      r.path = find_downloaded_quant(*q);
+      r.downloaded = !r.path.empty();
+      return r;
+    }
     // A bare file name in a model directory, with or without .gguf.
     for (const std::string& dir : model_search_dirs()) {
       for (const fs::path& c : {fs::path(dir) / std::string(ref), fs::path(dir) / (std::string(ref) + ".gguf")}) {
