@@ -124,7 +124,13 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text, bool add_special, 
 void Tokenizer::decode_token(TokenId id, std::string& out, bool render_special) const {
   if (id < 0 || id >= vocab_size()) return;
   switch (token_type(id)) {
-    case TokenType::kControl:
+    case TokenType::kControl: {
+      // Reasoning markers are part of the reply text even when they are control tokens
+      // (Qwen4), so the thinking can be told apart from the answer.
+      const std::string& t = data_.tokens[static_cast<size_t>(id)];
+      if (render_special || t == "<think>" || t == "</think>") out += t;
+      return;
+    }
     case TokenType::kUnknown:
     case TokenType::kUnused:
       if (render_special) out += data_.tokens[static_cast<size_t>(id)];

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "api/json.h"
+#include "api/openai.h"
 #include "bench/cpu_report.h"
 #include "chat_template/chat_template.h"
 #include "sampling/json_constraint.h"
@@ -57,6 +58,7 @@
 #include "runtime/autotune.h"
 #include "tokenizer/pretokenizer.h"
 #include "runtime/engine.h"
+#include "runtime/reasoning.h"
 #include "sampling/sampler.h"
 #include "tests/tiny_gguf.h"
 
@@ -1124,6 +1126,113 @@ void test_chat_templates() {
   CHECK(by_name("", "Mistral-7B-Instruct-v0.2.Q4_K_M.gguf")->format() == ChatFormat::kMistral);
   CHECK(!by_name("LLaMA v2", "llama-2-7b.Q4_K_M.gguf").ok());  // a base model: no chat format
   CHECK(!by_name("", "some-model-chat.gguf").ok());
+}
+
+// Reasoning replies: the thinking and the answer are told apart. Qwen4's prompt opens "<think>"
+// itself and its think tags are control tokens: the engine renders them and puts the opening tag
+// back in front of the reply, so it splits like a Qwen3 reply (run, chat, the API).
+ReasoningSplitter::Delta split_all(std::string_view text, size_t piece) {
+  ReasoningSplitter sp;
+  ReasoningSplitter::Delta all;
+  for (size_t i = 0; i < text.size(); i += piece) {
+    ReasoningSplitter::Delta d = sp.feed(text.substr(i, piece));
+    all.reasoning += d.reasoning;
+    all.content += d.content;
+  }
+  ReasoningSplitter::Delta d = sp.finish();
+  all.reasoning += d.reasoning;
+  all.content += d.content;
+  return all;
+}
+
+std::string display_all(std::string_view text, size_t piece) {
+  ThinkDisplay td;
+  std::string out;
+  for (size_t i = 0; i < text.size(); i += piece) out += td.feed(text.substr(i, piece));
+  return out + td.finish();
+}
+
+void test_reasoning(const std::filesystem::path& dir) {
+  CHECK(reply_opening("<|im_start|>assistant\n<think>") == "<think>");
+  CHECK(reply_opening("<｜Assistant｜><think>\n") == "<think>\n");
+  CHECK(reply_opening("<|im_start|>assistant\n<think></think>").empty());  // reasoning off
+  CHECK(reply_opening("<|im_start|>assistant\n").empty());
+
+  struct Case {
+    const char* text;
+    const char* reasoning;
+    const char* content;
+  };
+  const Case cases[] = {
+      {"<think>The user asks 5+46. Answer briefly.</think>51", "The user asks 5+46. Answer briefly.", "51"},
+      {"<think>\nstep one\n\nstep two\n</think>\n\nThe answer.", "step one\n\nstep two", "The answer."},
+      {"<think>\n\n</think>\n\nDirect answer.", "", "Direct answer."},  // Qwen3 /no_think
+      {"No thinking here.", "", "No thinking here."},
+      {"  <thin", "", "  <thin"},                          // not a think block after all
+      {"<think>cut off by max_tokens  </th", "cut off by max_tokens  </th", ""},
+      {"<think>a < b and </thinker> too</think>ok", "a < b and </thinker> too", "ok"},
+      {"<think>x</think>y <think>z</think>", "x", "y <think>z</think>"},  // only a leading block
+  };
+  for (const Case& c : cases) {
+    for (size_t piece : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{1000}}) {
+      const ReasoningSplitter::Delta d = split_all(c.text, piece);
+      if (d.reasoning != c.reasoning || d.content != c.content) {
+        std::fprintf(stderr, "split '%s' (pieces of %zu): reasoning '%s' content '%s'\n", c.text, piece,
+                     d.reasoning.c_str(), d.content.c_str());
+      }
+      CHECK(d.reasoning == c.reasoning && d.content == c.content);
+    }
+  }
+  for (size_t piece : {size_t{1}, size_t{5}, size_t{1000}}) {
+    CHECK(display_all("<think>The user asks 5+46. Answer briefly.</think>51", piece) ==
+          "<think>\nThe user asks 5+46. Answer briefly.\n</think>\n\n51");
+    CHECK(display_all("<think>\n\n</think>\n\nDirect answer.", piece) == "Direct answer.");
+    CHECK(display_all("<think>still thinking", piece) == "<think>\nstill thinking\n</think>");
+    CHECK(display_all("Plain reply.", piece) == "Plain reply.");
+  }
+
+  // The API: reasoning_content beside the content; reasoning_format.
+  const std::string full = api::chat_completion_json("id", "m", 1, "51", StreamFinish::kStop, {}, "thought");
+  CHECK(full.find("\"reasoning_content\":\"thought\"") != std::string::npos && full.find("\"content\":\"51\"") != std::string::npos);
+  CHECK(api::chat_completion_json("id", "m", 1, "51", StreamFinish::kStop, {}).find("reasoning_content") == std::string::npos);
+  const std::string chunk = api::chat_chunk_json("id", "m", 1, "", false, StreamFinish::kNone, "th");
+  CHECK(chunk.find("\"reasoning_content\":\"th\"") != std::string::npos && chunk.find("\"content\"") == std::string::npos);
+  auto req = [](const char* body) { return api::parse_chat_request(*json::parse(body), 16); };
+  CHECK(req(R"({"messages":[{"role":"user","content":"x"}]})")->split_reasoning);
+  CHECK(!req(R"({"messages":[{"role":"user","content":"x"}],"reasoning_format":"none"})")->split_reasoning);
+  CHECK(req(R"({"messages":[{"role":"user","content":"x"}],"reasoning_format":"deepseek"})")->split_reasoning);
+  CHECK(!req(R"({"messages":[{"role":"user","content":"x"}],"reasoning_format":"raw"})").ok());
+
+  // A tiny model with Qwen4's chat format and think control tokens.
+  test::TinyModelSpec spec;
+  spec.think_tokens = true;
+  spec.chat_template = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}";
+  const std::string path = (dir / "tiny-qwen4-chat.gguf").string();
+  CHECK(test::write_file(path, test::tiny_model_gguf(spec)));
+  EngineOptions o;
+  o.model_path = path;
+  o.threads = 2;
+  o.kv_tokens = 1024;
+  auto e = Engine::create(o);
+  CHECK(e.ok());
+  const Tokenizer& tok = *(*e)->model().tokenizer;
+  const TokenId close = tok.find_token("</think>");
+  CHECK(close != kNoToken && tok.token_type(close) == TokenType::kControl);
+  const TokenId ids[] = {close, tok.find_token("<|im_end|>")};
+  CHECK(tok.decode(ids) == "</think>");  // the reasoning marker renders, <|im_end|> does not
+  const ChatMessage msgs[] = {{"user", "hi"}};
+  auto s = (*e)->generate_chat(msgs, greedy(6));
+  CHECK(s.ok());
+  const Out reply = drain(*s);
+  CHECK(reply.text.starts_with("<think>") && reply.tokens == 6);
+  // Structured output never opens a think block.
+  GenerateParams pj = greedy(8);
+  auto any = JsonGrammar::compile(nullptr);  // any JSON object
+  CHECK(any.ok());
+  pj.json = *any;
+  s = (*e)->generate_chat(msgs, pj);
+  CHECK(s.ok());
+  CHECK(!drain(*s).text.starts_with("<think>"));
 }
 
 // A fused Q|K|V weight (Phi-3) gives the same text as separate Q, K, V
@@ -2684,6 +2793,9 @@ int main() {
   set_env("DYNALM_AUTOTUNE_CACHE", (dir / "none.json").string());
   test_autotune(dir);
   test_chat_templates();
+  test_reasoning(dir);
+  std::printf("reasoning replies: <think> split (any piece size), terminal display, reasoning_content, "
+              "Qwen4 think control tokens and reply prefix\n");
   test_gpt4o_pretokenizer();
   test_deepseek_pretokenizers();
   test_bos_default(dir);
