@@ -9,6 +9,12 @@
   file naming of different uploaders and split files, and checks the SHA-256 against the LFS
   object id. These files are not benchmarked, and pull says so. When the file does not exist, pull
   lists the quantizations that do. `dynalm models --quants <name>` lists them too.
+- `tools/bench/quants-top20.tsv`: Q8_0, Q5_K_M and Q3_K_M files for the 20 most-used model
+  families in the registry (60 files, sizes from the Hugging Face file list). Q3_K_M files are
+  imatrix builds (bartowski, unsloth, mradermacher i1). This is the list for #79 step 2.
+- `model_sweep.py --quality`: a functional check (`tools/bench/quality_check.py`, 40 short tasks
+  with checkable answers) that compares a quantization's score with the Q4_K_M file of the same
+  model, so a file with bad weights is caught before it goes into the registry.
 - 24 model names from 10B to 16B (116 → 140 names), for example `dynalm pull qwen2.5-coder:14b`,
   `phi4:14b`, `gemma3:12b` and `llama2:13b`. Each downloads the exact file measured in the 6–16 GB
   CPU sweep ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)):
