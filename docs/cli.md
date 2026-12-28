@@ -287,6 +287,7 @@ dynalm serve <model> [options]
 | `--spec-eagle DIR` | Speculative decoding with an EAGLE-3 head trained for this model (a directory with `config.json` and `model.safetensors`, for example `AngelSlim/Qwen3-4B_eagle3`). The head reads the model's own features and drafts for every stream; output is the same as without it. CPU only |
 | `--experts-from-disk` | Mixture-of-experts models larger than RAM: the experts are read from the model file into a RAM cache when the router picks them, the rest of the model stays in RAM. Same output as with the whole model in RAM. Runs on DynaCore's CPU kernels. [perf/moe-ssd-plan.md](perf/moe-ssd-plan.md) |
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
+| `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 
