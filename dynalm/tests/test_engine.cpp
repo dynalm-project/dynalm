@@ -826,6 +826,10 @@ void test_device_selection(const std::string& dir, bool gpu_usable, DeviceKind g
   CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
   c.architecture = "gemma3";
   CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
+  c.architecture = "qwen3moe";  // Q/K norm with routed experts (Qwen3-30B-A3B)
+  c.moe.num_experts = 8;
+  CHECK(gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
+  c.moe.num_experts = 0;
   c.architecture = "olmo2";  // not verified on the GPU
   CHECK(!gpu_model_support(c, DType::kF16, DeviceKind::kMetal).ok());
   c = base;
@@ -865,6 +869,18 @@ void test_device_selection(const std::string& dir, bool gpu_usable, DeviceKind g
   {
     // Qwen3 (per-head Q/K norm): the GPU when one is usable; deterministic.
     auto e = on(qwen3, true, gpu_kind);
+    CHECK(e.ok());
+    CHECK(is_gpu(**e) == gpu_usable);
+    const Out o = gen(**e, kPrompts[0], 8), o2 = gen(**e, kPrompts[0], 8);
+    CHECK(o.finish == StreamFinish::kLength && o.tokens == 8 && o.text == o2.text);
+  }
+  {
+    // Qwen3-MoE (Q/K norm and routed experts): the GPU too, deterministic.
+    const std::string moe = dir + "/tiny-qwen3moe.gguf";
+    test::TinyModelSpec m;
+    m.experts = 4;
+    CHECK(test::write_file(moe, test::tiny_model_gguf(m)));
+    auto e = on(moe, true, gpu_kind);
     CHECK(e.ok());
     CHECK(is_gpu(**e) == gpu_usable);
     const Out o = gen(**e, kPrompts[0], 8), o2 = gen(**e, kPrompts[0], 8);

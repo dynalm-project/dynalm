@@ -12,6 +12,11 @@
   fused QKV, NEOX RoPE, and SwiGLU FFN. Verified against `llama.cpp` b13633 on
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
+### Fixed
+- Qwen3-MoE models (`qwen3moe`, for example Qwen3-30B-A3B) now run on Metal instead of falling
+  back to the CPU. Checked with bench_gpu_accuracy on Qwen3-30B-A3B Q3_K_M: mean KL 0.0018 nats,
+  top-1 agreement 99.47% with the CPU reference, greedy output identical for 64 tokens on 4 prompts.
+
 ## [0.7.1] - 2026-12-23
 
 111 models now install by name, each measured against llama.cpp on the CPU; embedding models
