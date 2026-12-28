@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <string>
+#include "runtime/sequence.h"
 #include "common/core.h"
 
 namespace dynalm {
@@ -136,6 +137,85 @@ void ModelDrafter::propose(std::span<const TokenId> ctx, int32_t k, std::vector<
     }
     if (!usable(next, *vocab_)) return;
     out.push_back(next);
+  }
+}
+
+// --- MtpDrafter ----------------------------------------------------------------------
+
+MtpDrafter::MtpDrafter(Transformer& target, std::unique_ptr<KvBlockPool> pool)
+    : model_(target), pool_(std::move(pool)), kv_(*pool_) {}
+
+MtpDrafter::~MtpDrafter() = default;
+
+Result<std::unique_ptr<MtpDrafter>> MtpDrafter::create(Transformer& target, Device& device, int64_t context_tokens) {
+  if (!target.has_mtp()) return InvalidArgument("MtpDrafter: the model has no MTP layer enabled (Transformer::enable_mtp)");
+  KvGeometry g = kv_geometry_for(target.config(), DType::kF16, 16, std::max<int64_t>(context_tokens, 16) + 16);
+  g.num_layers = 1;
+  ENGINE_ASSIGN_OR_RETURN(auto pool, KvBlockPool::create(g, device));
+  return std::unique_ptr<MtpDrafter>(new MtpDrafter(target, std::move(pool)));
+}
+
+// One MTP pass over rows at positions start_pos.. (chunked to the batch
+// size); afterwards next_ / h_last_ come from its last row.
+Status MtpDrafter::run(std::span<const TokenId> tokens, int32_t start_pos, std::span<const float> h) {
+  const int64_t D = model_.hidden_width();
+  const auto vocab = static_cast<size_t>(model_.config().vocab_size);
+  logits_.resize(vocab);
+  size_t done = 0;
+  while (done < tokens.size()) {
+    const auto n = std::min<size_t>(tokens.size() - done, static_cast<size_t>(model_.max_batch_tokens()));
+    const int32_t pos = start_pos + static_cast<int32_t>(done);
+    ENGINE_RETURN_IF_ERROR(kv_.reserve(pos + static_cast<int64_t>(n)));
+    h_out_.resize(n * static_cast<size_t>(D));
+    const bool last = done + n == tokens.size();
+    const SeqBatch b{tokens.subspan(done, n), pos, kv_.block_table(), last, 1};
+    ENGINE_RETURN_IF_ERROR(model_.forward_mtp({&b, 1}, *pool_, h.subspan(done * static_cast<size_t>(D), n * static_cast<size_t>(D)),
+                                              std::span<float>(logits_.data(), last ? vocab : 0), h_out_));
+    ++passes_;
+    done += n;
+    if (last) h_last_.assign(h_out_.end() - D, h_out_.end());
+  }
+  next_ = sample_greedy(logits_);
+  next_pos_ = start_pos + static_cast<int32_t>(tokens.size());
+  return Status::Ok();
+}
+
+void MtpDrafter::observe(int32_t start_pos, std::span<const float> hidden, std::span<const TokenId> next_tokens) {
+  ready_ = false;
+  if (!status_.ok() || next_tokens.empty()) return;
+  if (start_pos > len_) {  // rows the MTP never saw (drafting was off): no draft until it catches up
+    status_ = InvalidArgument("MtpDrafter: rows skipped");
+    return;
+  }
+  // Rows from start_pos on replace whatever the MTP cache held there (its own
+  // chained drafts, or rejected rows).
+  len_ = start_pos;
+  kv_.truncate(len_);
+  if (Status st = run(next_tokens, start_pos, hidden); !st.ok()) {
+    status_ = st;
+    return;
+  }
+  len_ = start_pos + static_cast<int32_t>(next_tokens.size());
+  ready_ = true;
+}
+
+void MtpDrafter::propose(std::span<const TokenId> context, int32_t k, std::vector<TokenId>& out) {
+  (void)context;
+  out.clear();
+  if (k <= 0 || !ready_ || !status_.ok()) return;
+  if (next_pos_ + k > model_.config().context_length) return;
+  out.push_back(next_);
+  // Chained drafts: the MTP's own h with the token it just drafted. Their
+  // cache rows lie past len_ and are replaced by the next observe().
+  std::vector<float> h = h_last_;
+  while (static_cast<int32_t>(out.size()) < k) {
+    const TokenId t = out.back();
+    if (Status st = run({&t, 1}, next_pos_, h); !st.ok()) {
+      status_ = st;
+      return;
+    }
+    out.push_back(next_);
+    h = h_last_;
   }
 }
 
@@ -355,6 +435,12 @@ Status SpeculativeGenerator::generate(std::span<const TokenId> prompt, const Gen
 
   std::vector<TokenId> tokens(prompt.begin(), prompt.end());
   KvBlockTable kv(cache_);
+  const bool recurrent = c.delta_net.enabled();
+  const bool hidden = drafter_.needs_hidden();
+  model_.set_capture_hidden(hidden);
+  const int64_t hw = hidden ? model_.hidden_width() : 0;
+  std::vector<float> keep;        // prefill: hidden rows not yet reported to the drafter
+  std::vector<TokenId> next_tok;  // the token after each reported row
   Sampler sampler(spec.sampling);
   std::vector<float> logits(static_cast<size_t>(spec.draft_tokens + 1) * vocab);
   std::vector<TokenId> drafts;
@@ -369,6 +455,7 @@ Status SpeculativeGenerator::generate(std::span<const TokenId> prompt, const Gen
     const SeqBatch b{std::span<const TokenId>(tokens).subspan(static_cast<size_t>(computed), static_cast<size_t>(n)),
                      static_cast<int32_t>(computed), kv.block_table(), last_chunk, 1};
     ENGINE_RETURN_IF_ERROR(model_.forward_batch({&b, 1}, cache_, std::span<float>(logits.data(), last_chunk ? vocab : 0)));
+    if (hidden) keep.insert(keep.end(), model_.hidden().begin(), model_.hidden().begin() + n * hw);
     computed += n;
   }
 
@@ -383,6 +470,11 @@ Status SpeculativeGenerator::generate(std::span<const TokenId> prompt, const Gen
     return !stop;
   };
   emit(sampler.sample(std::span<float>(logits.data(), vocab), tokens));
+  if (hidden && !stop) {  // every prompt row, each with the token after it
+    next_tok.assign(tokens.begin() + 1, tokens.end());
+    drafter_.observe(0, keep, next_tok);
+    keep = {};
+  }
 
   SpecController ctrl(spec.draft_tokens);
   using Clock = std::chrono::steady_clock;
@@ -399,6 +491,7 @@ Status SpeculativeGenerator::generate(std::span<const TokenId> prompt, const Gen
     std::vector<TokenId>& feed = drafts;  // reuse: [last token, drafts...]
     feed.insert(feed.begin(), tokens.back());
     ENGINE_RETURN_IF_ERROR(kv.reserve(computed + nd + 1));
+    if (recurrent) model_.set_recurrent_checkpoints(nd);
     const SeqBatch b{feed, static_cast<int32_t>(computed), kv.block_table(), true, nd + 1};
     ENGINE_RETURN_IF_ERROR(
         model_.forward_batch({&b, 1}, cache_, std::span<float>(logits.data(), static_cast<size_t>(nd + 1) * vocab)));
@@ -420,6 +513,15 @@ Status SpeculativeGenerator::generate(std::span<const TokenId> prompt, const Gen
       }
     }
     st.accepted += accepted;
+    // A recurrent state holds every fed row: back to the last accepted one.
+    if (recurrent && accepted < nd) ENGINE_RETURN_IF_ERROR(model_.restore_recurrent(kv.block_table()[0], accepted));
+    // The kept rows (the fed token and the accepted drafts), each with the
+    // token now after it, for a drafter reading hidden states.
+    if (hidden && !stop) {
+      next_tok.assign(tokens.end() - (accepted + 1), tokens.end());
+      drafter_.observe(static_cast<int32_t>(computed),
+                       model_.hidden().first(static_cast<size_t>((accepted + 1) * hw)), next_tok);
+    }
     // Valid K/V: the fed last token and the accepted drafts. Roll back the rest.
     computed += accepted + 1;
     kv.truncate(computed);
@@ -429,6 +531,7 @@ Status SpeculativeGenerator::generate(std::span<const TokenId> prompt, const Gen
     }
   }
   st.final_k = spec.adaptive ? ctrl.best_k() : spec.draft_tokens;
+  model_.set_capture_hidden(false);
   if (stats_out) *stats_out = st;
   return Status::Ok();
 }

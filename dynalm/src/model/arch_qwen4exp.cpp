@@ -10,8 +10,9 @@
 // merged into one weight.
 //
 // Not run yet: the sparse attention indexer (exact dense attention up to 2051
-// tokens, so the context is capped at 2048) and the multi-token prediction
-// layer (skipped by the loader).
+// tokens, so the context is capped at 2048). The multi-token prediction layer
+// is kept apart by the loader (LoadedModel::mtp_weights) and runs only as a
+// speculative drafter (Transformer::enable_mtp, MtpDrafter).
 
 #include <algorithm>
 #include <array>

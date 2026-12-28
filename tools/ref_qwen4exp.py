@@ -10,11 +10,13 @@ head), the qwen4exp Gated DeltaNet (merged or separate projections), gated
 full attention with Q/K norm and partial NeoX RoPE (interleaved M-RoPE for
 text positions), the routed MoE with a sigmoid-gated shared expert, and the
 PLE (engram) n-gram hash embeddings with their gated, dilated-conv block
-(text tokens only). Dense attention only (exact up to 2051 tokens); the
-multi-token prediction layers are skipped.
+(text tokens only). Dense attention only (exact up to 2051 tokens). With
+--mtp, also the multi-token prediction layer (qwen4exp.cpp graph_mtp): row p
+reads the trunk's residual streams at p and the token at p + 1, at position
+p; its logits at the last prompt row (predicting the token after the next).
 
     python tools/ref_qwen4exp.py tiny-qwen4exp.gguf --tokens 1 2 3 --steps 8 --out ref.txt
-    (--engram FILE: the PLE table from a separate GGUF)
+    (--engram FILE: the PLE table from a separate GGUF; --mtp: the MTP logits too)
 
 Output file: as ref_model.py (tokens, greedy, top 32 logits, stats).
 """
@@ -196,7 +198,7 @@ class Model:
             conv += pad[k * dil : k * dil + T] * cw[:, k]
         return R + (G + silu(conv).reshape(T, S, H))
 
-    def forward(self, tokens):
+    def forward(self, tokens, streams=False):
         w = self.w
         e = w.rows("token_embd.weight", tokens)
         R = np.repeat(e[:, None, :], self.S, axis=1)  # hc copies of the embedding
@@ -211,6 +213,24 @@ class Model:
             R = self.hc_combine(R, moe(f, w, p, self.n_used, True, silu), inj)
         h, _ = self.hc_mix(R[-1:], "output_hc", False)  # no output_norm: the head mixer is it
         lm = "output.weight" if "output.weight" in w else "token_embd.weight"
+        return ((h @ w[lm].T)[0], R) if streams else (h @ w[lm].T)[0]
+
+    # qwen4exp.cpp graph_mtp: rows p = 0 .. T-2 (token p + 1, trunk streams at p).
+    def mtp(self, tokens):
+        w = self.w
+        _, R = self.forward(tokens, streams=True)
+        p = f"blk.{self.L}."
+        S, H = self.S, self.H
+        e = rms_norm(w.rows("token_embd.weight", tokens[1:]), w[p + "nextn.enorm.weight"], self.eps)
+        hn = rms_norm(R[:-1], w[p + "nextn.hnorm.weight"].reshape(S, H), self.eps)
+        cat = np.concatenate([np.repeat(e[:, None, :], S, axis=1), hn], axis=-1)  # [T-1, S, 2H]
+        res = cat @ w[p + "nextn.eh_proj.weight"].T
+        a, inj = self.hc_mix(res, p + "hc_attn", True)
+        res = self.hc_combine(res, self.attention(a, p), inj)
+        f, inj = self.hc_mix(res, p + "hc_ffn", True)
+        res = self.hc_combine(res, moe(f, w, p, self.n_used, True, silu), inj)
+        h, _ = self.hc_mix(res[-1:], p + "nextn.hc_head", False)
+        lm = "output.weight" if "output.weight" in w else "token_embd.weight"
         return (h @ w[lm].T)[0]
 
 
@@ -221,6 +241,7 @@ def main():
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--engram")
+    ap.add_argument("--mtp", action="store_true")
     a = ap.parse_args()
     m = Model(a.model, a.engram)
     tokens = list(a.tokens)
@@ -237,6 +258,12 @@ def main():
         f.write("top: " + " ".join(f"{i}:{logits0[i]:.6f}" for i in top) + "\n")
         l64 = logits0.astype(np.float64)
         f.write(f"stats: {float(np.sum(l64)):.6f} {float(np.sum(l64 ** 2)):.6f}\n")
+        if a.mtp:
+            lm = m.mtp(tokens)
+            mt = np.argsort(-lm)[:32]
+            f.write("mtp_top: " + " ".join(f"{i}:{lm[i]:.6f}" for i in mt) + "\n")
+            m64 = lm.astype(np.float64)
+            f.write(f"mtp_stats: {float(np.sum(m64)):.6f} {float(np.sum(m64 ** 2)):.6f}\n")
     print(f"greedy {greedy}; top1 {top[0]} ({logits0[top[0]]:.4f})")
 
 

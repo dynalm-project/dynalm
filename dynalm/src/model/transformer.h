@@ -109,6 +109,30 @@ class Transformer {
   // The token embedding table (the EAGLE-3 head embeds with the target's).
   const TensorView& token_embedding() const { return tok_embd_; }
 
+  // Multi-token prediction (ModelConfig::nextn_layers; qwen4exp): builds the
+  // MTP layer from `mtp_weights` (LoadedModel::mtp_weights). Before
+  // enable_expert_cache, so the cache also serves the MTP layer's experts.
+  Status enable_mtp(const TensorRegistry& mtp_weights);
+  bool has_mtp() const { return layers_.size() > static_cast<size_t>(config_.num_layers); }
+  // One MTP pass. Row i of `seqs` is the token that follows the trunk row
+  // whose residual streams are row i of `h_in` ([rows, hidden_width()]), at
+  // that trunk row's position; its K/V go to `mtp_cache` (a one-layer pool of
+  // the trunk's KV geometry). Logits as forward_batch; `h_out` receives every
+  // row's MTP residual streams (the h of the next draft step).
+  Status forward_mtp(std::span<const SeqBatch> seqs, KvBlockPool& mtp_cache, std::span<const float> h_in,
+                     std::span<float> logits, std::span<float> h_out);
+  // Hyper-connection models: after each forward_batch, hidden() holds every
+  // row's residual streams before the output mixer, [rows, hidden_width()].
+  void set_capture_hidden(bool on) { capture_hidden_ = on; }
+  std::span<const float> hidden() const { return hidden_; }
+  int64_t hidden_width() const { return static_cast<int64_t>(config_.hyper.streams) * config_.hidden_size; }
+  // Speculative verification on DeltaNet models: the next forward_batch (one
+  // sequence) also keeps the sequence's recurrent state after each of its
+  // first `rows` tokens; restore_recurrent(first block, row) then rolls the
+  // state back to just after token `row` of that pass (rejected drafts).
+  void set_recurrent_checkpoints(int32_t rows) { ckpt_rows_ = std::max(0, rows); }
+  Status restore_recurrent(int32_t first_block, int32_t row);
+
   // Gated DeltaNet models: how many sequences keep a recurrent state (at
   // least the scheduler's concurrent sequences; the least recently used is
   // dropped beyond this, and that sequence then fails rather than continue
@@ -193,11 +217,22 @@ class Transformer {
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
+  // An MTP pass (forward_mtp): its KV pool and input / output streams.
+  struct MtpRun {
+    KvBlockPool* cache = nullptr;
+    std::span<const float> h_in;
+    std::span<float> h_out;
+  };
   Status forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
-                      std::span<float> embed_out, const ExecutionPlan* plan);
+                      std::span<float> embed_out, const ExecutionPlan* plan, const MtpRun* mtp = nullptr);
+  void mtp_input(const TensorView& x, const TensorView& xn, std::span<const float> h_in, int64_t m);
+  void start_checkpoints(const SeqBatch& sb);
 
   Transformer(const ModelConfig& c, Device& b) : config_(c), backend_(b) {}
   Status init(const TensorRegistry& weights, int32_t max_batch);
+  Status init_layer(const TensorRegistry& w, int l, Layer& L, bool recurrent, bool ple, int32_t& kv_layers);
+  Status init_hc_mixer(const TensorRegistry& w, TensorRole norm_r, TensorRole down_r, TensorRole up_r,
+                       TensorRole inject_r, TensorRole merged_r, int layer, HcMixer& M);
   // fp32 copy of a small vector weight (norms, biases), owned by the model.
   Result<TensorView> f32_vector(const Tensor& t);
   // Weights and scratch in backend memory (DD-045).
@@ -257,6 +292,24 @@ class Transformer {
     std::vector<float> ple_conv;    // PLE: [PLE layers][conv history][hc * hidden], oldest first
   };
   std::unordered_map<int32_t, RecurrentState> rec_states_;
+  // Recurrent checkpoints of the last pass: the state after each of its
+  // first ckpt_n_ rows (set_recurrent_checkpoints / restore_recurrent).
+  struct RecCheckpoint {
+    std::vector<float> conv, ssm, ple_conv;
+    std::vector<int32_t> ple_prev;
+  };
+  std::vector<RecCheckpoint> ckpt_;
+  int32_t ckpt_rows_ = 0, ckpt_n_ = 0, ckpt_key_ = -1, ckpt_start_ = 0, ckpt_end_ = 0;
+  // MTP layer (enable_mtp; layers_[num_layers]): eh_proj, enorm, the hnorm
+  // gammas (host), its output head mixer, the [rows x streams, 2 hidden]
+  // input scratch and the trunk layer whose RoPE it uses.
+  TensorView mtp_eh_proj_, mtp_enorm_;
+  std::vector<float> mtp_hnorm_;
+  HcMixer mtp_head_;
+  Tensor mtp_cat_;
+  int mtp_rope_layer_ = 0;
+  bool capture_hidden_ = false;
+  std::vector<float> hidden_;
   std::vector<RecurrentState*> batch_rec_;  // per sequence of the current batch
   std::vector<int32_t> batch_rec_end_;      // its position after this batch
   uint64_t rec_clock_ = 0;

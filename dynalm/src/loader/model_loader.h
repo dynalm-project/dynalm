@@ -33,6 +33,9 @@ struct LoadedModel {
   std::unique_ptr<Tokenizer> tokenizer;
   std::optional<ChatTemplate> chat_template;
   std::vector<std::string> unmapped_tensors;  // present in the file, unused by the engine
+  // Multi-token prediction layers after the trunk (ModelConfig::nextn_layers),
+  // layer 0 first; run only as a speculative drafter (Transformer::enable_mtp).
+  TensorRegistry mtp_weights;
   int64_t weight_bytes = 0;
 };
 

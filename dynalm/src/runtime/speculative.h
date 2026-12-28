@@ -19,6 +19,12 @@
 //                  the context's suffix (no model; strong on edits, code,
 //                  summaries quoting their input).
 //   ModelDrafter — a small model sharing the target's vocabulary, greedy.
+//   MtpDrafter   — the target's own multi-token prediction layer (qwen4exp
+//                  nextn), fed the target's hidden states; greedy.
+//
+// Recurrent (DeltaNet) targets: the verification pass keeps the recurrent
+// state after each fed row (Transformer::set_recurrent_checkpoints) and rolls
+// it back to the last accepted row, as the KV cache is truncated.
 //
 // This is the single-sequence path (Generator's role). Hosting it in the
 // continuous-batching scheduler means a decode entry contributing 1 + k rows
@@ -48,6 +54,50 @@ class Drafter {
   virtual std::string_view name() const = 0;
   // Proposes up to `k` tokens continuing `context` (fewer or none is fine).
   virtual void propose(std::span<const TokenId> context, int32_t k, std::vector<TokenId>& out) = 0;
+  // Drafters that read the target's hidden states (MTP): the target captures
+  // them (Transformer::set_capture_hidden), and after every target pass the
+  // generator reports the rows it kept: positions start_pos .. start_pos + n
+  // - 1, their hidden states (n x Transformer::hidden_width()) and, for each,
+  // the token at the next position.
+  virtual bool needs_hidden() const { return false; }
+  virtual void observe(int32_t start_pos, std::span<const float> hidden, std::span<const TokenId> next_tokens) {
+    (void)start_pos, (void)hidden, (void)next_tokens;
+  }
+};
+
+// The target's multi-token prediction layer as a drafter (Transformer::
+// enable_mtp): observe() runs the MTP layer over the kept rows, h_p with the
+// token at p + 1 at position p, into the MTP's own one-layer KV cache, and its
+// last row gives the first draft; each further draft feeds the MTP's own
+// output h and the drafted token back in. Rows of rejected drafts are dropped
+// from the MTP cache on the next observe(). Single stream; an error stops
+// drafting, never the request.
+class MtpDrafter final : public Drafter {
+ public:
+  static Result<std::unique_ptr<MtpDrafter>> create(Transformer& target, Device& device, int64_t context_tokens);
+  std::string_view name() const override { return "mtp"; }
+  bool needs_hidden() const override { return true; }
+  void observe(int32_t start_pos, std::span<const float> hidden, std::span<const TokenId> next_tokens) override;
+  void propose(std::span<const TokenId> context, int32_t k, std::vector<TokenId>& out) override;
+  const Status& status() const { return status_; }
+  int64_t passes() const { return passes_; }
+  ~MtpDrafter() override;
+
+ private:
+  MtpDrafter(Transformer& target, std::unique_ptr<KvBlockPool> pool);
+  Status run(std::span<const TokenId> tokens, int32_t start_pos, std::span<const float> h);
+
+  Transformer& model_;
+  std::unique_ptr<KvBlockPool> pool_;
+  KvBlockTable kv_;
+  int32_t len_ = 0;             // MTP positions committed (0 .. len_ - 1)
+  bool ready_ = false;
+  TokenId next_ = 0;            // the first draft
+  int32_t next_pos_ = 0;        // position of the row after `next_`'s
+  std::vector<float> h_last_;   // MTP h of the row that produced next_
+  std::vector<float> h_out_, logits_;
+  Status status_;
+  int64_t passes_ = 0;
 };
 
 class NgramDrafter final : public Drafter {

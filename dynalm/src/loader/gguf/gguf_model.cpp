@@ -421,6 +421,12 @@ constexpr NameRole kLayer[] = {
     {"ple_norm_query.weight", TensorRole::kPleNormQuery},
     {"ple_norm_conv.weight", TensorRole::kPleNormConv},
     {"ple_conv1d.weight", TensorRole::kPleConv1d},
+    {"nextn.eh_proj.weight", TensorRole::kNextnEhProj},
+    {"nextn.enorm.weight", TensorRole::kNextnEnorm},
+    {"nextn.hnorm.weight", TensorRole::kNextnHnorm},
+    {"nextn.hc_head_norm.weight", TensorRole::kNextnHcHeadNorm},
+    {"nextn.hc_head_down.weight", TensorRole::kNextnHcHeadDown},
+    {"nextn.hc_head_up.weight", TensorRole::kNextnHcHeadUp},
 };
 
 }  // namespace
@@ -514,15 +520,25 @@ Result<TensorMapping> map_tensors(const GgufFile& f, int num_layers, int extra_l
 }
 
 Result<TensorMapping> map_tensors(std::span<const GgufFile* const> parts, int num_layers, int extra_layers) {
-  TensorMapping m{TensorRegistry(num_layers), {}};
+  TensorMapping m{TensorRegistry(num_layers), {}, TensorRegistry(extra_layers)};
   for (const GgufFile* f : parts) {
     for (const TensorInfo& info : f->tensors()) {
       TensorRole role;
       int layer;
       // Tensors of the layers stored after the trunk (multi-token prediction)
-      // are not run: unmapped, whatever their names.
+      // go to their own registry (layer 0 = the first of them); names with no
+      // role there are unmapped too.
       const bool extra = parse_layer_index(info.name, layer) && layer >= num_layers && layer < num_layers + extra_layers;
-      if (extra || !parse_tensor_name(info.name, role, layer)) {
+      if (extra) {
+        if (parse_tensor_name(info.name, role, layer) && tensor_role_is_per_layer(role)) {
+          ENGINE_ASSIGN_OR_RETURN(Tensor t, f->load_tensor(info));
+          ENGINE_RETURN_IF_ERROR(m.mtp.add(role, layer - num_layers, std::move(t)));
+        } else {
+          m.unmapped.emplace_back(info.name);
+        }
+        continue;
+      }
+      if (!parse_tensor_name(info.name, role, layer)) {
         m.unmapped.emplace_back(info.name);
         continue;
       }

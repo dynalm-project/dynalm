@@ -188,24 +188,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   // weight or the separate ones.
   auto hc_mixer = [&](TensorRole norm_r, TensorRole down_r, TensorRole up_r, TensorRole inject_r, TensorRole merged_r,
                       int layer, HcMixer& M) -> Status {
-    const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
-    const Tensor* g = w.find(norm_r, layer);
-    M.norm.resize(static_cast<size_t>(D));
-    if (g == nullptr || g->numel() != D || !dequantize_row(g->dtype(), g->data(), M.norm.data(), D)) {
-      return InvalidArgument("hyper-connection layer " + std::to_string(layer) + ": " +
-                             std::string(tensor_role_name(norm_r)));
-    }
-    ENGINE_RETURN_IF_ERROR(weight(up_r, layer, M.up));
-    if (merged_r != TensorRole::kCount) ENGINE_RETURN_IF_ERROR(weight(merged_r, layer, M.down_inject));
-    if (!present(M.down_inject)) {
-      ENGINE_RETURN_IF_ERROR(weight(down_r, layer, M.down));
-      if (inject_r != TensorRole::kCount) ENGINE_RETURN_IF_ERROR(weight(inject_r, layer, M.inject));
-    }
-    const bool has_inject = inject_r == TensorRole::kCount || present(M.down_inject) || present(M.inject);
-    if (!present(M.up) || (!present(M.down_inject) && !present(M.down)) || !has_inject) {
-      return InvalidArgument("hyper-connection layer " + std::to_string(layer) + " is missing projection weights");
-    }
-    return Status::Ok();
+    return init_hc_mixer(w, norm_r, down_r, up_r, inject_r, merged_r, layer, M);
   };
   if (c.hyper.enabled()) {
     ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcHeadNorm, TensorRole::kHcHeadDown, TensorRole::kHcHeadUp,
@@ -236,153 +219,8 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   layers_.resize(static_cast<size_t>(c.num_layers));
   int32_t kv_layers = 0;
   for (int l = 0; l < c.num_layers; ++l) {
-    Layer& L = layers_[static_cast<size_t>(l)];
-    if (!c.delta_net.is_recurrent(l)) L.kv_index = kv_layers++;
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNorm, l, L.attn_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNormBias, l, L.attn_norm_b));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQ, l, L.wq));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnK, l, L.wk));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnV, l, L.wv));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQkv, l, L.wqkv));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnOutput, l, L.wo));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQBias, l, L.bq));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKBias, l, L.bk));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnVBias, l, L.bv));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQkvBias, l, L.bqkv));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputBias, l, L.bo));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQNorm, l, L.q_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKNorm, l, L.k_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostAttnNorm, l, L.post_attn_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputNorm, l, L.attn_output_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputNormBias, l, L.attn_output_norm_b));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kLayerOutputNorm, l, L.layer_output_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kLayerOutputNormBias, l, L.layer_output_norm_b));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnNorm, l, L.ffn_norm));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnNormBias, l, L.ffn_norm_b));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGate, l, L.w_gate));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUp, l, L.w_up));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateUp, l, L.w_gate_up));
-    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDown, l, L.w_down));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnGateBias, l, L.b_gate));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnUpBias, l, L.b_up));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnDownBias, l, L.b_down));
-    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm, l, L.post_ffn_norm));
-    if (c.delta_net.is_recurrent(l)) {
-      // Recurrent layers: attn_qkv is the DeltaNet [Q | K | V] projection.
-      const DeltaNetConfig& d = c.delta_net;
-      L.ssm_qkv = L.wqkv;
-      L.wqkv = TensorView();
-      L.rec_index = num_recurrent_++;
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmIn, l, L.ssm_in));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnGate, l, L.ssm_z));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQkvGate, l, L.ssm_qkvz));
-      // beta|alpha: per K head (Qwen3-Next), or all beta then all alpha (qwen4exp), merged or separate.
-      ENGINE_RETURN_IF_ERROR(weight(d.ba_concat ? TensorRole::kSsmBetaAlphaCat : TensorRole::kSsmBetaAlpha, l, L.ssm_ba));
-      if (d.ba_concat && !present(L.ssm_ba)) {
-        ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmBeta, l, L.ssm_beta));
-        ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmAlpha, l, L.ssm_alpha));
-      }
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmOut, l, L.ssm_out));
-      auto host_vec = [&](TensorRole role, int64_t n, std::vector<float>& out) -> Status {
-        const Tensor* t = w.find(role, l);
-        out.resize(static_cast<size_t>(n));
-        if (t == nullptr || t->numel() != n || !dequantize_row(t->dtype(), t->data(), out.data(), n)) {
-          return InvalidArgument("DeltaNet layer " + std::to_string(l) + ": " + std::string(tensor_role_name(role)));
-        }
-        return Status::Ok();
-      };
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmConv1d, d.conv_channels() * d.conv_kernel, L.conv_w));
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmDtBias, d.v_heads, L.dt_bias));
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmA, d.v_heads, L.ssm_a));
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmNorm, d.head_dim, L.ssm_norm));
-      const bool has_in = present(L.ssm_in) || present(L.ssm_qkvz) || (present(L.ssm_qkv) && present(L.ssm_z));
-      const bool has_ba = present(L.ssm_ba) || (present(L.ssm_beta) && present(L.ssm_alpha));
-      if (!has_in || !has_ba || !present(L.ssm_out)) {
-        return InvalidArgument("DeltaNet layer " + std::to_string(l) + " is missing projection weights");
-      }
-    }
-    L.fused_qkv = present(L.wqkv);
-    L.fused_gate_up = present(L.w_gate_up);
-    if (std::find(c.ple.layers.begin(), c.ple.layers.end(), l) != c.ple.layers.end()) {
-      const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
-      L.ple_index = num_ple_++;
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPleKey, l, L.ple_key));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPleValue, l, L.ple_value));
-      auto host_vec = [&](TensorRole role, int64_t n, std::vector<float>& out) -> Status {
-        const Tensor* t = w.find(role, l);
-        out.resize(static_cast<size_t>(n));
-        if (t == nullptr || t->numel() != n || !dequantize_row(t->dtype(), t->data(), out.data(), n)) {
-          return InvalidArgument("PLE layer " + std::to_string(l) + ": " + std::string(tensor_role_name(role)));
-        }
-        return Status::Ok();
-      };
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormKey, D, L.ple_norm_key));
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormQuery, D, L.ple_norm_query));
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormConv, D, L.ple_norm_conv));
-      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleConv1d, D * c.ple.conv_kernel, L.ple_conv_w));
-      if (!present(L.ple_key) || !present(L.ple_value)) {
-        return InvalidArgument("PLE layer " + std::to_string(l) + " is missing projection weights");
-      }
-    }
-    if (c.hyper.enabled()) {
-      ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcAttnNorm, TensorRole::kHcAttnDown, TensorRole::kHcAttnUp,
-                                      TensorRole::kHcAttnInject, TensorRole::kHcAttnDownInject, l, L.hc_attn));
-      ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcFfnNorm, TensorRole::kHcFfnDown, TensorRole::kHcFfnUp,
-                                      TensorRole::kHcFfnInject, TensorRole::kHcFfnDownInject, l, L.hc_ffn));
-    }
-    if (c.mla.enabled()) {
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQA, l, L.wq_a));
-      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQANorm, l, L.q_a_norm));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQB, l, L.wq_b));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnKvA, l, L.wkv_a));
-      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKvANorm, l, L.kv_a_norm));
-      TensorView kb3, vb3;
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnKB, l, kb3));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnVB, l, vb3));
-      if (!present(L.wkv_a) || !present(kb3) || !present(vb3) || !present(L.wo)) {
-        return InvalidArgument("MLA layer " + std::to_string(l) + " is missing attention weights");
-      }
-      for (int32_t h = 0; h < c.num_heads; ++h) {
-        ENGINE_ASSIGN_OR_RETURN(TensorView kh, kb3.select(0, h));
-        ENGINE_ASSIGN_OR_RETURN(TensorView vh, vb3.select(0, h));
-        L.k_b.push_back(kh);
-        L.v_b.push_back(vh);
-      }
-    }
-
-    if (c.moe.num_experts > 0 && l >= c.moe.dense_layers) {
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnRouter, l, L.router));
-      TensorView gate3, up3, down3;
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateExperts, l, gate3));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUpExperts, l, up3));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDownExperts, l, down3));
-      if (!present(L.router) || !present(gate3) || !present(up3) || !present(down3)) {
-        return InvalidArgument("MoE layer " + std::to_string(l) + " is missing router or expert weights");
-      }
-      L.gate_exps = gate3;
-      L.up_exps = up3;
-      L.down_exps = down3;
-      L.experts.resize(static_cast<size_t>(c.moe.num_experts));
-      for (int32_t e = 0; e < c.moe.num_experts; ++e) {
-        ENGINE_ASSIGN_OR_RETURN(L.experts[static_cast<size_t>(e)][0], gate3.select(0, e));
-        ENGINE_ASSIGN_OR_RETURN(L.experts[static_cast<size_t>(e)][1], up3.select(0, e));
-        ENGINE_ASSIGN_OR_RETURN(L.experts[static_cast<size_t>(e)][2], down3.select(0, e));
-      }
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateShared, l, L.sh_gate));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUpShared, l, L.sh_up));
-      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDownShared, l, L.sh_down));
-      if (w.has(TensorRole::kFfnSharedRouter, l)) {
-        TensorView v;
-        ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnSharedRouter, l, v));
-        ENGINE_ASSIGN_OR_RETURN(L.sh_router, v.reshape({1, c.hidden_size}));  // matmul weight [1, hidden]
-      }
-      if (const Tensor* b = w.find(TensorRole::kFfnExpertBias, l)) {
-        L.expert_bias.resize(static_cast<size_t>(c.moe.num_experts));
-        if (b->numel() != c.moe.num_experts || !dequantize_row(b->dtype(), b->data(), L.expert_bias.data(), b->numel())) {
-          return InvalidArgument("MoE layer " + std::to_string(l) + ": expert bias");
-        }
-      }
-    }
+    const bool ple = std::find(c.ple.layers.begin(), c.ple.layers.end(), l) != c.ple.layers.end();
+    ENGINE_RETURN_IF_ERROR(init_layer(w, l, layers_[static_cast<size_t>(l)], c.delta_net.is_recurrent(l), ple, kv_layers));
   }
 
   // Scratch. qkv holds Q|K|V side by side; ff_a/ff_b hold gate/up (or a
@@ -477,6 +315,213 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     expert_rows_.resize(static_cast<size_t>(c.moe.num_experts));
     for (auto& v : expert_rows_) v.reserve(static_cast<size_t>(max_batch));
     route_scratch_.resize(static_cast<size_t>(c.moe.num_experts));
+  }
+  return Status::Ok();
+}
+
+// Weight views of one layer `l` of registry `w` (the trunk's, or the MTP
+// layer's own registry). `recurrent`: a DeltaNet layer; `ple`: it has a PLE
+// block. Attention layers take the next KV layer index from `kv_layers`.
+Status Transformer::init_layer(const TensorRegistry& w, int l, Layer& L, bool recurrent, bool ple, int32_t& kv_layers) {
+  const ModelConfig& c = config_;
+  auto weight = [&](TensorRole role, int layer, TensorView& out) -> Status {
+    const Tensor* t = w.find(role, layer);
+    if (!t) return Status::Ok();
+    if (!backend_.supports_weight_type(t->dtype())) {
+      return Unsupported("backend " + std::string(backend_.name()) + " cannot run " +
+                         std::string(dtype_name(t->dtype())) + " weight " + std::string(tensor_role_name(role)));
+    }
+    ENGINE_ASSIGN_OR_RETURN(out, device_weight(*t));
+    return Status::Ok();
+  };
+  auto vec = [&](TensorRole role, int layer, TensorView& out) -> Status {
+    const Tensor* t = w.find(role, layer);
+    if (!t) return Status::Ok();
+    ENGINE_ASSIGN_OR_RETURN(out, f32_vector(*t));
+    return Status::Ok();
+  };
+  auto hc_mixer = [&](TensorRole norm_r, TensorRole down_r, TensorRole up_r, TensorRole inject_r, TensorRole merged_r,
+                      int layer, HcMixer& M) -> Status {
+    return init_hc_mixer(w, norm_r, down_r, up_r, inject_r, merged_r, layer, M);
+  };
+  if (!recurrent) L.kv_index = kv_layers++;
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNorm, l, L.attn_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNormBias, l, L.attn_norm_b));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQ, l, L.wq));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnK, l, L.wk));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnV, l, L.wv));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQkv, l, L.wqkv));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnOutput, l, L.wo));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQBias, l, L.bq));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKBias, l, L.bk));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnVBias, l, L.bv));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQkvBias, l, L.bqkv));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputBias, l, L.bo));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQNorm, l, L.q_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKNorm, l, L.k_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostAttnNorm, l, L.post_attn_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputNorm, l, L.attn_output_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnOutputNormBias, l, L.attn_output_norm_b));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kLayerOutputNorm, l, L.layer_output_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kLayerOutputNormBias, l, L.layer_output_norm_b));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnNorm, l, L.ffn_norm));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnNormBias, l, L.ffn_norm_b));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGate, l, L.w_gate));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUp, l, L.w_up));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateUp, l, L.w_gate_up));
+  ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDown, l, L.w_down));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnGateBias, l, L.b_gate));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnUpBias, l, L.b_up));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnDownBias, l, L.b_down));
+  ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm, l, L.post_ffn_norm));
+  if (recurrent) {
+    // Recurrent layers: attn_qkv is the DeltaNet [Q | K | V] projection.
+    const DeltaNetConfig& d = c.delta_net;
+    L.ssm_qkv = L.wqkv;
+    L.wqkv = TensorView();
+    L.rec_index = num_recurrent_++;
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmIn, l, L.ssm_in));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnGate, l, L.ssm_z));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQkvGate, l, L.ssm_qkvz));
+    // beta|alpha: per K head (Qwen3-Next), or all beta then all alpha (qwen4exp), merged or separate.
+    ENGINE_RETURN_IF_ERROR(weight(d.ba_concat ? TensorRole::kSsmBetaAlphaCat : TensorRole::kSsmBetaAlpha, l, L.ssm_ba));
+    if (d.ba_concat && !present(L.ssm_ba)) {
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmBeta, l, L.ssm_beta));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmAlpha, l, L.ssm_alpha));
+    }
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmOut, l, L.ssm_out));
+    auto host_vec = [&](TensorRole role, int64_t n, std::vector<float>& out) -> Status {
+      const Tensor* t = w.find(role, l);
+      out.resize(static_cast<size_t>(n));
+      if (t == nullptr || t->numel() != n || !dequantize_row(t->dtype(), t->data(), out.data(), n)) {
+        return InvalidArgument("DeltaNet layer " + std::to_string(l) + ": " + std::string(tensor_role_name(role)));
+      }
+      return Status::Ok();
+    };
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmConv1d, d.conv_channels() * d.conv_kernel, L.conv_w));
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmDtBias, d.v_heads, L.dt_bias));
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmA, d.v_heads, L.ssm_a));
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kSsmNorm, d.head_dim, L.ssm_norm));
+    const bool has_in = present(L.ssm_in) || present(L.ssm_qkvz) || (present(L.ssm_qkv) && present(L.ssm_z));
+    const bool has_ba = present(L.ssm_ba) || (present(L.ssm_beta) && present(L.ssm_alpha));
+    if (!has_in || !has_ba || !present(L.ssm_out)) {
+      return InvalidArgument("DeltaNet layer " + std::to_string(l) + " is missing projection weights");
+    }
+  }
+  L.fused_qkv = present(L.wqkv);
+  L.fused_gate_up = present(L.w_gate_up);
+  if (ple) {
+    const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
+    L.ple_index = num_ple_++;
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPleKey, l, L.ple_key));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPleValue, l, L.ple_value));
+    auto host_vec = [&](TensorRole role, int64_t n, std::vector<float>& out) -> Status {
+      const Tensor* t = w.find(role, l);
+      out.resize(static_cast<size_t>(n));
+      if (t == nullptr || t->numel() != n || !dequantize_row(t->dtype(), t->data(), out.data(), n)) {
+        return InvalidArgument("PLE layer " + std::to_string(l) + ": " + std::string(tensor_role_name(role)));
+      }
+      return Status::Ok();
+    };
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormKey, D, L.ple_norm_key));
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormQuery, D, L.ple_norm_query));
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormConv, D, L.ple_norm_conv));
+    ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleConv1d, D * c.ple.conv_kernel, L.ple_conv_w));
+    if (!present(L.ple_key) || !present(L.ple_value)) {
+      return InvalidArgument("PLE layer " + std::to_string(l) + " is missing projection weights");
+    }
+  }
+  if (c.hyper.enabled()) {
+    ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcAttnNorm, TensorRole::kHcAttnDown, TensorRole::kHcAttnUp,
+                                    TensorRole::kHcAttnInject, TensorRole::kHcAttnDownInject, l, L.hc_attn));
+    ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcFfnNorm, TensorRole::kHcFfnDown, TensorRole::kHcFfnUp,
+                                    TensorRole::kHcFfnInject, TensorRole::kHcFfnDownInject, l, L.hc_ffn));
+  }
+  if (c.mla.enabled()) {
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQA, l, L.wq_a));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnQANorm, l, L.q_a_norm));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQB, l, L.wq_b));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnKvA, l, L.wkv_a));
+    ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnKvANorm, l, L.kv_a_norm));
+    TensorView kb3, vb3;
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnKB, l, kb3));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnVB, l, vb3));
+    if (!present(L.wkv_a) || !present(kb3) || !present(vb3) || !present(L.wo)) {
+      return InvalidArgument("MLA layer " + std::to_string(l) + " is missing attention weights");
+    }
+    for (int32_t h = 0; h < c.num_heads; ++h) {
+      ENGINE_ASSIGN_OR_RETURN(TensorView kh, kb3.select(0, h));
+      ENGINE_ASSIGN_OR_RETURN(TensorView vh, vb3.select(0, h));
+      L.k_b.push_back(kh);
+      L.v_b.push_back(vh);
+    }
+  }
+
+  if (c.moe.num_experts > 0 && l >= c.moe.dense_layers) {
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnRouter, l, L.router));
+    TensorView gate3, up3, down3;
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateExperts, l, gate3));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUpExperts, l, up3));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDownExperts, l, down3));
+    if (!present(L.router) || !present(gate3) || !present(up3) || !present(down3)) {
+      return InvalidArgument("MoE layer " + std::to_string(l) + " is missing router or expert weights");
+    }
+    L.gate_exps = gate3;
+    L.up_exps = up3;
+    L.down_exps = down3;
+    L.experts.resize(static_cast<size_t>(c.moe.num_experts));
+    for (int32_t e = 0; e < c.moe.num_experts; ++e) {
+      ENGINE_ASSIGN_OR_RETURN(L.experts[static_cast<size_t>(e)][0], gate3.select(0, e));
+      ENGINE_ASSIGN_OR_RETURN(L.experts[static_cast<size_t>(e)][1], up3.select(0, e));
+      ENGINE_ASSIGN_OR_RETURN(L.experts[static_cast<size_t>(e)][2], down3.select(0, e));
+    }
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnGateShared, l, L.sh_gate));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnUpShared, l, L.sh_up));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kFfnDownShared, l, L.sh_down));
+    if (w.has(TensorRole::kFfnSharedRouter, l)) {
+      TensorView v;
+      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnSharedRouter, l, v));
+      ENGINE_ASSIGN_OR_RETURN(L.sh_router, v.reshape({1, c.hidden_size}));  // matmul weight [1, hidden]
+    }
+    if (const Tensor* b = w.find(TensorRole::kFfnExpertBias, l)) {
+      L.expert_bias.resize(static_cast<size_t>(c.moe.num_experts));
+      if (b->numel() != c.moe.num_experts || !dequantize_row(b->dtype(), b->data(), L.expert_bias.data(), b->numel())) {
+        return InvalidArgument("MoE layer " + std::to_string(l) + ": expert bias");
+      }
+    }
+  }
+  return Status::Ok();
+}
+
+Status Transformer::init_hc_mixer(const TensorRegistry& w, TensorRole norm_r, TensorRole down_r, TensorRole up_r,
+                                  TensorRole inject_r, TensorRole merged_r, int layer, HcMixer& M) {
+  const ModelConfig& c = config_;
+  auto weight = [&](TensorRole role, int l, TensorView& out) -> Status {
+    const Tensor* t = w.find(role, l);
+    if (!t) return Status::Ok();
+    if (!backend_.supports_weight_type(t->dtype())) {
+      return Unsupported("backend " + std::string(backend_.name()) + " cannot run " +
+                         std::string(dtype_name(t->dtype())) + " weight " + std::string(tensor_role_name(role)));
+    }
+    ENGINE_ASSIGN_OR_RETURN(out, device_weight(*t));
+    return Status::Ok();
+  };
+  const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
+  const Tensor* g = w.find(norm_r, layer);
+  M.norm.resize(static_cast<size_t>(D));
+  if (g == nullptr || g->numel() != D || !dequantize_row(g->dtype(), g->data(), M.norm.data(), D)) {
+    return InvalidArgument("hyper-connection layer " + std::to_string(layer) + ": " +
+                           std::string(tensor_role_name(norm_r)));
+  }
+  ENGINE_RETURN_IF_ERROR(weight(up_r, layer, M.up));
+  if (merged_r != TensorRole::kCount) ENGINE_RETURN_IF_ERROR(weight(merged_r, layer, M.down_inject));
+  if (!present(M.down_inject)) {
+    ENGINE_RETURN_IF_ERROR(weight(down_r, layer, M.down));
+    if (inject_r != TensorRole::kCount) ENGINE_RETURN_IF_ERROR(weight(inject_r, layer, M.inject));
+  }
+  const bool has_inject = inject_r == TensorRole::kCount || present(M.down_inject) || present(M.inject);
+  if (!present(M.up) || (!present(M.down_inject) && !present(M.down)) || !has_inject) {
+    return InvalidArgument("hyper-connection layer " + std::to_string(layer) + " is missing projection weights");
   }
   return Status::Ok();
 }
@@ -592,8 +637,9 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
     // Predict the next MoE layer's experts from this layer's FFN input and
     // start reading them; they arrive while this layer and the next layer's
     // attention compute. A wrong guess costs a read, never a result.
+    // Trunk layers only: the MTP layer (enable_mtp) runs in its own passes.
     const auto next = static_cast<size_t>(li) + 1;
-    if (expert_prefetch_ && next < layers_.size() && !layers_[next].experts.empty() &&
+    if (expert_prefetch_ && next < static_cast<size_t>(c.num_layers) && !layers_[next].experts.empty() &&
         layers_[next].experts.size() == static_cast<size_t>(ne)) {
       const TensorView nl = rows_of(router_, m);  // this layer's logits are on the host already
       backend_.matmul(xn, layers_[next].router, nullptr, nl);
@@ -937,6 +983,7 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
       if (K > 1) {
         std::copy(cs + C, cs + (K - 1) * C, cs);
         std::copy_n(xr, C, cs + (K - 2) * C);
+        if (si == 0 && t < ckpt_n_) std::copy_n(cs, (K - 1) * C, ckpt_[static_cast<size_t>(t)].conv.data() + ri * (K - 1) * C);
       }
       for (int64_t g = 0; g < nk; ++g) {
         l2_normalize(y + g * hd, q_scale);
@@ -986,6 +1033,9 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
           const float* zh = row(z, r) + h * hd;
           for (int64_t i = 0; i < hd; ++i) {
             oh[i] = oh[i] * inv * L.ssm_norm[static_cast<size_t>(i)] * (d.gate_sigmoid ? sigmoid(zh[i]) : silu(zh[i]));
+          }
+          if (si == 0 && t < ckpt_n_) {
+            std::copy_n(Sh, hd * hd, ckpt_[static_cast<size_t>(t)].ssm.data() + (ri * nv + h) * hd * hd);
           }
         }
       }
@@ -1111,6 +1161,11 @@ void Transformer::ple_hash(std::span<const SeqBatch> seqs) {
         }
       }
     }
+    for (int64_t t = 0; si == 0 && t < ckpt_n_; ++t) {
+      for (int64_t k = 0; k < n_prev; ++k) {
+        ckpt_[static_cast<size_t>(t)].ple_prev[static_cast<size_t>(k)] = static_cast<int32_t>(token_at(t + 1 - n_prev + k));
+      }
+    }
     for (int64_t k = 0; k < n_prev; ++k) tail[static_cast<size_t>(k)] = static_cast<int32_t>(token_at(n - n_prev + k));
     std::copy_n(tail.begin(), n_prev, st.ple_prev.begin());
   }
@@ -1191,6 +1246,11 @@ void Transformer::ple_block(const Layer& L, std::span<const SeqBatch> seqs, int6
           const float conv = acc / (1.0f + std::exp(-acc));
           row(res, r0 + t)[ch] += ple_g_[static_cast<size_t>((r0 + t) * D + ch)] + conv;
         }
+        // Speculative checkpoints: the history after each early token.
+        for (int64_t t = 0; si == 0 && t < ckpt_n_; ++t) {
+          float* ck = ckpt_[static_cast<size_t>(t)].ple_conv.data() + L.ple_index * hist * D;
+          for (int64_t e = 0; e < hist; ++e) ck[e * D + ch] = x_at(t + 1 - hist + e);
+        }
         // Keep the last `hist` normalized inputs (reads run ahead of writes).
         for (int64_t e = 0; e < hist; ++e) hs[e * D + ch] = x_at(n - hist + e);
       }
@@ -1254,7 +1314,7 @@ Status Transformer::forward_embed(std::span<const TokenId> tokens, KvBlockPool& 
 }
 
 Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
-                                 std::span<float> embed_out, const ExecutionPlan* plan) {
+                                 std::span<float> embed_out, const ExecutionPlan* plan, const MtpRun* mtp) {
   const ModelConfig& c = config_;
   const bool do_embed = !embed_out.empty();
   // --- validate and flatten the batch ---
@@ -1291,8 +1351,19 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     }
   }
   if (batch_tokens_.empty()) return InvalidArgument("forward: empty batch");
-  if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
-  if (c.ple.enabled()) ple_hash(seqs);
+  // The MTP layer is an attention layer: no recurrent state, no PLE.
+  if (c.delta_net.enabled() && mtp == nullptr) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
+  ckpt_n_ = 0;
+  if (ckpt_rows_ > 0 && mtp == nullptr && !batch_rec_.empty()) {
+    if (seqs.size() != 1) {
+      ckpt_rows_ = 0;
+      for (size_t i = 0; i < batch_rec_.size(); ++i) batch_rec_[i]->next_pos = -1;
+      return InvalidArgument("forward: recurrent checkpoints need a batch of one sequence");
+    }
+    start_checkpoints(seqs[0]);
+  }
+  ckpt_rows_ = 0;
+  if (c.ple.enabled() && mtp == nullptr) ple_hash(seqs);
   if (!do_embed && logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
     return InvalidArgument("forward: logits buffer must hold " + std::to_string(logit_rows_.size()) + " rows");
   }
@@ -1352,7 +1423,9 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   // blocks then read and write the streams (hc_mix / hc_combine), not x.
   const bool hc = c.hyper.enabled();
   const TensorView hc_res = hc ? rows_of(hc_res_, m) : TensorView();
-  if (hc) {
+  if (mtp != nullptr) {
+    mtp_input(x, xn, mtp->h_in, m);
+  } else if (hc) {
     const int64_t H = c.hidden_size;
     for (int64_t r = 0; r < m; ++r) {
       const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(x.data()) + r * x.stride(0));
@@ -1371,8 +1444,10 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
 
   const auto n_cap = static_cast<int64_t>(capture_layers_.size());
   if (n_cap > 0) captured_.assign(static_cast<size_t>(m * n_cap * c.hidden_size), 0.0f);
-  for (int l = 0; l < c.num_layers; ++l) {
-    const Layer& L = layers_[static_cast<size_t>(l)];
+  // One layer over the batch. `l`: its index for EAGLE-3 capture and MLA
+  // (-1 for the MTP layer); `rope_l`: the trunk layer whose RoPE and window
+  // it uses; `kvc`: the pool holding its K/V.
+  const auto run_layer = [&](int l, int rope_l, const Layer& L, KvBlockPool& kvc) {
 
     // EAGLE-3 features: the residual stream entering this layer.
     for (int64_t j = 0; j < n_cap; ++j) {
@@ -1407,7 +1482,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       residual_add(o);
       mark(ForwardOp::kAttnOut);
     } else if (c.mla.enabled()) {
-      mla_attention(l, L, attn_in, seqs, cache, o, m);
+      mla_attention(l, L, attn_in, seqs, kvc, o, m);
       backend_.add(x, o, x);
       mark(ForwardOp::kAttnOut);
     } else {
@@ -1448,7 +1523,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
           backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
         }
       }
-      const RopeConfig& rope = c.layer_rope(l);
+      const RopeConfig& rope = c.layer_rope(rope_l);
       if (rope.style != RopeStyle::kNone) {
         backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
         backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
@@ -1456,7 +1531,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       mark(ForwardOp::kRope);
 
       kv_views_.clear();
-      for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(L.kv_index, sb.block_table));
+      for (const SeqBatch& sb : seqs) kv_views_.push_back(kvc.layer_view(L.kv_index, sb.block_table));
       backend_.kv_store(k, v, positions, row_seq, kv_views_);
       mark(ForwardOp::kKvStore);
 
@@ -1470,7 +1545,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       ap.scale = attn_scale;
       ap.prescale_q = c.attn_prescale_q;
       ap.softcap = c.attn_logit_softcap;
-      ap.sliding_window = c.layer_uses_sliding_window(l) ? c.sliding_window : 0;
+      ap.sliding_window = c.layer_uses_sliding_window(rope_l) ? c.sliding_window : 0;
       if (do_embed) {
         ap.causal = c.causal_attention;
         ap.seq_len = batch_seq_len_;
@@ -1517,7 +1592,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       residual_add(o);
       if (c.post_norm && present(L.layer_output_norm)) norm(x, L.layer_output_norm, L.layer_output_norm_b, x);
       mark(ForwardOp::kMlpDown);
-      continue;
+      return;
     }
     if (c.mlp == MlpType::kGated) {
       TensorView gate, up;
@@ -1548,6 +1623,26 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     residual_add(o);
     if (c.post_norm && present(L.layer_output_norm)) norm(x, L.layer_output_norm, L.layer_output_norm_b, x);
     mark(ForwardOp::kMlpDown);
+  };
+  if (mtp != nullptr) {
+    run_layer(-1, mtp_rope_layer_, layers_[static_cast<size_t>(c.num_layers)], *mtp->cache);
+    // The next draft step reads this residual as its h.
+    const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
+    for (int64_t r = 0; r < m; ++r) {
+      const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(hc_res.data()) + r * hc_res.stride(0));
+      std::copy_n(src, D, mtp->h_out.data() + r * D);
+    }
+  } else {
+    for (int l = 0; l < c.num_layers; ++l) run_layer(l, l, layers_[static_cast<size_t>(l)], cache);
+    // MTP drafting: every row's residual streams before the output mixer.
+    if (capture_hidden_ && hc) {
+      const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
+      hidden_.resize(static_cast<size_t>(m * D));
+      for (int64_t r = 0; r < m; ++r) {
+        const auto* src = reinterpret_cast<const float*>(static_cast<const std::byte*>(hc_res.data()) + r * hc_res.stride(0));
+        std::copy_n(src, D, hidden_.data() + r * D);
+      }
+    }
   }
 
   // Embedding path: optional output norm over all rows, pool, optional dense heads, L2 norm.
@@ -1653,7 +1748,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     const TensorView normed = rows_of(xn_, n_out);
     if (hc) {
       // The output head mixer replaces the output norm (all rows, then the wanted ones).
-      hc_mix(hc_head_, hc_res, x, m, /*inject=*/false);
+      hc_mix(mtp != nullptr ? mtp_head_ : hc_head_, hc_res, x, m, /*inject=*/false);
       backend_.gather_rows(x, logit_rows_, normed);
     } else {
       backend_.gather_rows(x, logit_rows_, gathered);
@@ -1680,6 +1775,8 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (moe_error_.ok() && dev_error.ok()) {
     // The recurrent states now hold every token of this batch.
     for (size_t i = 0; i < batch_rec_.size(); ++i) batch_rec_[i]->next_pos = batch_rec_end_[i];
+  } else {
+    ckpt_n_ = 0;  // a failed pass: its checkpoints are not states of this sequence
   }
   batch_rec_.clear();
   if (!moe_error_.ok()) {
@@ -1689,6 +1786,130 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     return st;
   }
   return dev_error;
+}
+
+// Recurrent checkpoints (set_recurrent_checkpoints): buffers for the state of
+// sequence `sb` after each of its first ckpt_rows_ tokens, filled by
+// delta_net / ple_hash / ple_block during this pass.
+void Transformer::start_checkpoints(const SeqBatch& sb) {
+  const ModelConfig& c = config_;
+  const DeltaNetConfig& d = c.delta_net;
+  const RecurrentState& st = *batch_rec_[0];
+  ckpt_n_ = std::min<int32_t>(ckpt_rows_, static_cast<int32_t>(sb.tokens.size()));
+  if (static_cast<int32_t>(ckpt_.size()) < ckpt_n_) ckpt_.resize(static_cast<size_t>(ckpt_n_));
+  const auto conv_n = static_cast<size_t>(num_recurrent_ * (d.conv_kernel - 1) * d.conv_channels());
+  for (int32_t i = 0; i < ckpt_n_; ++i) {
+    RecCheckpoint& ck = ckpt_[static_cast<size_t>(i)];
+    ck.conv.resize(conv_n);
+    ck.ssm.resize(st.ssm.size());
+    ck.ple_prev.resize(st.ple_prev.size());
+    ck.ple_conv.resize(st.ple_conv.size());
+  }
+  ckpt_key_ = sb.block_table[0];
+  ckpt_start_ = sb.start_pos;
+  ckpt_end_ = sb.start_pos + static_cast<int32_t>(sb.tokens.size());
+}
+
+Status Transformer::restore_recurrent(int32_t first_block, int32_t row) {
+  if (first_block != ckpt_key_ || row < 0 || row >= ckpt_n_) {
+    return InvalidArgument("restore_recurrent: no checkpoint for this sequence and row");
+  }
+  auto it = rec_states_.find(first_block);
+  if (it == rec_states_.end() || it->second.next_pos != ckpt_end_) {
+    return InvalidArgument("restore_recurrent: the sequence's state moved on since its checkpoints");
+  }
+  RecurrentState& st = it->second;
+  const RecCheckpoint& ck = ckpt_[static_cast<size_t>(row)];
+  std::copy(ck.conv.begin(), ck.conv.end(), st.conv.begin());
+  std::copy(ck.ssm.begin(), ck.ssm.end(), st.ssm.begin());
+  std::copy(ck.ple_prev.begin(), ck.ple_prev.end(), st.ple_prev.begin());
+  std::copy(ck.ple_conv.begin(), ck.ple_conv.end(), st.ple_conv.begin());
+  st.next_pos = ckpt_start_ + row + 1;
+  ckpt_n_ = 0;
+  return Status::Ok();
+}
+
+Status Transformer::enable_mtp(const TensorRegistry& w) {
+  const ModelConfig& c = config_;
+  if (has_mtp()) return Status::Ok();
+  if (c.nextn_layers != 1 || !c.hyper.enabled() || w.num_layers() < 1) {
+    return Unsupported("multi-token prediction: only one MTP layer on a hyper-connection model (qwen4exp) is supported");
+  }
+  if (expert_cache_ != nullptr) return Internal("enable_mtp must come before enable_expert_cache");
+  for (TensorRole r : {TensorRole::kNextnEhProj, TensorRole::kNextnEnorm, TensorRole::kNextnHnorm,
+                       TensorRole::kNextnHcHeadNorm, TensorRole::kAttnQ, TensorRole::kAttnOutput}) {
+    if (!w.has(r, 0)) return NotFound("multi-token prediction layer: missing " + std::string(tensor_role_name(r)));
+  }
+  const int64_t H = c.hidden_size, S = c.hyper.streams, D = S * H;
+  Layer L;
+  int32_t kv = 0;
+  ENGINE_RETURN_IF_ERROR(init_layer(w, 0, L, /*recurrent=*/false, /*ple=*/false, kv));
+  if (L.experts.empty() || !present(L.wq) || !present(L.wk) || !present(L.wv) || !present(L.q_norm)) {
+    return InvalidArgument("multi-token prediction layer: missing attention or expert weights");
+  }
+  const Tensor* eh = w.find(TensorRole::kNextnEhProj, 0);
+  if (eh->shape().rank() != 2 || eh->shape()[0] != H || eh->shape()[1] != 2 * H) {
+    return InvalidArgument("multi-token prediction: nextn.eh_proj has shape " + eh->shape().to_string());
+  }
+  ENGINE_ASSIGN_OR_RETURN(mtp_eh_proj_, device_weight(*eh));
+  ENGINE_ASSIGN_OR_RETURN(mtp_enorm_, f32_vector(*w.find(TensorRole::kNextnEnorm, 0)));
+  const Tensor* hn = w.find(TensorRole::kNextnHnorm, 0);
+  mtp_hnorm_.resize(static_cast<size_t>(D));
+  if (hn->numel() != D || !dequantize_row(hn->dtype(), hn->data(), mtp_hnorm_.data(), D)) {
+    return InvalidArgument("multi-token prediction: nextn.hnorm");
+  }
+  ENGINE_RETURN_IF_ERROR(init_hc_mixer(w, TensorRole::kNextnHcHeadNorm, TensorRole::kNextnHcHeadDown,
+                                       TensorRole::kNextnHcHeadUp, TensorRole::kCount, TensorRole::kCount, 0, mtp_head_));
+  ENGINE_ASSIGN_OR_RETURN(mtp_cat_, device_scratch(static_cast<int64_t>(max_batch_) * S, 2 * H));
+  for (const TensorView* t : {&L.wq, &L.wk, &L.wv, &L.wo, &mtp_eh_proj_}) {
+    if (t->data() != nullptr) backend_.prepack_weight(*t);
+  }
+  mtp_rope_layer_ = 0;
+  for (int l = 0; l < c.num_layers; ++l) {
+    if (!c.delta_net.is_recurrent(l)) mtp_rope_layer_ = l;
+  }
+  layers_.push_back(std::move(L));  // index num_layers: never run by the trunk
+  return Status::Ok();
+}
+
+// The MTP layer's residual streams (llama.cpp's qwen4exp graph_mtp): per row
+// and stream s, eh_proj([enorm(embed) | hnorm(h)_s]), into hc_res_.
+void Transformer::mtp_input(const TensorView& x, const TensorView& xn, std::span<const float> h_in, int64_t m) {
+  const ModelConfig& c = config_;
+  const int64_t H = c.hidden_size, S = c.hyper.streams, D = S * H;
+  const float eps = c.norm_eps;
+  backend_.rms_norm(x, mtp_enorm_, eps, xn);
+  const TensorView cat = rows_of(mtp_cat_, m * S);
+  backend_.host_parallel_for(static_cast<size_t>(m), [&](size_t r0, size_t r1) {
+    for (auto r = static_cast<int64_t>(r0); r < static_cast<int64_t>(r1); ++r) {
+      const auto* e = reinterpret_cast<const float*>(static_cast<const std::byte*>(xn.data()) + r * xn.stride(0));
+      const float* h = h_in.data() + r * D;
+      for (int64_t s = 0; s < S; ++s) {
+        auto* dst = reinterpret_cast<float*>(static_cast<std::byte*>(cat.data()) + (r * S + s) * cat.stride(0));
+        std::copy_n(e, H, dst);
+        double ss = 0;
+        for (int64_t j = 0; j < H; ++j) ss += static_cast<double>(h[s * H + j]) * h[s * H + j];
+        const float k = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(H)) + eps);
+        for (int64_t j = 0; j < H; ++j) dst[H + j] = h[s * H + j] * k * mtp_hnorm_[static_cast<size_t>(s * H + j)];
+      }
+    }
+  });
+  const TensorView res = rows_of(hc_res_, m);
+  backend_.matmul(cat, mtp_eh_proj_, nullptr, view2d(res.data(), m * S, H, H * 4));
+}
+
+Status Transformer::forward_mtp(std::span<const SeqBatch> seqs, KvBlockPool& mtp_cache, std::span<const float> h_in,
+                                std::span<float> logits, std::span<float> h_out) {
+  if (!has_mtp()) return InvalidArgument("forward_mtp: enable_mtp first");
+  int64_t rows = 0;
+  for (const SeqBatch& sb : seqs) rows += static_cast<int64_t>(sb.tokens.size());
+  const int64_t D = hidden_width();
+  if (static_cast<int64_t>(h_in.size()) != rows * D || static_cast<int64_t>(h_out.size()) != rows * D) {
+    return InvalidArgument("forward_mtp: h_in and h_out must hold rows x hc * hidden floats");
+  }
+  if (mtp_cache.geometry().num_layers != 1) return InvalidArgument("forward_mtp: the MTP KV pool has one layer");
+  const MtpRun run{&mtp_cache, h_in, h_out};
+  return forward_impl(seqs, mtp_cache, logits, {}, nullptr, &run);
 }
 
 }  // namespace dynalm
