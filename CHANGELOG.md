@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Added
+- `qwen4exp` (Qwen4-35B-A3B) groundwork on CPU: hyper-connections (4 residual streams and the
+  output head mixer), the qwen4exp Gated DeltaNet (tiled heads, beta/alpha halves, sigmoid
+  gate, merged or separate projections), the multi-token prediction layer skipped, and the
+  context capped at 2048 tokens (dense attention, exact below the sparse indexer's range).
+  Checked against a NumPy port of llama.cpp's qwen4exp graph (`tools/ref_qwen4exp.py`) on a
+  tiny synthetic model. Models with per-layer n-gram embeddings (PLE / engram), such as the
+  released files, are still refused.
 - `bert` (`bge`) architecture support on CPU for `/v1/embeddings`: learned
   `position_embd.weight`, no RoPE, plain GELU MLP with biases, separate Q/K/V with biases,
   default CLS pooling, and `[CLS]` / `seperator_token_id` / `[SEP]` tokenizer fallback.
