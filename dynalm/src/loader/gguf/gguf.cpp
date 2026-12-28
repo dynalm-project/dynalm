@@ -49,7 +49,7 @@ const GgmlType* ggml_type(uint32_t id) {
     set(15, "q8_K", 256, 292, DType::kQ8_K);
     set(16, "iq2_xxs", 256, 66, DType::kIQ2_XXS);
     set(17, "iq2_xs", 256, 74, std::nullopt);
-    set(18, "iq3_xxs", 256, 98, std::nullopt);
+    set(18, "iq3_xxs", 256, 98, DType::kIQ3_XXS);
     set(19, "iq1_s", 256, 50, DType::kIQ1_S);
     set(20, "iq4_nl", 32, 18, DType::kIQ4_NL);
     set(21, "iq3_s", 256, 110, DType::kIQ3_S);

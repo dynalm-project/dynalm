@@ -391,6 +391,7 @@ void register_generic_kernels(CpuKernels& k) {
   set(DType::kIQ2_XXS, vec_dot_chunked<DType::kIQ2_XXS>, dequant_ref<DType::kIQ2_XXS>);
   set(DType::kIQ3_S, vec_dot_chunked<DType::kIQ3_S>, dequant_ref<DType::kIQ3_S>);
   set(DType::kIQ1_S, vec_dot_chunked<DType::kIQ1_S>, dequant_ref<DType::kIQ1_S>);
+  set(DType::kIQ3_XXS, vec_dot_chunked<DType::kIQ3_XXS>, dequant_ref<DType::kIQ3_XXS>);
 }
 
 CpuKernels make_cpu_kernels(CpuIsa isa) {
