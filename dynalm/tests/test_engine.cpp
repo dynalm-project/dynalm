@@ -1071,6 +1071,16 @@ void test_chat_templates() {
   CHECK(*dsv2->apply(msgs, true) == "User: hi\n\nAssistant: hello<｜end▁of▁sentence｜>User: sum\n\nAssistant:");
   CHECK(*dsv2->apply(with_sys, false) == "Be brief.\n\nUser: x\n\n");
 
+  // Qwen4: the template's own system turn, then ChatML; history as empty think blocks.
+  auto q4 = ChatTemplate::from_jinja("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}");
+  CHECK(q4.ok() && q4->format() == ChatFormat::kQwen4);
+  CHECK(*q4->apply(with_sys, true) ==
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n"
+        "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>");
+  CHECK(*q4->apply(msgs, false) ==
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nsum<|im_end|>\n");
+
   // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
   auto gcode = ChatTemplate::from_jinja(
       "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
