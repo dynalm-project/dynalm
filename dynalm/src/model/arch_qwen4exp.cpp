@@ -4,14 +4,16 @@
 // with a sigmoid-gated shared expert) with hyper-connections in place of the
 // pre-norms and the plain residual (HyperConnConfig), and a DeltaNet that
 // differs from Qwen3-Next's (DeltaNetConfig: tiled heads, beta|alpha halves,
-// sigmoid gate). As llama.cpp's converter writes it: the mixer gammas already
-// include the +1, and pairs of projections may be merged into one weight.
+// sigmoid gate), and per-layer n-gram embeddings (PleConfig: PLE / engram)
+// before one recurrent layer. As llama.cpp's converter writes it: the mixer
+// and PLE gammas already include the +1, and pairs of projections may be
+// merged into one weight.
 //
-// Not run yet: the per-layer n-gram embeddings (PLE / engram; a model with
-// them is refused), the sparse attention indexer (exact dense attention up to
-// 2051 tokens, so the context is capped at 2048) and the multi-token
-// prediction layer (skipped by the loader).
+// Not run yet: the sparse attention indexer (exact dense attention up to 2051
+// tokens, so the context is capped at 2048) and the multi-token prediction
+// layer (skipped by the loader).
 
+#include <algorithm>
 #include <array>
 #include <string>
 
@@ -39,10 +41,14 @@ class Qwen4ExpArchitecture final : public ModelArchitecture {
     if (!c.delta_net.enabled()) return Unsupported("qwen4exp without ssm.conv_kernel");
     if (c.moe.num_experts == 0) return Unsupported("qwen4exp without experts");
     if (!c.hyper.enabled()) return Unsupported("qwen4exp without hyper_connection.count");
-    bool ple_tensors = w.has(TensorRole::kPerLayerTokenEmbd);
-    for (int l = 0; l < c.num_layers && !ple_tensors; ++l) ple_tensors = w.has(TensorRole::kPleKey, l);
-    if (c.ple.enabled() || ple_tensors) {
-      return Unsupported("qwen4exp: per-layer n-gram embeddings (PLE / engram) are not implemented yet");
+    for (int32_t l : c.ple.layers) {
+      // The PLE conv history lives in the recurrent state, as in llama.cpp.
+      if (!c.delta_net.is_recurrent(l)) return Corrupt("qwen4exp: PLE layer " + std::to_string(l) + " is not recurrent");
+    }
+    if (!c.ple.enabled()) {
+      for (int l = 0; l < c.num_layers; ++l) {
+        if (w.has(TensorRole::kPleKey, l)) return Corrupt("qwen4exp: PLE tensors without ple.layers");
+      }
     }
     c.norm = NormType::kRmsNorm;
     c.activation = Activation::kSilu;
@@ -88,6 +94,28 @@ class Qwen4ExpArchitecture final : public ModelArchitecture {
     if (c.head_dim != c.head_dim_v) return Corrupt("qwen4exp: key_length != value_length");
     ENGINE_RETURN_IF_ERROR(mixer(TensorRole::kHcHeadNorm, TensorRole::kHcHeadDown, TensorRole::kHcHeadUp,
                                  TensorRole::kCount, TensorRole::kCount, -1));
+    if (c.ple.enabled()) {
+      const PleConfig& p = c.ple;
+      const int64_t pw = static_cast<int64_t>(p.num_heads()) * p.head_dim;
+      const Tensor* t = w.find(TensorRole::kPerLayerTokenEmbd);
+      if (t == nullptr) return NotFound("qwen4exp: missing per_layer_token_embd (the PLE / engram table)");
+      int64_t rows = 0;
+      for (int32_t h = 0; h < p.num_heads(); ++h) {
+        rows = std::max(rows, p.head_offsets[static_cast<size_t>(h)] + p.head_vocab_sizes[static_cast<size_t>(h)]);
+      }
+      if (t->shape().rank() != 2 || t->shape()[1] != p.head_dim || t->shape()[0] < rows) {
+        return Corrupt("qwen4exp: per_layer_token_embd has shape " + t->shape().to_string() + ", expected at least " +
+                       std::to_string(rows) + " rows of " + std::to_string(p.head_dim));
+      }
+      for (int32_t l : p.layers) {
+        ENGINE_RETURN_IF_ERROR(need(TensorRole::kPleKey, l, {D, pw}));
+        ENGINE_RETURN_IF_ERROR(need(TensorRole::kPleValue, l, {H, pw}));
+        ENGINE_RETURN_IF_ERROR(need(TensorRole::kPleNormKey, l, {D}));
+        ENGINE_RETURN_IF_ERROR(need(TensorRole::kPleNormQuery, l, {D}));
+        ENGINE_RETURN_IF_ERROR(need(TensorRole::kPleNormConv, l, {D}));
+        ENGINE_RETURN_IF_ERROR(need(TensorRole::kPleConv1d, l, {D, p.conv_kernel}));
+      }
+    }
     for (int l = 0; l < c.num_layers; ++l) {
       ENGINE_RETURN_IF_ERROR(mixer(TensorRole::kHcAttnNorm, TensorRole::kHcAttnDown, TensorRole::kHcAttnUp,
                                    TensorRole::kHcAttnInject, TensorRole::kHcAttnDownInject, l));

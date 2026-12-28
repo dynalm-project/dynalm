@@ -160,6 +160,12 @@ class Transformer {
     std::vector<float> conv_w, dt_bias, ssm_a, ssm_norm;
     // Hyper-connection mixers (HyperConnConfig) before the token mixer and the FFN.
     HcMixer hc_attn, hc_ffn;
+    // PLE block (PleConfig) before this layer's mixer: key / value projections
+    // of the gathered rows; on the host the grouped norm gammas and the conv
+    // kernel [hc * hidden][conv_kernel]. ple_index: among the PLE layers, -1 = none.
+    TensorView ple_key, ple_value;
+    std::vector<float> ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv_w;
+    int32_t ple_index = -1;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -178,6 +184,12 @@ class Transformer {
   void hc_mix(const HcMixer& M, const TensorView& res, const TensorView& out, int64_t m, bool inject);
   // Adds a block output `y` ([m, hidden]) to every residual stream, weighted.
   void hc_combine(const TensorView& y, int64_t m);
+  // PLE: each row's table rows (ple_rows_) from its sequence's last tokens,
+  // advancing the per-sequence token history; prefetches the rows' pages.
+  void ple_hash(std::span<const SeqBatch> seqs);
+  // The PLE block of layer L on the residual streams (hc_res_), advancing
+  // each sequence's conv history.
+  void ple_block(const Layer& L, std::span<const SeqBatch> seqs, int64_t m);
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
@@ -222,6 +234,15 @@ class Transformer {
   Tensor hc_res_, hc_xn_, hc_lo_, hc_gate_, hc_di_;
   HcMixer hc_head_;
   std::vector<float> hc_w_;
+  // PLE: the n-gram table, gathered rows [rows, heads * head_dim], key and
+  // value projections; per row the table rows; host [rows, hc * hidden] gated
+  // values and their normalized copies.
+  TensorView ple_table_;
+  Tensor ple_emb_, ple_key_, ple_val_;
+  std::vector<TokenId> ple_rows_;
+  std::vector<float> ple_g_, ple_cn_;
+  int32_t num_ple_ = 0;
+  bool ple_prefetch_ = true;
   std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
   std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
   // Per-sequence DeltaNet state, keyed by the sequence's first KV block: a
@@ -232,6 +253,8 @@ class Transformer {
     uint64_t last_use = 0;
     std::vector<float> conv;  // [recurrent layers][conv_kernel - 1][conv channels]
     std::vector<float> ssm;   // [recurrent layers][v heads][head_dim][head_dim]
+    std::vector<int32_t> ple_prev;  // PLE: the last ngram_size - 1 tokens, oldest first; -1 = none
+    std::vector<float> ple_conv;    // PLE: [PLE layers][conv history][hc * hidden], oldest first
   };
   std::unordered_map<int32_t, RecurrentState> rec_states_;
   std::vector<RecurrentState*> batch_rec_;  // per sequence of the current batch

@@ -101,9 +101,14 @@ struct HyperConnConfig {
   bool enabled() const { return streams > 0; }
 };
 
-// Per-layer n-gram hash embeddings (qwen4exp PLE / engram), as read from the
-// file. Stored for a later stage: the runtime does not run them yet, and the
-// adapter refuses a model that has them.
+// Per-layer n-gram hash embeddings (qwen4exp PLE / engram). Before layer
+// `layers[i]`, each token gathers num_heads() rows of head_dim from one shared
+// table: for n = 2..ngram_size, the n-gram ending at the token (an EOS before
+// it, or the sequence start, cuts it: the missing tokens read as EOS) is
+// hashed as XOR_j token[-j] * layer_multipliers[j] (uint64), and head h of
+// that n takes row hash % head_vocab_sizes[h] + head_offsets[h]. The rows feed
+// a gated block with a causal depthwise convolution over the last
+// (conv_kernel - 1) * ngram_size tokens (dilation ngram_size).
 struct PleConfig {
   std::vector<int32_t> layers;  // ple.layers; empty = none
   int32_t ngram_size = 0;
@@ -113,6 +118,8 @@ struct PleConfig {
   int64_t eos_token = -1, image_token = -1;
   std::vector<int64_t> layer_multipliers, head_offsets, head_vocab_sizes;
   bool enabled() const { return !layers.empty(); }
+  int32_t num_heads() const { return (ngram_size - 1) * heads_per_ngram; }
+  int32_t conv_history() const { return (conv_kernel - 1) * ngram_size; }
 };
 
 // Precision is tracked per concept, never conflated. Weight dtypes are per

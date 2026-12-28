@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <string>
 
 #include "dynacore/base/timer.h"
+#include "dynacore/memory/mapped_file.h"
 #include "dynacore/quantization/dequant.h"
 #include "common/core.h"
 
@@ -209,6 +211,27 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcHeadNorm, TensorRole::kHcHeadDown, TensorRole::kHcHeadUp,
                                     TensorRole::kCount, TensorRole::kCount, -1, hc_head_));
   }
+  if (c.ple.enabled()) {
+    // The n-gram table: rows are read at random, a few per token, so no read-ahead.
+    if (!c.hyper.enabled() || !c.delta_net.enabled()) {
+      return InvalidArgument("PLE needs hyper-connections and a recurrent model");
+    }
+    const Tensor* t = w.find(TensorRole::kPerLayerTokenEmbd);
+    if (t == nullptr || t->shape().rank() != 2 || t->shape()[1] != c.ple.head_dim) {
+      return InvalidArgument("PLE: missing or misshaped per_layer_token_embd");
+    }
+    for (int32_t h = 0; h < c.ple.num_heads(); ++h) {
+      const int64_t off = c.ple.head_offsets[static_cast<size_t>(h)], n = c.ple.head_vocab_sizes[static_cast<size_t>(h)];
+      if (off < 0 || n <= 0 || off + n > t->shape()[0] || off + n > INT32_MAX) {
+        return InvalidArgument("PLE head " + std::to_string(h) + " rows are outside per_layer_token_embd");
+      }
+    }
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPerLayerTokenEmbd, -1, ple_table_));
+    dynacore::advise_file_pages(ple_table_.data(), static_cast<size_t>(t->view().span_bytes()),
+                                dynacore::PageAdvice::kRandom);
+    const char* pf = std::getenv("DYNALM_PLE_PREFETCH");
+    ple_prefetch_ = !(pf != nullptr && pf[0] == '0');
+  }
 
   layers_.resize(static_cast<size_t>(c.num_layers));
   int32_t kv_layers = 0;
@@ -280,6 +303,27 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     }
     L.fused_qkv = present(L.wqkv);
     L.fused_gate_up = present(L.w_gate_up);
+    if (std::find(c.ple.layers.begin(), c.ple.layers.end(), l) != c.ple.layers.end()) {
+      const int64_t D = static_cast<int64_t>(c.hyper.streams) * c.hidden_size;
+      L.ple_index = num_ple_++;
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPleKey, l, L.ple_key));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPleValue, l, L.ple_value));
+      auto host_vec = [&](TensorRole role, int64_t n, std::vector<float>& out) -> Status {
+        const Tensor* t = w.find(role, l);
+        out.resize(static_cast<size_t>(n));
+        if (t == nullptr || t->numel() != n || !dequantize_row(t->dtype(), t->data(), out.data(), n)) {
+          return InvalidArgument("PLE layer " + std::to_string(l) + ": " + std::string(tensor_role_name(role)));
+        }
+        return Status::Ok();
+      };
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormKey, D, L.ple_norm_key));
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormQuery, D, L.ple_norm_query));
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleNormConv, D, L.ple_norm_conv));
+      ENGINE_RETURN_IF_ERROR(host_vec(TensorRole::kPleConv1d, D * c.ple.conv_kernel, L.ple_conv_w));
+      if (!present(L.ple_key) || !present(L.ple_value)) {
+        return InvalidArgument("PLE layer " + std::to_string(l) + " is missing projection weights");
+      }
+    }
     if (c.hyper.enabled()) {
       ENGINE_RETURN_IF_ERROR(hc_mixer(TensorRole::kHcAttnNorm, TensorRole::kHcAttnDown, TensorRole::kHcAttnUp,
                                       TensorRole::kHcAttnInject, TensorRole::kHcAttnDownInject, l, L.hc_attn));
@@ -401,6 +445,14 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(scratch(D, hc_gate_));
     ENGINE_RETURN_IF_ERROR(scratch(r + S, hc_di_));
     hc_w_.resize(static_cast<size_t>(max_batch * S));
+    if (c.ple.enabled()) {
+      ENGINE_RETURN_IF_ERROR(scratch(static_cast<int64_t>(c.ple.num_heads()) * c.ple.head_dim, ple_emb_));
+      ENGINE_RETURN_IF_ERROR(scratch(D, ple_key_));
+      ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, ple_val_));
+      ple_rows_.resize(static_cast<size_t>(max_batch) * static_cast<size_t>(c.ple.num_heads()));
+      ple_g_.resize(static_cast<size_t>(max_batch * D));
+      ple_cn_.resize(static_cast<size_t>(max_batch * D));
+    }
   }
   ENGINE_RETURN_IF_ERROR(scratch(o_dim, attn_));
   ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, o_));
@@ -757,6 +809,13 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
       RecurrentState& st = it->second;
       st.conv.assign(conv_n, 0.0f);
       st.ssm.assign(ssm_n, 0.0f);
+      if (config_.ple.enabled()) {
+        const PleConfig& p = config_.ple;
+        st.ple_prev.assign(static_cast<size_t>(p.ngram_size - 1), -1);
+        st.ple_conv.assign(static_cast<size_t>(num_ple_) * static_cast<size_t>(p.conv_history()) *
+                               static_cast<size_t>(config_.hyper.streams * config_.hidden_size),
+                           0.0f);
+      }
     } else if (it == rec_states_.end() || it->second.next_pos != sb.start_pos) {
       return InvalidArgument("recurrent (DeltaNet) state of a sequence is not at position " +
                                 std::to_string(sb.start_pos) +
@@ -1013,6 +1072,133 @@ void Transformer::hc_combine(const TensorView& y, int64_t m) {
   });
 }
 
+// PLE n-gram hashing, as llama.cpp's qwen4exp PLE input (host side, uint64
+// with wraparound): the token's context is itself then its predecessors in
+// the sequence, newest first; a missing predecessor (sequence start) or an
+// EOS cuts the context there, and the cut positions read as EOS (an EOS token
+// does not cut its own context).
+void Transformer::ple_hash(std::span<const SeqBatch> seqs) {
+  const PleConfig& p = config_.ple;
+  const int64_t n_prev = p.ngram_size - 1, nh = p.num_heads(), per = p.heads_per_ngram, eos = p.eos_token;
+  std::array<int64_t, 16> ctx{};
+  std::array<int32_t, 16> tail{};
+  int64_t r = 0;
+  for (size_t si = 0; si < seqs.size(); ++si) {
+    RecurrentState& st = *batch_rec_[si];
+    const std::span<const TokenId> toks = seqs[si].tokens;
+    const auto n = static_cast<int64_t>(toks.size());
+    // Token i of the batch, or (i < 0) of the sequence's earlier tokens.
+    const auto token_at = [&](int64_t i) -> int64_t {
+      return i >= 0 ? toks[static_cast<size_t>(i)] : st.ple_prev[static_cast<size_t>(n_prev + i)];
+    };
+    for (int64_t t = 0; t < n; ++t, ++r) {
+      ctx[0] = toks[static_cast<size_t>(t)];
+      bool cut = false;
+      for (int64_t s = 1; s <= n_prev; ++s) {
+        const int64_t v = cut ? -1 : token_at(t - s);
+        cut = cut || v < 0 || v == eos;
+        ctx[static_cast<size_t>(s)] = cut ? eos : v;
+      }
+      for (int64_t g = 2; g <= p.ngram_size; ++g) {
+        uint64_t mixed = static_cast<uint64_t>(ctx[0]) * static_cast<uint64_t>(p.layer_multipliers[0]);
+        for (int64_t j = 1; j < g; ++j) {
+          mixed ^= static_cast<uint64_t>(ctx[static_cast<size_t>(j)]) * static_cast<uint64_t>(p.layer_multipliers[static_cast<size_t>(j)]);
+        }
+        for (int64_t k = 0; k < per; ++k) {
+          const auto h = static_cast<size_t>((g - 2) * per + k);
+          ple_rows_[static_cast<size_t>(r * nh) + h] = static_cast<TokenId>(
+              mixed % static_cast<uint64_t>(p.head_vocab_sizes[h]) + static_cast<uint64_t>(p.head_offsets[h]));
+        }
+      }
+    }
+    for (int64_t k = 0; k < n_prev; ++k) tail[static_cast<size_t>(k)] = static_cast<int32_t>(token_at(n - n_prev + k));
+    std::copy_n(tail.begin(), n_prev, st.ple_prev.begin());
+  }
+  // The rows are needed at the first PLE layer: start reading them now.
+  if (ple_prefetch_) {
+    const int64_t row_bytes = p.head_dim / dtype_block_elems(ple_table_.dtype()) * dtype_block_bytes(ple_table_.dtype());
+    const auto* base = static_cast<const std::byte*>(ple_table_.data());
+    for (int64_t i = 0; i < r * nh; ++i) {
+      dynacore::advise_file_pages(base + static_cast<int64_t>(ple_rows_[static_cast<size_t>(i)]) * row_bytes,
+                                  static_cast<size_t>(row_bytes), dynacore::PageAdvice::kWillNeed);
+    }
+  }
+}
+
+// PLE block, as llama.cpp's qwen4exp build_ple. Per row, with e the gathered
+// rows, the streams R_s and grouped (per-stream) RMSNorms:
+//   key = W_key e, value = W_value e,
+//   score_s = (norm(key)_s . norm(R)_s) / sqrt(hidden),
+//   gate_s = sigmoid(sign(score_s) sqrt(max(|score_s|, 1e-6))),  G_s = value * gate_s,
+//   c = silu(causal depthwise conv(norm(G)), kernel conv_kernel, dilation ngram_size),
+//   R_s += G_s + c_s.
+void Transformer::ple_block(const Layer& L, std::span<const SeqBatch> seqs, int64_t m) {
+  const ModelConfig& c = config_;
+  const PleConfig& p = c.ple;
+  const int64_t H = c.hidden_size, S = c.hyper.streams, D = S * H, nh = p.num_heads(), hd = p.head_dim;
+  const int64_t K = p.conv_kernel, dil = p.ngram_size, hist = p.conv_history();
+  const float eps = c.norm_eps, inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
+  const auto row = [](const TensorView& t, int64_t i) {
+    return reinterpret_cast<float*>(static_cast<std::byte*>(t.data()) + i * t.stride(0));
+  };
+  const auto rms_inv = [&](const float* x) {
+    double ss = 0;
+    for (int64_t j = 0; j < H; ++j) ss += static_cast<double>(x[j]) * x[j];
+    return 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(H)) + eps);
+  };
+  const TensorView emb = rows_of(ple_emb_, m), key = rows_of(ple_key_, m), val = rows_of(ple_val_, m);
+  const TensorView res = rows_of(hc_res_, m);
+  backend_.embedding(ple_table_, std::span<const TokenId>(ple_rows_).first(static_cast<size_t>(m * nh)),
+                     view2d(emb.data(), m * nh, hd, hd * 4));
+  backend_.matmul(emb, L.ple_key, nullptr, key);
+  backend_.matmul(emb, L.ple_value, nullptr, val);
+  backend_.host_parallel_for(static_cast<size_t>(m), [&](size_t r0, size_t r1) {
+    for (auto i = static_cast<int64_t>(r0); i < static_cast<int64_t>(r1); ++i) {
+      const float* k = row(key, i);
+      const float* q = row(res, i);
+      const float* v = row(val, i);
+      float* g = ple_g_.data() + i * D;
+      float* cn = ple_cn_.data() + i * D;
+      for (int64_t s = 0; s < S; ++s) {
+        const int64_t o = s * H;
+        const float ki = rms_inv(k + o), qi = rms_inv(q + o);
+        double dot = 0;
+        for (int64_t j = 0; j < H; ++j) {
+          dot += static_cast<double>(k[o + j] * ki * L.ple_norm_key[static_cast<size_t>(o + j)]) *
+                 (q[o + j] * qi * L.ple_norm_query[static_cast<size_t>(o + j)]);
+        }
+        const float sc = static_cast<float>(dot) * inv_sqrt_h;
+        const float sgn = sc > 0 ? 1.0f : (sc < 0 ? -1.0f : 0.0f);
+        const float gate = 1.0f / (1.0f + std::exp(-sgn * std::sqrt(std::max(std::fabs(sc), 1e-6f))));
+        for (int64_t j = 0; j < H; ++j) g[o + j] = v[j] * gate;
+        const float gi = rms_inv(g + o);
+        for (int64_t j = 0; j < H; ++j) cn[o + j] = g[o + j] * gi * L.ple_norm_conv[static_cast<size_t>(o + j)];
+      }
+    }
+  });
+  // The convolution runs over each sequence's tokens after its kept history.
+  int64_t r0 = 0;
+  for (size_t si = 0; si < seqs.size(); ++si) {
+    float* hs = batch_rec_[si]->ple_conv.data() + L.ple_index * hist * D;
+    const auto n = static_cast<int64_t>(seqs[si].tokens.size());
+    backend_.host_parallel_for(static_cast<size_t>(D), [&](size_t c0, size_t c1) {
+      for (auto ch = static_cast<int64_t>(c0); ch < static_cast<int64_t>(c1); ++ch) {
+        const float* wc = L.ple_conv_w.data() + ch * K;
+        const auto x_at = [&](int64_t t) { return t >= 0 ? ple_cn_[static_cast<size_t>((r0 + t) * D + ch)] : hs[(hist + t) * D + ch]; };
+        for (int64_t t = 0; t < n; ++t) {
+          float acc = x_at(t - (K - 1) * dil) * wc[0];
+          for (int64_t k = 1; k < K; ++k) acc += x_at(t - (K - 1 - k) * dil) * wc[k];
+          const float conv = acc / (1.0f + std::exp(-acc));
+          row(res, r0 + t)[ch] += ple_g_[static_cast<size_t>((r0 + t) * D + ch)] + conv;
+        }
+        // Keep the last `hist` normalized inputs (reads run ahead of writes).
+        for (int64_t e = 0; e < hist; ++e) hs[e * D + ch] = x_at(n - hist + e);
+      }
+    });
+    r0 += n;
+  }
+}
+
 void Transformer::norm(const TensorView& x, const TensorView& w, const TensorView& b, const TensorView& y) {
   if (config_.norm == NormType::kRmsNorm) {
     backend_.rms_norm(x, w, config_.norm_eps, y);
@@ -1106,6 +1292,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   }
   if (batch_tokens_.empty()) return InvalidArgument("forward: empty batch");
   if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
+  if (c.ple.enabled()) ple_hash(seqs);
   if (!do_embed && logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
     return InvalidArgument("forward: logits buffer must hold " + std::to_string(logit_rows_.size()) + " rows");
   }
@@ -1205,6 +1392,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
 
     // --- attention ---
     TensorView attn_in = xn;
+    if (L.ple_index >= 0) ple_block(L, seqs, m);
     if (hc) {
       hc_mix(L.hc_attn, hc_res, xn, m, /*inject=*/true);
       mark(ForwardOp::kNorm);
