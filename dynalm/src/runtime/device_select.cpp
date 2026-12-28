@@ -20,10 +20,12 @@ Status gpu_model_support(const ModelConfig& c, DType kv_dtype, DeviceKind kind) 
     return Unsupported("Gated DeltaNet and gated attention (Qwen3-Next) run on DynaLM's CPU kernels only");
   }
   // Per-head Q/K norm runs on the GPU; verified against DD-053 for Qwen3 (4B)
-  // and Gemma 3 (1B) on Metal and Vulkan. Others stay on the CPU until checked.
-  if (c.attn_qk_norm && c.architecture != "qwen3" && c.architecture != "gemma3") {
-    return Unsupported("per-head Q/K norm is verified on the GPU for Qwen3 and Gemma 3 only (" + c.architecture +
-                       ": not yet)");
+  // and Gemma 3 (1B) on Metal and Vulkan, and Qwen3-MoE (30B-A3B) on Metal.
+  // Others stay on the CPU until checked.
+  if (c.attn_qk_norm && c.architecture != "qwen3" && c.architecture != "qwen3moe" &&
+      c.architecture != "gemma3") {
+    return Unsupported("per-head Q/K norm is verified on the GPU for Qwen3, Qwen3-MoE and Gemma 3 only (" +
+                       c.architecture + ": not yet)");
   }
   for (const RopeConfig* r : {&c.rope, c.has_rope_local ? &c.rope_local : nullptr}) {
     if (r != nullptr && r->scaling != RopeScaling::kNone && r->scaling != RopeScaling::kLinear &&
