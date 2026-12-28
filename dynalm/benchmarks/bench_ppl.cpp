@@ -7,7 +7,8 @@
 //   BENCH_FRESH_KV=0: reuse one KV pool for all chunks (default: a new pool per
 //     chunk, as llama-perplexity clears its cache; a reused pool hands blocks back
 //     newest first, so attention adds the same cells in another order)
-//   BENCH_TOKENS=1: print the text's token ids instead (tokenizer comparisons)
+//   BENCH_TOKENS=1: print the text's token ids instead (tokenizer comparisons;
+//   reads only the tokenizer, so a vocabulary-only GGUF works)
 //   BENCH_INT8_ROWS=n: native CPU int8 activation row limit (0 = fp32 reference)
 //   BENCH_EXPERT_CACHE_MB=n: MoE experts read from the file into an n MiB RAM
 //     cache (dynalm --experts-from-disk; same outputs), for models larger than RAM
@@ -36,6 +37,8 @@
 
 #include "bench/perplexity.h"
 #include "common/core.h"
+#include "loader/gguf/gguf.h"
+#include "loader/gguf/gguf_tokenizer.h"
 #include "loader/model_loader.h"
 
 int main(int argc, char** argv) {
@@ -54,12 +57,15 @@ int main(int argc, char** argv) {
     }
     std::stringstream ss;
     ss << f.rdbuf();
-    auto lm = load_model(argv[1]);
-    if (!lm.ok()) {
-      std::fprintf(stderr, "%s\n", lm.status().to_string().c_str());
+    // Only the tokenizer is read: a vocabulary-only GGUF (no tensors) works too.
+    auto file = gguf::GgufFile::open(argv[1]);
+    auto data = file.ok() ? gguf::read_tokenizer_data(**file) : Result<TokenizerData>(file.status());
+    auto tok = data.ok() ? Tokenizer::create(std::move(*data)) : Result<std::unique_ptr<Tokenizer>>(data.status());
+    if (!tok.ok()) {
+      std::fprintf(stderr, "%s\n", tok.status().to_string().c_str());
       return 1;
     }
-    for (TokenId id : (*lm)->tokenizer->encode(ss.str(), /*add_special=*/false, false)) std::printf("%d ", id);
+    for (TokenId id : (*tok)->encode(ss.str(), /*add_special=*/false, false)) std::printf("%d ", id);
     std::printf("\n");
     return 0;
   }
