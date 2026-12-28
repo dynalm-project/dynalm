@@ -1380,14 +1380,18 @@ void CpuDevice::attend_group(const AttentionParams& p, size_t r, int32_t kvh, in
     }
     t += n;
   }
+  // Sparse attention: the keys this row keeps (indexed by position).
+  const uint8_t* keep = p.key_keep.empty() ? nullptr : p.key_keep.data() + static_cast<int64_t>(r) * p.key_keep_stride;
   for (int32_t gi = 0; gi < group; ++gi) {
     float* s = scores.data() + static_cast<size_t>(gi) * len;
     float mx = -INFINITY;
     for (size_t i = 0; i < len; ++i) {
       if (p.softcap > 0) s[i] = p.softcap * std::tanh(s[i] / p.softcap);
+      if (keep != nullptr && keep[t0 + static_cast<int64_t>(i)] == 0) continue;
       mx = std::max(mx, s[i]);
     }
-    mx_out[gi] = mx;
+    // A chunk with no kept key (split-K) has max -inf, sum 0 and no output.
+    mx_out[gi] = mx == -INFINITY ? 0.0f : mx;
     sum_out[gi] = 0;
   }
   std::fill(acc, acc + static_cast<size_t>(group) * hdv, 0.0f);
@@ -1403,6 +1407,9 @@ void CpuDevice::attend_group(const AttentionParams& p, size_t r, int32_t kvh, in
         float* wg = w.data() + static_cast<size_t>(gi) * static_cast<size_t>(bs);
         const float m = mx_out[gi];
         for (int64_t j = 0; j < n; ++j) wg[j] = exp_nonpos(s[j] - m);  // vectorizes
+        if (keep != nullptr) {
+          for (int64_t j = 0; j < n; ++j) wg[j] = keep[t + j] != 0 ? wg[j] : 0.0f;
+        }
         for (int64_t j = 0; j < n; ++j) sum_out[gi] += wg[j];
       }
       if (f16_heads) {
@@ -1418,6 +1425,9 @@ void CpuDevice::attend_group(const AttentionParams& p, size_t r, int32_t kvh, in
       const float* s = scores.data() + static_cast<size_t>(gi) * len + static_cast<size_t>(t - t0);
       const float m = mx_out[gi];
       for (int64_t j = 0; j < n; ++j) w[static_cast<size_t>(j)] = exp_nonpos(s[j] - m);  // vectorizes
+      if (keep != nullptr) {
+        for (int64_t j = 0; j < n; ++j) w[static_cast<size_t>(j)] = keep[t + j] != 0 ? w[static_cast<size_t>(j)] : 0.0f;
+      }
       for (int64_t j = 0; j < n; ++j) sum_out[gi] += w[static_cast<size_t>(j)];
       float* a = acc + static_cast<int64_t>(gi) * hdv;
       if (f32 || convert) {
@@ -1433,7 +1443,7 @@ void CpuDevice::attend_group(const AttentionParams& p, size_t r, int32_t kvh, in
 void CpuDevice::attention(const AttentionParams& p) {
   const KvGeometry& g0 = *p.kv.front().geom;
   const size_t m = p.positions.size();
-  if (p.causal && sme_ != nullptr && plan_.sme_attention_min_rows > 0 && m >= static_cast<size_t>(plan_.sme_attention_min_rows) &&
+  if (p.causal && p.key_keep.empty() && sme_ != nullptr && plan_.sme_attention_min_rows > 0 && m >= static_cast<size_t>(plan_.sme_attention_min_rows) &&
       g0.head_dim_v % qmm::kSmePanel == 0 && (p.num_heads / g0.num_kv_heads) * qmm::kSmePanel <= 2048) {
     // Prompt chunks (runs of consecutive positions of one sequence) through
     // the SME tiles; every other row through the per-row path below.
@@ -1853,13 +1863,14 @@ void CpuDevice::attention_rows(const AttentionParams& p, std::span<const size_t>
       float* out = row_ptr<float>(p.out, static_cast<int64_t>(r)) + (static_cast<int64_t>(kvh) * group + gi) * hdv;
       float gmax = -INFINITY;
       for (size_t c = 0; c < chunks; ++c) {
-        gmax = std::max(gmax, scratch[(unit * chunks + c) * job_stride + gi * stride + static_cast<size_t>(hdv)]);
+        const float* part = scratch + (unit * chunks + c) * job_stride + gi * stride;
+        if (part[hdv + 1] > 0) gmax = std::max(gmax, part[hdv]);  // sum 0: no key in this chunk
       }
       double total = 0;
       std::fill(out, out + hdv, 0.0f);
       for (size_t c = 0; c < chunks; ++c) {
         const float* part = scratch + (unit * chunks + c) * job_stride + gi * stride;
-        if (part[hdv] == -INFINITY) continue;
+        if (part[hdv] == -INFINITY || !(part[hdv + 1] > 0)) continue;
         const float w = std::exp(part[hdv] - gmax);
         total += static_cast<double>(w) * part[hdv + 1];
         k_.axpy_f32(w, part, out, hdv);

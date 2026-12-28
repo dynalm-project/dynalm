@@ -3,12 +3,18 @@
 ## [Unreleased]
 
 ### Added
+- The thinking of reasoning models is shown apart from the answer. `/v1/chat/completions` returns
+  it in `reasoning_content` (streamed and not streamed; `"reasoning_format": "none"` keeps the old
+  raw text), `dynalm run` and `dynalm chat` print it in a `<think>` block followed by a blank line,
+  and the Studio shows it as "Thought process". Qwen4 works like Qwen3: its think tags are control
+  tokens and its prompt opens the think block, so the reply printed thinking and answer run together.
 - `qwen4exp` (Qwen4-35B-A3B) on CPU: hyper-connections (4 residual streams and the output head
   mixer), the qwen4exp Gated DeltaNet (tiled heads, beta/alpha halves, sigmoid gate, merged or
   separate projections), the per-layer n-gram embeddings (PLE / engram) with their table in the
   model, in a separate file (`--engram FILE`) or beside the model, the multi-token prediction
-  layer skipped, and the context capped at 2048 tokens (dense attention, exact below the sparse
-  indexer's range). Checked against a NumPy port of llama.cpp's qwen4exp graph
+  layer skipped, and the sparse attention (QSA) of the full-attention layers: past 2051 tokens a
+  token attends to the 512 best blocks of 4 earlier tokens and its own block, so the context is
+  no longer capped at 2048. Checked against a NumPy port of llama.cpp's qwen4exp graph
   (`tools/ref_qwen4exp.py`) on a tiny synthetic model.
 - `qwen35` and `qwen4` pre-tokenizers (llama.cpp's QWEN35 split; `qwen4` with ignore_merges).
   Token ids equal llama-tokenize (b13741) on a 152 KB mixed-script text with the Qwen4 vocabulary.

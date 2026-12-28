@@ -11,6 +11,7 @@
 #include "dynacore/base/timer.h"
 #include "dynacore/memory/mapped_file.h"
 #include "dynacore/quantization/dequant.h"
+#include "dynacore/tensor/fp16.h"
 #include "common/core.h"
 
 namespace dynalm {
@@ -301,6 +302,17 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
         return InvalidArgument("DeltaNet layer " + std::to_string(l) + " is missing projection weights");
       }
     }
+    if (c.qsa.on(l)) {
+      if (c.delta_net.is_recurrent(l)) return InvalidArgument("sparse attention on recurrent layer " + std::to_string(l));
+      L.qsa_index = num_qsa_++;
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kIdxQProj, l, L.idx_q));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kIdxKProj, l, L.idx_k));
+      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kIdxQNorm, l, L.idx_q_norm));
+      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kIdxKNorm, l, L.idx_k_norm));
+      if (!present(L.idx_q) || !present(L.idx_k) || !present(L.idx_q_norm) || !present(L.idx_k_norm)) {
+        return InvalidArgument("sparse attention layer " + std::to_string(l) + " is missing indexer weights");
+      }
+    }
     L.fused_qkv = present(L.wqkv);
     L.fused_gate_up = present(L.w_gate_up);
     if (std::find(c.ple.layers.begin(), c.ple.layers.end(), l) != c.ple.layers.end()) {
@@ -425,6 +437,11 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   if (c.attn_output_gate) {
     if (q_sep_.data() == nullptr) return InvalidArgument("gated attention needs separate Q/K weights and Q/K norms");
     ENGINE_RETURN_IF_ERROR(scratch(2 * q_dim, qg_));
+  }
+  if (num_qsa_ > 0) {
+    ENGINE_RETURN_IF_ERROR(scratch(static_cast<int64_t>(c.qsa.heads) * c.qsa.head_dim, idx_q_));
+    ENGINE_RETURN_IF_ERROR(scratch(c.qsa.head_dim, idx_k_));
+    ENGINE_RETURN_IF_ERROR(scratch(c.qsa.head_dim, idx_pool_));
   }
   if (c.delta_net.enabled()) {
     const DeltaNetConfig& d = c.delta_net;
@@ -792,6 +809,124 @@ void Transformer::mla_attention(int l, const Layer& L, const TensorView& xn, std
   backend_.matmul(ho, L.wo, nullptr, attn_out);
 }
 
+// Sparse attention (QSA), as llama.cpp's qwen4exp build_qsa_sel and
+// build_qsa_mask (b13741). The indexer keys are kept as fp16, as in
+// llama.cpp's indexer cache (F16 by default): the raw key of every token and
+// the key of every complete block. Ties in the top-k block choice go to the
+// earlier block (ggml's top-k leaves their order open).
+bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
+                             std::span<const int32_t> positions, int64_t m) {
+  const ModelConfig& c = config_;
+  const QsaConfig& Q = c.qsa;
+  const int64_t hd = Q.head_dim, kp = Q.kpool, nh = Q.heads, top = Q.top_blocks();
+  const auto qi = static_cast<size_t>(L.qsa_index);
+  const RopeConfig& rope = c.layer_rope(l);
+  const float* freq_factors = rope_freq_factors_.empty() ? nullptr : rope_freq_factors_.data();
+  auto row = [](const TensorView& v, int64_t r) {
+    return reinterpret_cast<float*>(static_cast<std::byte*>(v.data()) + r * v.stride(0));
+  };
+
+  // The raw keys of the rows, and the mean key of every block they complete.
+  const TensorView kr = rows_of(idx_k_, m);
+  backend_.matmul(xn, L.idx_k, nullptr, kr);
+  const TensorView pool = rows_of(idx_pool_, m);
+  idx_pool_pos_.clear();
+  bool need = false;
+  int64_t r0 = 0, n_new = 0;
+  for (size_t si = 0; si < seqs.size(); ++si) {
+    const SeqBatch& sb = seqs[si];
+    RecurrentState& st = *batch_rec_[si];
+    std::vector<uint16_t>& raw = st.idx_raw[qi];
+    const auto n = static_cast<int64_t>(sb.tokens.size());
+    const int64_t end = sb.start_pos + n;
+    raw.resize(static_cast<size_t>(end * hd));
+    for (int64_t i = 0; i < n; ++i) {
+      const float* k = row(kr, r0 + i);
+      uint16_t* dst = raw.data() + (sb.start_pos + i) * hd;
+      for (int64_t d = 0; d < hd; ++d) dst[d] = dynacore::fp32_to_fp16(k[d]);
+    }
+    for (int64_t b = static_cast<int64_t>(st.idx_pool[qi].size()) / hd; b < end / kp; ++b, ++n_new) {
+      float* out = row(pool, n_new);
+      for (int64_t d = 0; d < hd; ++d) {
+        float sum = dynacore::fp16_to_fp32(raw[static_cast<size_t>(b * kp * hd + d)]);
+        for (int64_t j = 1; j < kp; ++j) sum += dynacore::fp16_to_fp32(raw[static_cast<size_t>((b * kp + j) * hd + d)]);
+        out[d] = sum * (1.0f / static_cast<float>(kp));
+      }
+      idx_pool_pos_.push_back(static_cast<int32_t>(b * kp));  // rotated to the block's first position
+    }
+    for (int64_t i = 0; i < n; ++i) need = need || (sb.start_pos + i + 1) / kp > top;
+    r0 += n;
+  }
+  if (n_new > 0) {
+    const TensorView fresh = rows_of(idx_pool_, n_new);
+    backend_.rms_norm(fresh, L.idx_k_norm, c.norm_eps, fresh);
+    backend_.rope(fresh, 1, static_cast<int32_t>(hd), idx_pool_pos_, rope, freq_factors);
+    int64_t j = 0;
+    for (size_t si = 0; si < seqs.size(); ++si) {
+      std::vector<float>& pk = batch_rec_[si]->idx_pool[qi];
+      const int64_t end = seqs[si].start_pos + static_cast<int64_t>(seqs[si].tokens.size());
+      for (int64_t b = static_cast<int64_t>(pk.size()) / hd; b < end / kp; ++b, ++j) {
+        const float* k = row(fresh, j);
+        for (int64_t d = 0; d < hd; ++d) pk.push_back(dynacore::fp16_to_fp32(dynacore::fp32_to_fp16(k[d])));
+      }
+    }
+  }
+  if (!need) return false;  // every row keeps all its blocks: dense causal attention
+
+  // The indexer queries: per-head RMS norm and RoPE.
+  const TensorView qv = rows_of(idx_q_, m);
+  backend_.matmul(xn, L.idx_q, nullptr, qv);
+  const TensorView qh = view2d(qv.data(), m * nh, hd, hd * 4);
+  backend_.rms_norm(qh, L.idx_q_norm, c.norm_eps, qh);
+  backend_.rope(qv, static_cast<int32_t>(nh), static_cast<int32_t>(hd), positions, rope, freq_factors);
+
+  int32_t longest = 0;
+  for (int32_t p : positions) longest = std::max(longest, p + 1);
+  qsa_stride_ = longest;
+  qsa_keep_.assign(static_cast<size_t>(m * qsa_stride_), 0);
+  std::vector<int64_t> first_row(seqs.size() + 1, 0);
+  for (size_t si = 0; si < seqs.size(); ++si) first_row[si + 1] = first_row[si] + static_cast<int64_t>(seqs[si].tokens.size());
+  const float w = 1.0f / std::sqrt(static_cast<float>(hd));
+  backend_.host_parallel_for(static_cast<size_t>(m), [&](size_t a, size_t e) {
+    thread_local std::vector<float> score;
+    thread_local std::vector<int32_t> order;
+    for (size_t r = a; r < e; ++r) {
+      const auto si = static_cast<size_t>(std::upper_bound(first_row.begin(), first_row.end(), static_cast<int64_t>(r)) -
+                                          first_row.begin() - 1);
+      const int64_t t = positions[r];
+      uint8_t* keep = qsa_keep_.data() + static_cast<int64_t>(r) * qsa_stride_;
+      const int64_t nb = (t + 1) / kp;  // complete blocks, all at or before t
+      if (nb <= top) {
+        std::fill(keep, keep + t + 1, uint8_t{1});
+        continue;
+      }
+      const float* pk = batch_rec_[si]->idx_pool[qi].data();
+      const float* q = row(qv, static_cast<int64_t>(r));
+      score.resize(static_cast<size_t>(nb));
+      for (int64_t b = 0; b < nb; ++b) {
+        const float* k = pk + b * hd;
+        float s = 0.0f;
+        for (int64_t h = 0; h < nh; ++h) {
+          const float* qh_ = q + h * hd;
+          float dot = 0.0f;
+          for (int64_t d = 0; d < hd; ++d) dot += qh_[d] * k[d];
+          s += std::max(dot, 0.0f) * w;
+        }
+        score[static_cast<size_t>(b)] = s;
+      }
+      order.resize(static_cast<size_t>(nb));
+      std::iota(order.begin(), order.end(), 0);
+      std::nth_element(order.begin(), order.begin() + top - 1, order.end(), [&](int32_t x, int32_t y) {
+        const float sx = score[static_cast<size_t>(x)], sy = score[static_cast<size_t>(y)];
+        return sx > sy || (sx == sy && x < y);
+      });
+      for (int64_t i = 0; i < top; ++i) std::fill_n(keep + order[static_cast<size_t>(i)] * kp, kp, uint8_t{1});
+      std::fill(keep + nb * kp, keep + t + 1, uint8_t{1});  // the row's own incomplete block
+    }
+  });
+  return true;
+}
+
 Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
   const DeltaNetConfig& d = config_.delta_net;
   batch_rec_.clear();
@@ -809,6 +944,8 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
       RecurrentState& st = it->second;
       st.conv.assign(conv_n, 0.0f);
       st.ssm.assign(ssm_n, 0.0f);
+      st.idx_raw.assign(static_cast<size_t>(num_qsa_), {});
+      st.idx_pool.assign(static_cast<size_t>(num_qsa_), {});
       if (config_.ple.enabled()) {
         const PleConfig& p = config_.ple;
         st.ple_prev.assign(static_cast<size_t>(p.ngram_size - 1), -1);
@@ -1459,6 +1596,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(L.kv_index, sb.block_table));
       backend_.kv_store(k, v, positions, row_seq, kv_views_);
       mark(ForwardOp::kKvStore);
+      const bool sparse = L.qsa_index >= 0 && qsa_select(l, L, attn_in, seqs, positions, m);
 
       AttentionParams ap;
       ap.q = q;
@@ -1474,6 +1612,10 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       if (do_embed) {
         ap.causal = c.causal_attention;
         ap.seq_len = batch_seq_len_;
+      }
+      if (sparse) {
+        ap.key_keep = qsa_keep_;
+        ap.key_keep_stride = qsa_stride_;
       }
       backend_.attention(ap);
       mark(ForwardOp::kAttention);

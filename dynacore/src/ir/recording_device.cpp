@@ -712,6 +712,11 @@ void RecordingDevice::kv_store(const TensorView& k, const TensorView& v, std::sp
 }
 
 void RecordingDevice::attention(const AttentionParams& p) {
+  if (!p.key_keep.empty()) {  // sparse attention has no IR form: run it now, after what is recorded
+    (void)flush();
+    inner_.attention(p);
+    return;
+  }
   Call& c = next_call(static_cast<int>(Call::M::kAttention));
   c.ints0.assign(p.positions.begin(), p.positions.end());
   c.ints1.assign(p.row_seq.begin(), p.row_seq.end());

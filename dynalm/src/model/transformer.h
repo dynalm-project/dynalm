@@ -166,6 +166,10 @@ class Transformer {
     TensorView ple_key, ple_value;
     std::vector<float> ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv_w;
     int32_t ple_index = -1;
+    // Sparse attention indexer (QsaConfig): q / k projections, per-head norm
+    // gammas. qsa_index: among the sparse attention layers, -1 = none.
+    TensorView idx_q, idx_k, idx_q_norm, idx_k_norm;
+    int32_t qsa_index = -1;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -175,6 +179,12 @@ class Transformer {
   // Finds or starts each sequence's recurrent state (batch_rec_); fails when
   // a sequence continues at a position its state has not reached.
   Status bind_recurrent_states(std::span<const SeqBatch> seqs);
+  // Sparse attention (QSA) of layer `l`: stores the rows' indexer keys and
+  // the keys of the blocks they complete in each sequence's state, then, when
+  // some row has more complete blocks than it may keep, each row's kept keys
+  // into qsa_keep_ (row stride qsa_stride_). False: every row attends densely.
+  bool qsa_select(int l, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
+                  std::span<const int32_t> positions, int64_t m);
   // MLA attention for rows of `xn` into `attn_out` ([m, hidden], before the residual).
   void mla_attention(int layer, const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs,
                      KvBlockPool& cache, const TensorView& attn_out, int64_t m);
@@ -243,6 +253,13 @@ class Transformer {
   std::vector<float> ple_g_, ple_cn_;
   int32_t num_ple_ = 0;
   bool ple_prefetch_ = true;
+  // Sparse attention: indexer q [rows, heads * head_dim], k [rows, head_dim],
+  // the new block keys [rows, head_dim] and their positions; the keep mask.
+  Tensor idx_q_, idx_k_, idx_pool_;
+  std::vector<int32_t> idx_pool_pos_;
+  std::vector<uint8_t> qsa_keep_;
+  int64_t qsa_stride_ = 0;
+  int32_t num_qsa_ = 0;
   std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
   std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
   // Per-sequence DeltaNet state, keyed by the sequence's first KV block: a
@@ -255,6 +272,11 @@ class Transformer {
     std::vector<float> ssm;   // [recurrent layers][v heads][head_dim][head_dim]
     std::vector<int32_t> ple_prev;  // PLE: the last ngram_size - 1 tokens, oldest first; -1 = none
     std::vector<float> ple_conv;    // PLE: [PLE layers][conv history][hc * hidden], oldest first
+    // Sparse attention, per QSA layer: every token's indexer key (fp16,
+    // [tokens][head_dim]) and every complete block's key (fp16 values as
+    // fp32, [blocks][head_dim]).
+    std::vector<std::vector<uint16_t>> idx_raw;
+    std::vector<std::vector<float>> idx_pool;
   };
   std::unordered_map<int32_t, RecurrentState> rec_states_;
   std::vector<RecurrentState*> batch_rec_;  // per sequence of the current batch

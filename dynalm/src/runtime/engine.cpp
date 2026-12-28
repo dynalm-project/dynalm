@@ -79,8 +79,17 @@ struct RequestState {
   int32_t prompt_tokens = 0;
   int32_t completion_tokens = 0;
   bool ended = false;  // final event already pushed (e.g. a stop string matched)
+  std::string prefix;  // GenerateParams::reply_prefix, until the first text goes out
 
   RequestState(const Tokenizer& tok, std::vector<std::string> stops) : streamer(tok, std::move(stops)) {}
+
+  // `text` with the reply prefix in front of the first text of the reply.
+  std::string with_prefix(std::string text) {
+    if (prefix.empty()) return text;
+    std::string out = std::move(prefix);
+    prefix.clear();
+    return out + text;
+  }
 };
 
 StreamFinish map_finish(const RequestEvent& ev) {
@@ -688,6 +697,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
   auto state = std::make_shared<RequestState>(*model_->tokenizer, params.stop);
   state->stream = stream;
   state->prompt_tokens = static_cast<int32_t>(tokens.size());
+  if (!params.json) state->prefix = params.reply_prefix;  // JSON output never opens a think block
   std::weak_ptr<Core> weak_core = core_;
 
   Request r;
@@ -713,7 +723,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
       TextStreamer::Delta d = state->streamer.push(ev.token);
       if (!d.text.empty() || d.stopped) {
         StreamEvent out;
-        out.text = std::move(d.text);
+        out.text = state->with_prefix(std::move(d.text));
         if (d.stopped) {
           out.done = true;
           out.finish = StreamFinish::kStop;
@@ -731,6 +741,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
     }
     StreamEvent out;
     out.text = state->streamer.finish();
+    if (!out.text.empty() || ev.status == SequenceStatus::kFinished) out.text = state->with_prefix(std::move(out.text));
     out.done = true;
     out.finish = map_finish(ev);
     out.error = ev.error;
@@ -777,7 +788,9 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const Cha
   }
   if (!model_->chat_template) return Unsupported("model has no recognized chat template");
   ENGINE_ASSIGN_OR_RETURN(std::string text, model_->chat_template->apply(messages, /*add_generation_prompt=*/true));
-  return generate_text(text, /*parse_special=*/true, params);
+  GenerateParams p = params;
+  p.reply_prefix = reply_opening(text);
+  return generate_text(text, /*parse_special=*/true, p);
 }
 
 Result<Engine::EmbeddingResult> Engine::embed(std::span<const std::string> inputs) {
