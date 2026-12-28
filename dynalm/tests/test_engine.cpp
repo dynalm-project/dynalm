@@ -52,6 +52,7 @@
 #include "prefix_cache/prefix_cache.h"
 #include "model/transformer.h"
 #include "runtime/sequence.h"
+#include "runtime/speculative.h"
 #include "model/architecture.h"
 #include "loader/model_source.h"
 #include "loader/gguf/gguf_tokenizer.h"
@@ -1395,9 +1396,119 @@ void test_qwen3next(const std::filesystem::path& dir) {
   }
 }
 
+// qwen4exp multi-token prediction (Transformer::enable_mtp, MtpDrafter): the
+// MTP logits at the last prompt row (rows 0..T-2: the trunk's streams with
+// the next prompt token) match tools/ref_qwen4exp.py --mtp; speculative
+// greedy decoding with the MTP drafter (k = 1 and 3) and with prompt lookup
+// gives exactly the plain greedy tokens, rolling the DeltaNet state back
+// after rejected drafts (Transformer::restore_recurrent).
+void test_qwen4exp_mtp(const std::string& path, const std::vector<TokenId>& prompt,
+                       const std::vector<TokenId>& want_greedy, Device& dev) {
+  // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-f32.gguf --mtp
+  //   --tokens 72 101 108 108 111 32 119 111 114 108 100 --steps 8
+  const std::vector<std::pair<TokenId, float>> want_mtp_top = {
+      {58, 1.482411f}, {254, 1.202114f}, {219, 1.051600f}, {172, 0.972139f}, {11, 0.950847f}, {2, 0.866602f},
+      {56, 0.796908f}, {78, 0.768595f}, {12, 0.766949f}, {197, 0.699688f}, {218, 0.694403f}, {63, 0.671737f},
+      {70, 0.667138f}, {109, 0.666011f}, {29, 0.662207f}, {239, 0.626459f}, {201, 0.626008f}, {87, 0.610768f},
+      {126, 0.603645f}, {47, 0.602332f}, {118, 0.598692f}, {187, 0.588708f}, {170, 0.581833f}, {232, 0.569902f},
+      {138, 0.548259f}, {204, 0.514315f}, {91, 0.512566f}, {244, 0.509893f}, {122, 0.488848f}, {90, 0.487985f},
+      {53, 0.465412f}, {157, 0.451062f}};
+  const double want_mtp_sum = -9.029767, want_mtp_sumsq = 55.018579;
+  auto mdl = load_model(path);
+  CHECK(mdl.ok());
+  const ModelConfig& mc = (*mdl)->config;
+  auto t = Transformer::create(mc, (*mdl)->weights, dev, 64, 512);
+  CHECK(t.ok());
+  Transformer& tf = **t;
+  CHECK(!tf.has_mtp());
+  CHECK(tf.enable_mtp((*mdl)->mtp_weights).ok() && tf.has_mtp());
+  auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 512), dev);
+  CHECK(kv.ok());
+  {
+    KvBlockTable table(**kv);
+    CHECK(table.reserve(static_cast<int64_t>(prompt.size())).ok());
+    tf.set_capture_hidden(true);
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size));
+    const SeqBatch b{prompt, 0, table.block_table(), true, 1};
+    CHECK(tf.forward_batch({&b, 1}, **kv, logits).ok());
+    const int64_t D = tf.hidden_width(), n = static_cast<int64_t>(prompt.size()) - 1;
+    CHECK(static_cast<int64_t>(tf.hidden().size()) == (n + 1) * D);
+    const std::vector<float> h(tf.hidden().begin(), tf.hidden().begin() + n * D);
+    tf.set_capture_hidden(false);
+    KvGeometry g = kv_geometry_for(mc, DType::kF16, 16, 512);
+    g.num_layers = 1;
+    auto mkv = KvBlockPool::create(g, dev);
+    CHECK(mkv.ok());
+    KvBlockTable mt(**mkv);
+    CHECK(mt.reserve(n).ok());
+    std::vector<float> h_out(static_cast<size_t>(n * D));
+    const SeqBatch mb{std::span(prompt).subspan(1), 0, mt.block_table(), true, 1};
+    CHECK(tf.forward_mtp({&mb, 1}, **mkv, h, logits, h_out).ok());
+    double sum = 0, sumsq = 0, worst = 0;
+    for (float v : logits) {
+      sum += v;
+      sumsq += static_cast<double>(v) * v;
+    }
+    for (const auto& [id, val] : want_mtp_top) {
+      worst = std::max(worst, static_cast<double>(std::fabs(logits[static_cast<size_t>(id)] - val)));
+    }
+    if (worst > 1e-3 || std::fabs(sum - want_mtp_sum) > 5e-3) {
+      std::fprintf(stderr, "qwen4exp MTP vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f)\n",
+                   worst, sum, want_mtp_sum, sumsq, want_mtp_sumsq);
+    }
+    CHECK(worst <= 1e-3);
+    CHECK(std::fabs(sum - want_mtp_sum) <= 5e-3 && std::fabs(sumsq - want_mtp_sumsq) <= 5e-3 * want_mtp_sumsq);
+  }
+  GenerateOptions o;
+  o.max_new_tokens = static_cast<int32_t>(want_greedy.size());
+  o.stop_at_eog = false;
+  auto spec = [&](Drafter& d, int32_t k, SpeculativeStats& st) {
+    SpeculativeGenerator sg(tf, **kv, *(*mdl)->tokenizer, d);
+    SpeculativeOptions so;
+    so.draft_tokens = k;
+    so.adaptive = false;
+    std::vector<TokenId> out;
+    const Status s = sg.generate(prompt, o, so, [&](TokenId x) { out.push_back(x); return true; }, &st);
+    if (!s.ok()) std::fprintf(stderr, "qwen4exp speculative (%s): %s\n", std::string(d.name()).c_str(), s.to_string().c_str());
+    CHECK(s.ok());
+    return out;
+  };
+  for (int32_t k : {1, 3}) {
+    auto md = MtpDrafter::create(tf, dev, 512);
+    CHECK(md.ok());
+    SpeculativeStats st;
+    CHECK(spec(**md, k, st) == want_greedy);
+    CHECK((*md)->status().ok() && st.drafted > 0);
+    std::printf("  qwen4exp MTP k=%d: %lld drafted, %lld accepted, %d target passes for %zu tokens\n", k,
+                static_cast<long long>(st.drafted), static_cast<long long>(st.accepted),
+                static_cast<int>(st.target_passes), want_greedy.size());
+  }
+  NgramDrafter ngram;
+  SpeculativeStats st;
+  CHECK(spec(ngram, 4, st) == want_greedy);
+  // Drafts from the known greedy output with the second one wrong: every pass
+  // accepts one draft of three, so the state goes back to a middle row.
+  struct Oracle final : Drafter {
+    const std::vector<TokenId>& want;
+    size_t prompt_len;
+    Oracle(const std::vector<TokenId>& w, size_t n) : want(w), prompt_len(n) {}
+    std::string_view name() const override { return "oracle"; }
+    void propose(std::span<const TokenId> ctx, int32_t k, std::vector<TokenId>& out) override {
+      out.clear();
+      for (size_t i = ctx.size() - prompt_len; i < want.size() && static_cast<int32_t>(out.size()) < k; ++i) {
+        out.push_back(out.size() == 1 ? (want[i] + 1) % 256 : want[i]);
+      }
+    }
+  } oracle(want_greedy, prompt.size());
+  SpeculativeStats so;
+  CHECK(spec(oracle, 3, so) == want_greedy);
+  CHECK(so.accepted > 0 && so.accepted < so.drafted);
+}
+
 // qwen4exp (hyper-connections + the qwen4exp DeltaNet + gated attention +
 // MoE), stage 1 (no PLE, dense attention): the loader reads the metadata,
-// skips the multi-token prediction layer and caps the context; the logits of
+// keeps the multi-token prediction layer out of the trunk (its own registry,
+// test_qwen4exp_mtp) and caps the context; the logits of
 // the tiny model (f32 weights) match tools/ref_qwen4exp.py, an independent
 // NumPy port of llama.cpp's qwen4exp graph, and so do 8 greedy tokens;
 // chunked prefill == one pass; the separate projections == the merged ones;
@@ -1429,7 +1540,11 @@ void test_qwen4exp(const std::filesystem::path& dir) {
   CHECK(c.qsa.on(3) && !c.qsa.on(0) && !c.qsa.on(4));
   const auto& unmapped = (*model)->unmapped_tensors;
   auto has = [&](const char* n) { return std::find(unmapped.begin(), unmapped.end(), n) != unmapped.end(); };
-  CHECK(has("blk.4.attn_q.weight") && has("blk.4.nextn.eh_proj.weight") && !has("blk.3.indexer.q_proj.weight"));
+  // The MTP layer (blk.4) goes to its own registry, its indexer too; the trunk's indexer is mapped.
+  const TensorRegistry& mtp_w = (*model)->mtp_weights;
+  CHECK(!has("blk.4.attn_q.weight") && !has("blk.4.nextn.eh_proj.weight") && !has("blk.3.indexer.q_proj.weight"));
+  CHECK(mtp_w.num_layers() == 1 && mtp_w.has(TensorRole::kAttnQ, 0) && mtp_w.has(TensorRole::kNextnEhProj, 0) &&
+        mtp_w.has(TensorRole::kNextnHcHeadUp, 0) && mtp_w.has(TensorRole::kFfnGateExperts, 0));
 
   // Golden values from: python tools/ref_qwen4exp.py tiny-q4x-f32.gguf
   //   --tokens 72 101 108 108 111 32 119 111 114 108 100 --steps 8
@@ -1509,6 +1624,7 @@ void test_qwen4exp(const std::filesystem::path& dir) {
     const Status cap = (*t)->set_capture_layers({1});
     CHECK(cap.code() == StatusCode::kUnsupported);  // EAGLE-3 reads one residual stream
   }
+  test_qwen4exp_mtp(f32, prompt, want_greedy, **dev);
 
   auto open = [&](const std::string& path, DeviceKind d, int32_t batch) {
     EngineOptions o;
@@ -1751,6 +1867,42 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
   for (const Run* r : {&one, &chunked, &single, &batched, &sidecar, &exp_engram}) {
     CHECK(r->greedy == want_greedy);
     for (size_t i = 0; i < one.first.size(); ++i) CHECK(std::fabs(one.first[i] - r->first[i]) <= 1e-4f);
+  }
+  // Speculative rollback (DeltaNet conv / delta-rule state, PLE token and conv
+  // history): a pass of 4 tokens kept back to after its first `keep`, then
+  // one more token, gives the logits of running only those tokens.
+  for (int32_t keep : {1, 2, 3}) {
+    const ModelConfig& mc = (*model)->config;
+    auto t = Transformer::create(mc, (*model)->weights, **dev, 64, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 128), **dev);
+    CHECK(kv.ok());
+    std::vector<float> lg(static_cast<size_t>(mc.vocab_size) * 4), want(static_cast<size_t>(mc.vocab_size));
+    const std::vector<TokenId> pass = {12, 258, 34, 56}, next = {77};
+    const auto np = static_cast<int32_t>(prompt.size());
+    std::vector<int32_t> a, b;  // two sequences: speculative and plain
+    for (int i = 0; i < 2; ++i) {
+      a.push_back(*(*kv)->allocate());
+      b.push_back(*(*kv)->allocate());
+    }
+    for (const auto* blocks : {&a, &b}) {
+      const SeqBatch sb{prompt, 0, *blocks, true, 1};
+      CHECK((*t)->forward_batch({&sb, 1}, **kv, std::span(lg).first(static_cast<size_t>(mc.vocab_size))).ok());
+    }
+    (*t)->set_recurrent_checkpoints(3);
+    const SeqBatch sa{pass, np, a, true, 4};
+    CHECK((*t)->forward_batch({&sa, 1}, **kv, lg).ok());
+    CHECK((*t)->restore_recurrent(a[0], keep - 1).ok());
+    CHECK(!(*t)->restore_recurrent(a[0], keep - 1).ok());  // used up
+    const SeqBatch sb{std::span(pass).first(static_cast<size_t>(keep)), np, b, true, 1};
+    CHECK((*t)->forward_batch({&sb, 1}, **kv, want).ok());
+    const SeqBatch sa2{next, np + keep, a, true, 1}, sb2{next, np + keep, b, true, 1};
+    CHECK((*t)->forward_batch({&sb2, 1}, **kv, want).ok());
+    CHECK((*t)->forward_batch({&sa2, 1}, **kv, std::span(lg).first(static_cast<size_t>(mc.vocab_size))).ok());
+    float worst_rb = 0;
+    for (size_t i = 0; i < want.size(); ++i) worst_rb = std::max(worst_rb, std::fabs(lg[i] - want[i]));
+    if (worst_rb > 1e-4f) std::fprintf(stderr, "qwen4exp PLE rollback to row %d: max logit diff %g\n", keep - 1, worst_rb);
+    CHECK(worst_rb <= 1e-4f);
   }
 
   auto open = [&](int32_t batch) {
@@ -2931,7 +3083,7 @@ int main() {
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
     test_qwen4exp(dir);
-    std::printf("  qwen4exp: logits == NumPy reference, MTP layer skipped, merged == split weights, "
+    std::printf("  qwen4exp: logits == NumPy reference, MTP layer kept apart, merged == split weights, "
                 "chunked == one pass\n");
     test_qwen4exp_qsa(dir);
     std::printf("  qwen4exp sparse attention past the indexer range: logits == NumPy reference, chunked == one pass\n");

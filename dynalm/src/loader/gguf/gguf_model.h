@@ -23,11 +23,12 @@ Result<ModelConfig> read_model_config(const GgufFile& file);
 struct TensorMapping {
   TensorRegistry registry;
   std::vector<std::string> unmapped;  // names with no known role (adapter decides if fatal)
+  TensorRegistry mtp;                 // the extra (multi-token prediction) layers, from layer 0
 };
 
 // Zero-copy: every registry tensor views the file mapping. The tensors of
 // `extra_layers` layers after the trunk (ModelConfig::nextn_layers) go to
-// `unmapped`.
+// `mtp` (renumbered from 0).
 Result<TensorMapping> map_tensors(const GgufFile& file, int num_layers, int extra_layers = 0);
 // The same over the parts of a split model (each tensor views its part).
 Result<TensorMapping> map_tensors(std::span<const GgufFile* const> parts, int num_layers, int extra_layers = 0);

@@ -156,6 +156,7 @@ Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path, const st
   ENGINE_ASSIGN_OR_RETURN(auto mapping, gguf::map_tensors(part_ptrs, m->config.num_layers, m->config.nextn_layers));
   m->weights = std::move(mapping.registry);
   m->unmapped_tensors = std::move(mapping.unmapped);
+  m->mtp_weights = std::move(mapping.mtp);
   m->weight_bytes = static_cast<int64_t>(tensor_bytes);
   for (const gguf::GgufFile* p : part_ptrs) {
     for (const auto& info : p->tensors()) {

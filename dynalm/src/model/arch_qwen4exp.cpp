@@ -10,7 +10,9 @@
 // merged into one weight.
 //
 // The full-attention layers run the sparse attention indexer (QsaConfig).
-// Not run: the multi-token prediction layer (skipped by the loader).
+// The multi-token prediction layer is kept apart by the loader
+// (LoadedModel::mtp_weights) and runs only as a speculative drafter
+// (Transformer::enable_mtp, MtpDrafter).
 
 #include <algorithm>
 #include <array>

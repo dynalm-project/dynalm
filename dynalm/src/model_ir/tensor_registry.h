@@ -134,6 +134,14 @@ enum class TensorRole : uint8_t {
   kIdxKProj,  // [indexer head_dim, hidden]
   kIdxQNorm,  // [indexer head_dim]
   kIdxKNorm,  // [indexer head_dim]
+  // Multi-token prediction layer (blk.<trunk layers>.nextn.*, qwen4exp): kept
+  // apart from the trunk (LoadedModel::mtp_weights, layer 0).
+  kNextnEhProj,      // [hidden, 2 * hidden]: [enorm(embed) | hnorm(h)_s] -> hidden, per hc stream
+  kNextnEnorm,       // [hidden]
+  kNextnHnorm,       // [hc * hidden]: per-stream RMSNorm gammas of h
+  kNextnHcHeadNorm,  // [hc * hidden]: the MTP output head mixer
+  kNextnHcHeadDown,  // [low_rank, hc * hidden]
+  kNextnHcHeadUp,    // [hc * hidden, low_rank]
 
   kCount,
 };
