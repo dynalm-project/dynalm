@@ -6051,6 +6051,103 @@
    }
   },
   {
+   "name": "mistral-nemo:12b",
+   "family": "mistral-nemo",
+   "tag": "12b",
+   "arch": "llama",
+   "quant": "Q4_K_M",
+   "file": "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+   "url": "https://huggingface.co/bartowski/Mistral-Nemo-Instruct-2407-GGUF/resolve/main/Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+   "size_bytes": 7473000000,
+   "description": "Mistral Nemo Instruct 2407 GGUF",
+   "kind": "dense",
+   "hf_model": "mistralai/Mistral-Nemo-Instruct-2407",
+   "speed": {
+    "machine": "Apple M4 Pro, 24 GB",
+    "llama_cpp": "b11695",
+    "prompt_tokens": 512,
+    "output_tokens": 128,
+    "rounds": 1,
+    "cpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 15.65,
+       "ttft_p50_ms": 3373.2,
+       "itl_p50_ms": 37.61,
+       "itl_p99_ms": 48.05,
+       "e2e_p50_ms": 8197.5
+      },
+      "llama": {
+       "output_tok_s": 10.18,
+       "ttft_p50_ms": 7401.9,
+       "itl_p50_ms": 39.65,
+       "itl_p99_ms": 72.54,
+       "e2e_p50_ms": 12711.9
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 19.92,
+       "ttft_p50_ms": 13117.1,
+       "itl_p50_ms": 88.9,
+       "itl_p99_ms": 104.59,
+       "e2e_p50_ms": 25487.6
+      },
+      "llama": {
+       "output_tok_s": 11.99,
+       "ttft_p50_ms": 29414.4,
+       "itl_p50_ms": 100.54,
+       "itl_p99_ms": 159.44,
+       "e2e_p50_ms": 42676.5
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 8.06,
+      "llama": 12.98
+     }
+    },
+    "gpu": {
+     "1": {
+      "dynalm": {
+       "output_tok_s": 20.0,
+       "ttft_p50_ms": 2237.0,
+       "itl_p50_ms": 32.67,
+       "itl_p99_ms": 35.12,
+       "e2e_p50_ms": 6392.0
+      },
+      "llama": {
+       "output_tok_s": 19.91,
+       "ttft_p50_ms": 2233.1,
+       "itl_p50_ms": 32.69,
+       "itl_p99_ms": 44.79,
+       "e2e_p50_ms": 6389.4
+      }
+     },
+     "4": {
+      "dynalm": {
+       "output_tok_s": 29.2,
+       "ttft_p50_ms": 5257.1,
+       "itl_p50_ms": 60.96,
+       "itl_p99_ms": 1316.84,
+       "e2e_p50_ms": 16826.8
+      },
+      "llama": {
+       "output_tok_s": 30.47,
+       "ttft_p50_ms": 9076.7,
+       "itl_p50_ms": 60.54,
+       "itl_p99_ms": 63.33,
+       "e2e_p50_ms": 16771.1
+      }
+     },
+     "peak_rss_gb": {
+      "dynalm": 9.15,
+      "llama": 10.33
+     }
+    },
+    "sha256": "7c1a10d202d8788dbe5628dc962254d10654c853cae6aaeca0618f05490d4a46"
+   }
+  },
+  {
    "name": "mistral:7b",
    "family": "mistral",
    "tag": "7b",

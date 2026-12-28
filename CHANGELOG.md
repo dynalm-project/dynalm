@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- 23 model names from 10B to 16B (116 → 139 names), for example `dynalm pull qwen2.5-coder:14b`,
+- 24 model names from 10B to 16B (116 → 140 names), for example `dynalm pull qwen2.5-coder:14b`,
   `phi4:14b`, `gemma3:12b` and `llama2:13b`. Each downloads the exact file measured in the 6–16 GB
   CPU sweep ([docs/perf/cpu-model-sweep-2026-12-6-16gb.md](docs/perf/cpu-model-sweep-2026-12-6-16gb.md)):
   at least 1.2× llama.cpp per request with 1 and 4 users on an Apple M4 Pro CPU.

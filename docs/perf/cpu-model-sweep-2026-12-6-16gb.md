@@ -6,15 +6,15 @@ Measured 2026-12-27 and 2026-12-28. Each server start waited for AC power and a 
 
 ## Summary
 
-**23 of 25 models are at least 1.2× faster than llama.cpp per request on the CPU, with 1 user and with 4 users.**
-Medians over the 23 models (above 1× means DynaLM is faster):
+**24 of 25 models are at least 1.2× faster than llama.cpp per request on the CPU, with 1 user and with 4 users.**
+Medians over the 24 models (above 1× means DynaLM is faster):
 
 | Metric | 1 user | 4 users |
 |---|---:|---:|
 | Per request: output tokens/s | **1.53×** | **1.71×** |
 | First token (time to read the prompt) | **2.13× sooner** | |
 | Gap between tokens, median | **1.03×** | **1.09×** |
-| Peak memory | **1.46× less** | |
+| Peak memory | **1.47× less** | |
 
 - Per request, 1 user: 1.24×–1.70×. Per request, 4 users: 1.60×–1.87×.
 - On Metal, DynaLM is about even with llama.cpp with 1 user and 3–12% behind with 4 users (#81, #82).
@@ -45,6 +45,7 @@ Medians over the 23 models (above 1× means DynaLM is faster):
 | januscoder:14b | 13.0 / 8.4 / 8.2 | **1.55×** | **1.70×** | 2.18× | 1.51× |
 | gemma3:12b | 14.3 / 9.2 / – | **1.55×** | **1.79×** | 2.15× | 1.59× |
 | qwen2.5:14b | 12.8 / 8.3 / 8.3 | **1.54×** | **1.75×** | 2.18× | 1.42× |
+| mistral-nemo:12b | 15.7 / 10.2 / – | **1.54×** | **1.66×** | 2.19× | 1.61× |
 | solar:10.7b | 17.0 / 11.1 / – | **1.53×** | **1.77×** | 2.11× | 1.66× |
 | deepseek-coder-v2:16b | 43.3 / 28.3 / 31.3 | **1.53×** | **1.82×** | 1.99× | 1.10× |
 | falcon3:10b | 18.0 / 11.8 / – | **1.52×** | **1.62×** | 2.13× | 1.66× |
@@ -72,6 +73,7 @@ Medians over the 23 models (above 1× means DynaLM is faster):
 | gemma3:12b-base | 18.7 / 18.6 / – | 27.2 / 28.1 / – |
 | januscoder:14b | 16.6 / 16.3 / 16.6 | 23.8 / 24.7 / 24.3 |
 | llama2:13b | – / – / 7.0 | – / – / 7.2 |
+| mistral-nemo:12b | 20.0 / 19.9 / 19.8 | 29.2 / 30.5 / 28.1 |
 | openreasoning-nemotron:14b | 16.2 / 16.5 / 13.7 | 23.2 / 24.9 / 23.2 |
 | phi3:14b | 15.4 / 16.0 / 16.0 | 21.9 / 24.7 / 22.7 |
 | phi3:14b-128k | 15.4 / 16.0 / – | 21.9 / 24.7 / – |
@@ -95,6 +97,5 @@ out when one of its replies stopped before 128 tokens.
 
 ## Not listed
 
-- mistral-nemo:12b: did not load: the file omits `attention.key_length` (fixed in #85, to be measured again).
 - apriel-thinker:15b: llama.cpp b11695 cannot parse its chat template, so there is no comparison.
 - codestral:22b, devstral:24b, magistral:24b and mistral-small:24b: not measured yet.

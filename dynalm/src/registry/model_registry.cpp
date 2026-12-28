@@ -268,6 +268,10 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Mistral-NeMo-Minitron-8B-Instruct-GGUF/resolve/main/"
      "Mistral-NeMo-Minitron-8B-Instruct-Q4_K_M.gguf",
      5145 * kMB, "Mistral NeMo Minitron 8B Instruct"},
+    {"mistral-nemo:12b", "llama", "Q4_K_M",
+     "https://huggingface.co/bartowski/Mistral-Nemo-Instruct-2407-GGUF/resolve/main/"
+     "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+     7473 * kMB, "Mistral Nemo Instruct 2407 GGUF"},
     {"mistral:7b", "mistral", "Q4_K_M",
      "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/"
      "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",

@@ -127,7 +127,7 @@ virtuoso-lite:10b	bartowski/Virtuoso-Lite-GGUF	Q4_K_M	6.3	llama	dense	arcee-ai/V
 solar:10.7b	QuantFactory/SOLAR-10.7B-Instruct-v1.0-GGUF	Q4_K_M	6.5	llama	dense	upstage/SOLAR-10.7B-Instruct-v1.0	smoke test
 gemma3:12b	ggml-org/gemma-3-12b-it-GGUF	Q4_K_M	7.3	gemma3	dense	google/gemma-3-12b-it	smoke test
 gemma3:12b-base	mradermacher/gemma-3-12b-pt-GGUF	Q4_K_M	7.3	gemma3	dense	google/gemma-3-12b-pt	smoke test
-mistral-nemo:12b	unsloth/Mistral-Nemo-Instruct-2407-GGUF	Q4_K_M	7.5	mistral	dense	mistralai/Mistral-Nemo-Instruct-2407	smoke test
+mistral-nemo:12b	bartowski/Mistral-Nemo-Instruct-2407-GGUF	Q4_K_M	7.5	mistral	dense	mistralai/Mistral-Nemo-Instruct-2407	smoke test
 codellama:13b	mradermacher/CodeLlama-13b-Instruct-hf-GGUF	Q4_K_M	7.9	llama	dense	meta-llama/CodeLlama-13b-Instruct-hf	smoke test
 llama2:13b	QuantFactory/Llama-2-13b-chat-hf-GGUF	Q4_K_M	7.9	llama	dense	meta-llama/Llama-2-13b-chat-hf	smoke test
 wizardlm:13b	mradermacher/WizardLM-13B-V1.2-i1-GGUF	Q4_K_M	7.9	llama	dense	WizardLMTeam/WizardLM-13B-V1.2	smoke test
