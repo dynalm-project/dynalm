@@ -1144,6 +1144,37 @@ void test_fused_qkv(const std::filesystem::path& dir, DeviceKind dev) {
   }
 }
 
+// A head size other than hidden / heads (Mistral-Nemo: 5120 wide, 32 heads of
+// 128). Early conversions omit attention.key_length and write
+// rope.dimension_count = hidden / heads; the loader then takes the head size
+// from attn_q and caps RoPE at one head, giving the same text as a file with
+// the keys.
+void test_head_dim_without_key_length(const std::filesystem::path& dir) {
+  test::TinyModelSpec spec;
+  spec.head_dim = 16;  // hidden 128 / 4 heads would be 32
+  const std::string with_keys = (dir / "tiny-headdim-keys.gguf").string();
+  CHECK(test::write_file(with_keys, test::tiny_model_gguf(spec)));
+  spec.key_length = 0;
+  const std::string without = (dir / "tiny-headdim-nokeys.gguf").string();
+  CHECK(test::write_file(without, test::tiny_model_gguf(spec)));
+  auto open = [&](const std::string& path) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    auto e = Engine::create(o);
+    if (!e.ok()) std::fprintf(stderr, "head_dim %s: %s\n", path.c_str(), e.status().to_string().c_str());
+    CHECK(e.ok());
+    return std::move(*e);
+  };
+  auto a = open(with_keys), b = open(without);
+  for (const char* p : {"alpha beta", "the quick brown fox jumps over"}) {
+    const Out x = gen(*a, p, 16), y = gen(*b, p, 16);
+    CHECK(y.finish == StreamFinish::kLength && x.text == y.text);
+  }
+}
+
 // DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
 // experts; V3: sigmoid routing with a selection bias): the tiny model runs on
 // the CPU, the legacy attn_kv_b layout gives the same text as attn_k_b /
@@ -2363,6 +2394,8 @@ int main() {
     std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
+    test_head_dim_without_key_length(dir);
+    std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
     if (ggml_cpu_usable()) {
       test_fused_qkv(dir, DeviceKind::kGgmlCpu);

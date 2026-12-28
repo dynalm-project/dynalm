@@ -16,6 +16,10 @@
 - Qwen3-MoE models (`qwen3moe`, for example Qwen3-30B-A3B) now run on Metal instead of falling
   back to the CPU. Checked with bench_gpu_accuracy on Qwen3-30B-A3B Q3_K_M: mean KL 0.0018 nats,
   top-1 agreement 99.47% with the CPU reference, greedy output identical for 64 tokens on 4 prompts.
+- GGUF files that omit `attention.key_length` although the head size is not
+  hidden / heads (early Mistral-Nemo-Instruct-2407 conversions: 5120 wide, 32 heads of 128) now
+  load: the head size comes from `blk.0.attn_q`, and `rope.dimension_count` is capped at the head
+  size. They failed with "weight attn_q (layer 0) has shape [4096, 5120], expected [5120, 5120]".
 
 ## [0.7.1] - 2026-12-23
 
