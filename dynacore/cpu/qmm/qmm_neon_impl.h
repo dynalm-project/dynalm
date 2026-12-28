@@ -21,6 +21,7 @@ namespace dynacore::qmm::QMM_NS {
 namespace {
 
 using quant::BlockQ4_0;
+using quant::BlockMXFP4;
 using quant::BlockQ4_K;
 using quant::BlockQ5_0;
 using quant::BlockQ5_1;
@@ -163,6 +164,17 @@ inline void unpack(const void* row, int64_t sub0, int nsub, Group& g) {
       detail::set32(g, j, fp16_to_fp32(b[j].d));
       g.mn[j] = 0;
     }
+  } else if constexpr (T == DType::kMXFP4) {
+    const BlockMXFP4* b = static_cast<const BlockMXFP4*>(row) + sub0;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    const int8x16_t lut = vld1q_s8(quant::kMXFP4Values);
+    for (int j = 0; j < nsub; ++j) {
+      const uint8x16_t q = vld1q_u8(b[j].qs);
+      vst1q_s8(g.q + 32 * j, vqtbl1q_s8(lut, vandq_u8(q, m4)));
+      vst1q_s8(g.q + 32 * j + 16, vqtbl1q_s8(lut, vshrq_n_u8(q, 4)));
+      detail::set32(g, j, quant::e8m0_to_fp32_half(b[j].e));
+      g.mn[j] = 0;
+    }
   } else if constexpr (T == DType::kQ5_0 || T == DType::kQ5_1) {
     using B = std::conditional_t<T == DType::kQ5_0, BlockQ5_0, BlockQ5_1>;
     const B* b = static_cast<const B*>(row) + sub0;
@@ -303,6 +315,19 @@ QMM_INLINE void unpack_v(const void* row, int64_t sub0, GroupV& g) {
       const uint8x16_t q = vld1q_u8(b[j].qs);
       g.q[2 * j] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m4)), k8);
       g.q[2 * j + 1] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), k8);
+    }
+  } else if constexpr (T == DType::kMXFP4) {
+    const BlockMXFP4* b = static_cast<const BlockMXFP4*>(row) + sub0;
+    float s[8];
+    for (int j = 0; j < 8; ++j) s[j] = quant::e8m0_to_fp32_half(b[j].e);
+    g.s[0] = vld1q_f32(s);
+    g.s[1] = vld1q_f32(s + 4);
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    const int8x16_t lut = vld1q_s8(quant::kMXFP4Values);
+    for (int j = 0; j < 8; ++j) {
+      const uint8x16_t q = vld1q_u8(b[j].qs);
+      g.q[2 * j] = vqtbl1q_s8(lut, vandq_u8(q, m4));
+      g.q[2 * j + 1] = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
     }
   } else if constexpr (T == DType::kQ5_0 || T == DType::kQ5_1) {
     using B = std::conditional_t<T == DType::kQ5_0, BlockQ5_0, BlockQ5_1>;

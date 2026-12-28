@@ -148,6 +148,25 @@ struct Fmt<DType::kIQ4_NL> {
   }
 };
 
+// MXFP4: the doubled E2M1 levels as codes, the halved E8M0 scale as s32
+// (an exact power of two), so s32 * q is dequantize_mxfp4 bit for bit.
+template <>
+struct Fmt<DType::kMXFP4> {
+  static constexpr int kSuper = 32;
+  static constexpr bool kHalf = false, kMin = false;
+  using Block = quant::BlockMXFP4;
+  static void unpack(const Block* b, int nsub, Group& g) {
+    for (int j = 0; j < nsub; ++j) {
+      for (int l = 0; l < 16; ++l) {
+        g.q[32 * j + l] = quant::kMXFP4Values[b[j].qs[l] & 0x0F];
+        g.q[32 * j + l + 16] = quant::kMXFP4Values[b[j].qs[l] >> 4];
+      }
+      detail::set32(g, j, quant::e8m0_to_fp32_half(b[j].e));
+      g.mn[j] = 0;
+    }
+  }
+};
+
 // K-quants and IQ4_XS: one storage block = one full group (nsub == 8).
 template <>
 struct Fmt<DType::kQ4_K> {
@@ -399,6 +418,7 @@ inline bool dispatch_format(DType t, Fn&& f) {
     case DType::kQ5_0: f(std::integral_constant<DType, DType::kQ5_0>{}); return true;
     case DType::kQ5_1: f(std::integral_constant<DType, DType::kQ5_1>{}); return true;
     case DType::kIQ4_NL: f(std::integral_constant<DType, DType::kIQ4_NL>{}); return true;
+    case DType::kMXFP4: f(std::integral_constant<DType, DType::kMXFP4>{}); return true;
     case DType::kQ3_K: f(std::integral_constant<DType, DType::kQ3_K>{}); return true;
     case DType::kQ4_K: f(std::integral_constant<DType, DType::kQ4_K>{}); return true;
     case DType::kQ5_K: f(std::integral_constant<DType, DType::kQ5_K>{}); return true;

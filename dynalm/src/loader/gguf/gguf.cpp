@@ -64,7 +64,7 @@ const GgmlType* ggml_type(uint32_t id) {
     set(30, "bf16", 1, 2, DType::kBF16);
     set(34, "tq1_0", 256, 54, std::nullopt);
     set(35, "tq2_0", 256, 66, std::nullopt);
-    set(39, "mxfp4", 32, 17, std::nullopt);
+    set(39, "mxfp4", 32, 17, DType::kMXFP4);
     return t;
   }();
   if (id >= kTypes.size() || kTypes[id].block_elems == 0) return nullptr;

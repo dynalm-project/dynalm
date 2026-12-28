@@ -9,6 +9,7 @@
 // NumPy implementations (dynacore/tests/data/quant, tools/make_quant_fixtures.py).
 
 #include <cstdint>
+#include <cstring>
 
 namespace dynacore::quant {
 
@@ -33,6 +34,7 @@ struct BlockIQ4_XS { uint16_t d; uint16_t scales_h; uint8_t scales_l[kQK_K / 64]
 struct BlockIQ2_XXS { uint16_t d; uint16_t qs[kQK_K / 8]; };
 struct BlockIQ3_S { uint16_t d; uint8_t qs[kQK_K / 4]; uint8_t qh[kQK_K / 32]; uint8_t signs[kQK_K / 8]; uint8_t scales[kQK_K / 64]; };
 struct BlockIQ1_S { uint16_t d; uint8_t qs[kQK_K / 8]; uint16_t qh[kQK_K / 32]; };
+struct BlockMXFP4 { uint8_t e; uint8_t qs[kQK / 2]; };  // e: E8M0 scale
 #pragma pack(pop)
 
 static_assert(sizeof(BlockQ4_0) == 18 && sizeof(BlockQ4_1) == 20 && sizeof(BlockQ5_0) == 22 &&
@@ -41,6 +43,7 @@ static_assert(sizeof(BlockQ2_K) == 84 && sizeof(BlockQ3_K) == 110 && sizeof(Bloc
               sizeof(BlockQ5_K) == 176 && sizeof(BlockQ6_K) == 210 && sizeof(BlockQ8_K) == 292);
 static_assert(sizeof(BlockIQ4_NL) == 18 && sizeof(BlockIQ4_XS) == 136);
 static_assert(sizeof(BlockIQ2_XXS) == 66 && sizeof(BlockIQ3_S) == 110 && sizeof(BlockIQ1_S) == 50);
+static_assert(sizeof(BlockMXFP4) == 17);
 
 // Dequantize `nb` consecutive blocks into `y` (nb * block_elems floats).
 void dequantize_q4_0(const BlockQ4_0* x, float* y, int64_t nb);
@@ -65,6 +68,24 @@ void dequantize_iq4_xs(const BlockIQ4_XS* x, float* y, int64_t nb);
 void dequantize_iq2_xxs(const BlockIQ2_XXS* x, float* y, int64_t nb);
 void dequantize_iq3_s(const BlockIQ3_S* x, float* y, int64_t nb);
 void dequantize_iq1_s(const BlockIQ1_S* x, float* y, int64_t nb);
+
+// MXFP4, as ggml's dequantize_row_mxfp4: the 16 E2M1 values doubled to
+// integers (GGML kvalues_mxfp4), and the E8M0 scale halved to compensate
+// (GGML_E8M0_TO_FP32_HALF), so y = kMXFP4Values[code] * e8m0_to_fp32_half(e).
+inline constexpr int8_t kMXFP4Values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+// 2^(e - 128) as an fp32 bit pattern (subnormal for e < 2), exactly as ggml.
+inline float e8m0_to_fp32_half(uint8_t e) {
+  const uint32_t bits = e < 2 ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1) << 23);
+  float f;
+  std::memcpy(&f, &bits, sizeof f);
+  return f;
+}
+void dequantize_mxfp4(const BlockMXFP4* x, float* y, int64_t nb);
+// Dot of nb MXFP4 blocks with nb Q8_0 blocks, as ggml-cpu's
+// ggml_vec_dot_mxfp4_q8_0 computes it (same integer sums, same float
+// expressions and order: the NEON pairwise form on Arm, the scalar form
+// elsewhere), so the result matches ggml bit for bit on Arm.
+float vec_dot_mxfp4_q8_0(const BlockMXFP4* x, const BlockQ8_0* y, int64_t nb);
 
 // 6-bit scale/min unpacking shared by Q4_K and Q5_K (8 sub-blocks).
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
