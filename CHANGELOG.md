@@ -31,8 +31,10 @@
 - Multi-token prediction (MTP) drafting for `qwen4exp`: the model's own MTP layer (`nextn`
   tensors) drafts tokens for single-stream speculative decoding (`MtpDrafter`, `bench_speculative
   MODEL mtp`). The MTP logits match a NumPy port of llama.cpp's MTP graph on a tiny model.
-  Speculative decoding on DeltaNet models now rolls the recurrent state back after rejected drafts,
-  so greedy output is the same with and without drafting. Not in `dynalm serve` / `run` yet.
+  Speculative decoding on DeltaNet models now rolls the recurrent state back after rejected drafts
+  (on the tiny models the greedy text is the same with and without drafting). On Qwen4-35B-A3B
+  (CPU, experts from disk) 83–86% of single drafts are accepted, but there is no speed-up yet: a
+  2-row verification pass costs about as much as the tokens it saves. Not in `dynalm serve` / `run`.
 - `qwen35` and `qwen4` pre-tokenizers (llama.cpp's QWEN35 split; `qwen4` with ignore_merges).
   Token ids equal llama-tokenize (b13741) on a 152 KB mixed-script text with the Qwen4 vocabulary.
 - IQ3_XXS weights on the CPU (bit-exact with ggml's dequantization).

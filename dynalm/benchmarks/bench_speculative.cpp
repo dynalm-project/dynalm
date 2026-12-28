@@ -18,6 +18,8 @@
 // arithmetic of multi-row verification); BENCH_INT8_ROWS=N sets the int8
 // activation rows (default: the engine's).
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -134,10 +136,59 @@ int main(int argc, char** argv) {
     Generator plain(*target.tf, *target.kv, *target.m->tokenizer);
     std::vector<TokenId> ref;
     (void)plain.generate(prompt, o, [&](TokenId t) { ref.push_back(t); return true; });  // warm-up
+    const std::vector<TokenId> warm = ref;
     ref.clear();
     GenerationStats gs;
     (void)plain.generate(prompt, o, [&](TokenId t) { ref.push_back(t); return true; }, &gs);
     const double base = gs.decode_tok_per_s();
+    if (std::getenv("BENCH_CONSIST") != nullptr) {
+      size_t w = 0;
+      while (w < warm.size() && w < ref.size() && warm[w] == ref[w]) ++w;
+      std::printf("  consist %s: two plain runs agree for %zu of %zu tokens\n", name, w, ref.size());
+      // Plain decoding against one prefill pass of the same tokens: the
+      // token decoding chose at i, and the prefill's choice there.
+      for (size_t i = 8; i < ref.size(); i += 8) {
+        std::vector<TokenId> ctx(prompt);
+        ctx.insert(ctx.end(), ref.begin(), ref.begin() + static_cast<std::ptrdiff_t>(i));
+        KvBlockTable kt(*target.kv);
+        std::vector<float> lg(static_cast<size_t>(target.m->config.vocab_size));
+        bool ok = kt.reserve(static_cast<int64_t>(ctx.size())).ok();
+        for (size_t b = 0; ok && b < ctx.size(); b += 64) {
+          const size_t n = std::min<size_t>(64, ctx.size() - b);
+          const SeqBatch sb{std::span(ctx).subspan(b, n), static_cast<int32_t>(b), kt.block_table(), b + n == ctx.size(), 1};
+          ok = target.tf->forward_batch({&sb, 1}, *target.kv, std::span(lg).first(b + n == ctx.size() ? lg.size() : 0)).ok();
+        }
+        const auto am = static_cast<TokenId>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        if (am != ref[i]) {
+          // The same context as prefill of all but the last token, then a 1-row step.
+          KvBlockTable k2(*target.kv);
+          std::vector<float> l1(lg.size());
+          bool ok2 = k2.reserve(static_cast<int64_t>(ctx.size())).ok();
+          const size_t n0 = ctx.size() - 1;
+          for (size_t b = 0; ok2 && b < n0; b += 64) {
+            const size_t n = std::min<size_t>(64, n0 - b);
+            const SeqBatch sb{std::span(ctx).subspan(b, n), static_cast<int32_t>(b), k2.block_table(), false, 1};
+            ok2 = target.tf->forward_batch({&sb, 1}, *target.kv, {}).ok();
+          }
+          const SeqBatch s1{std::span(ctx).subspan(n0, 1), static_cast<int32_t>(n0), k2.block_table(), true, 1};
+          ok2 = ok2 && target.tf->forward_batch({&s1, 1}, *target.kv, l1).ok();
+          size_t nd = 0;
+          float md = 0;
+          std::string first;
+          for (size_t j = 0; j < l1.size(); ++j) {
+            const float d = std::fabs(l1[j] - lg[j]);
+            if (d > 1e-4f) {
+              if (nd < 6) first += " " + std::to_string(j) + ":" + std::to_string(l1[j]) + "/" + std::to_string(lg[j]);
+              ++nd;
+            }
+            md = std::max(md, d);
+          }
+          std::printf("    1-row vs prefill logits: %zu of %zu differ (max %.4f):%s\n", nd, l1.size(), md, first.c_str());
+        }
+        std::printf("  consist %s pos %zu: decode %d (%.3f) prefill %d (%.3f)%s\n", name, ctx.size(), ref[i],
+                    lg[static_cast<size_t>(ref[i])], am, lg[static_cast<size_t>(am)], am == ref[i] ? "" : "  DIFFER");
+      }
+    }
     std::printf("%-6s %-8s %9.1f %9s %11s %10s %7s\n", name, "none", base, "1.00x", "-", "1.00", "-");
 
     auto run = [&](Drafter& d) {
