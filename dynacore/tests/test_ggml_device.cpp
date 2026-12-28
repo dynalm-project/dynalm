@@ -1040,6 +1040,8 @@ int main() {
     CHECK(e.gpu->segment_executor() != nullptr);
     CHECK(!e.gpu->host_accessible());
     std::printf("device %s, ggml %s\n", std::string(e.gpu->name()).c_str(), ggml_revision().c_str());
+    // The same random data on every device, whatever the earlier devices' tests drew.
+    g_rng.seed(1234);
     test_matmul(e);
     test_norms_elementwise(e);
     test_rope(e);
