@@ -83,6 +83,9 @@ struct EngineOptions {
   // directory with config.json and model.safetensors trained for this
   // model. Drafts up to scheduler.spec_k tokens (4 when 0). CPU only.
   std::string eagle_path;
+  // qwen4exp: the PLE (engram) table file (--engram); empty = the model's own,
+  // or the one engram file beside it.
+  std::string engram_path;
   DType kv_dtype = DType::kF16;
   // Max tokens per forward pass; 0 = the device default: max(256, both step
   // budgets + 1, the solo-prefill chunk) (256 on the CPU with default budgets).
@@ -193,6 +196,9 @@ struct GenerateParams {
   // Structured output (response_format): generate JSON matching this grammar.
   // Implies stop_at_eog, so generation ends with the document.
   std::shared_ptr<const JsonGrammar> json;
+  // Text the prompt already opened for the reply (Qwen4's "<think>", see
+  // reply_opening); sent in front of the first generated text. generate_chat sets it.
+  std::string reply_prefix;
 };
 
 enum class StreamFinish : uint8_t { kNone, kStop, kLength, kCancelled, kError };

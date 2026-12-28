@@ -170,7 +170,7 @@ std::vector<std::byte> make_weight(DType t, int64_t n, int64_t k) {
         put(0, uni(1e-3f, 4e-3f));  // d
       } else if (t == DType::kIQ4_XS) {
         put(0, uni(1e-4f, 3e-4f));  // d (times a 6-bit sub-block scale - 32)
-      } else if (t == DType::kIQ2_XXS || t == DType::kIQ3_S || t == DType::kIQ1_S) {
+      } else if (t == DType::kIQ2_XXS || t == DType::kIQ3_S || t == DType::kIQ1_S || t == DType::kIQ3_XXS) {
         put(0, uni(1e-4f, 3e-4f));  // d (times a sub-block scale and a grid value)
       } else if (t == DType::kMXFP4) {
         out[off] = static_cast<std::byte>(116 + g_rng() % 4);  // E8M0 scale 2^-12 .. 2^-9 (times <= 12)
@@ -182,9 +182,9 @@ std::vector<std::byte> make_weight(DType t, int64_t n, int64_t k) {
 
 void test_matmul(Env& e) {
   const int64_t k = 512, n = 96;
-  // IQ4_NL / IQ4_XS / IQ2_XXS / IQ3_S / IQ1_S / MXFP4: DynaCore's dequantization against ggml's own kernels.
+  // IQ4_NL / IQ4_XS / IQ2_XXS / IQ3_S / IQ1_S / IQ3_XXS / MXFP4: DynaCore's dequantization against ggml's own kernels.
   for (DType t : {DType::kF32, DType::kF16, DType::kQ8_0, DType::kQ4_K, DType::kQ6_K, DType::kIQ4_NL, DType::kIQ4_XS,
-                  DType::kIQ2_XXS, DType::kIQ3_S, DType::kIQ1_S, DType::kMXFP4}) {
+                  DType::kIQ2_XXS, DType::kIQ3_S, DType::kIQ1_S, DType::kIQ3_XXS, DType::kMXFP4}) {
     auto [wc, wg] = e.weight(t, make_weight(t, n, k), n, k);
     auto bias = randv(static_cast<size_t>(n));
     std::vector<std::byte> bb(bias.size() * 4);
@@ -322,7 +322,7 @@ void test_embedding_gather(Env& e) {
   // reference code, so the rows must match DynaCore's bit for bit.
   if (std::string_view(e.gpu->name()).find("CPU") != std::string_view::npos ||
       std::string_view(e.gpu->name()).find("cpu") != std::string_view::npos) {
-    for (DType t : {DType::kIQ2_XXS, DType::kIQ3_S, DType::kIQ1_S, DType::kMXFP4}) {
+    for (DType t : {DType::kIQ2_XXS, DType::kIQ3_S, DType::kIQ1_S, DType::kIQ3_XXS, DType::kMXFP4}) {
       auto [tc, tg] = e.weight(t, make_weight(t, vocab, 512), vocab, 512);
       std::vector<int32_t> ids = {3, 0, 49, 3, 17};
       auto [yc, yg] = e.act(static_cast<int64_t>(ids.size()), 512);
@@ -338,7 +338,7 @@ void test_embedding_gather(Env& e) {
   e.cpu.gather_rows(sc, rows, dc);
   e.rec->gather_rows(sg, rows, dg);
   expect_close("gather_rows", host_rows(dc), e.download(dg), 0);
-  std::printf("  embedding (f16 q8_0 q6_K tables; iq2_xxs iq3_s iq1_s mxfp4 on ggml-cpu), gather_rows\n");
+  std::printf("  embedding (f16 q8_0 q6_K tables; iq2_xxs iq3_s iq1_s iq3_xxs mxfp4 on ggml-cpu), gather_rows\n");
 }
 
 // Paged KV: three sequences with scattered physical blocks; a prefill-like

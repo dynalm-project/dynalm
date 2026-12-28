@@ -25,6 +25,7 @@ add_library(dynalm_runtime STATIC
   model/arch_qwen.cpp
   model/arch_deepseek.cpp
   model/arch_qwen3next.cpp
+  model/arch_qwen4exp.cpp
   model/architecture.cpp
   model/transformer.cpp
   model/expert_cache.cpp
@@ -42,6 +43,7 @@ add_library(dynalm_runtime STATIC
   prefix_cache/hash_prefix_cache.cpp
   prefix_cache/radix_prefix_cache.cpp
   prefix_cache/disk_prefix_cache.cpp
+  registry/hf_quants.cpp
   registry/model_registry.cpp
   runtime/device_select.cpp
   runtime/autotune.cpp

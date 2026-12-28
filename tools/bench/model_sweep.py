@@ -6,6 +6,7 @@
       [--list tools/bench/models-200.tsv] [--names a,b] [--kind dense|moe] [--limit N]
       [--engines dynalm,llama,ollama] [--devices gpu,cpu] [--rounds 1] [--speed-max-gb 16]
       [--chunks 4] [--no-speed] [--no-parity] [--keep] [--dry-run]
+      [--quality [--quality-base-list tools/bench/models-200.tsv] [--quality-max-drop 0.10]]
 
   LLAMA_BIN     directory with llama-server and llama-perplexity (a release, e.g. b11695)
   LLAMA_COMMIT  its version, for the manifests (default: the directory name)
@@ -43,6 +44,13 @@ largest model (plus Ollama's copy of it):
                (llama-perplexity) on the same token ids, --chunks chunks of 512 tokens of
                wikitext-2, on Metal and the CPU: top-1 agreement, mean KL, both perplexities.
                This is agreement with llama.cpp, not task quality.
+  6b. quality  (--quality; for lists of other quantizations such as tools/bench/quants-top20.tsv)
+               tools/bench/quality_check.py: 40 short tasks with checkable answers, on this file and
+               on the Q4_K_M file of the same model (the short name without its -<quant> suffix, from
+               --quality-base-list), each in `dynalm serve --cpu`, greedy. PASS when the score drops
+               by at most --quality-max-drop (default 0.10 = 4 of 40 tasks). The Q4_K_M result is
+               kept in DIR/quality-base/ and shared by the quantizations of one model. Catches files
+               whose weights are bad, which parity cannot see (llama.cpp runs the same weights).
   7. clean     the GGUF (when this run downloaded it), Ollama's copy and the binary copies.
 
 Output: DIR/results.jsonl (one JSON object per model, appended as each finishes, so a run can be
@@ -71,6 +79,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import quality_check  # noqa: E402
 import report  # noqa: E402
 
 PROMPT = "Write one sentence about the ocean."
@@ -203,6 +212,53 @@ class Sweep:
         self.models_dir = Path(os.environ.get("MODELS_DIR") or self.out / "models")
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.text = Path(a.text)
+
+    # 6b. quality: this file against the Q4_K_M file of the same model
+    def quality(self, path: Path, d: Path, tag: str, R: dict, row: dict) -> None:
+        base_name = base_short_name(row["short_name"])
+        base_rows = {r["short_name"]: r for r in load_list(Path(self.a.quality_base_list))}
+        base = base_rows.get(base_name)
+        if base is None or base_name == row["short_name"]:
+            R["notes"].append(f"quality: no Q4_K_M row '{base_name}' in {Path(self.a.quality_base_list).name}")
+            say(tag, R["notes"][-1])
+            return
+        nt = quality_check.no_think_for(row.get("arch", ""), self.a.quality_no_think)
+        qdir = self.out / "quality-base"
+        qdir.mkdir(parents=True, exist_ok=True)
+        cache = qdir / (base_name.replace(":", "_").replace("/", "_") + ".json")
+        b = json.loads(cache.read_text()) if cache.exists() else None
+        if b is None or b.get("settings", {}).get("max_tokens") != self.a.quality_max_tokens or \
+                b.get("settings", {}).get("no_think") != nt or b.get("total") != len(quality_check.TASKS):
+            f, _, note = resolve(base["gguf_repo"], base["quant"], self.token)
+            if not f:
+                R["notes"].append(f"quality: Q4_K_M file of {base_name} not found ({note})")
+                return
+            local = self.models_dir / Path(f).name
+            fetched = not local.exists()
+            if fetched:
+                say(tag, f"quality: downloading the Q4_K_M file of {base_name}")
+                code = run([self.dynalm, "pull", f"{base['gguf_repo']}/{f}", "-o", str(self.models_dir)],
+                           d / "quality-base-pull.log", self.a.pull_timeout, tag)
+                if code != 0 or not local.exists():
+                    R["notes"].append(f"quality: pull of {base_name} failed (exit {code})")
+                    return
+            try:
+                say(tag, f"quality: {len(quality_check.TASKS)} tasks on {base_name} ({base['quant']})")
+                b = quality_check.run_tasks(self.dynalm, str(local), d / "quality-base.server.log",
+                                            self.a.quality_max_tokens, nt)
+                b.update(short_name=base_name, file=f, sha256=sha256(local))
+                cache.write_text(json.dumps(b, indent=1))
+            finally:
+                if fetched and not self.a.keep:
+                    local.unlink(missing_ok=True)
+        say(tag, f"quality: {len(quality_check.TASKS)} tasks on {row['short_name']} ({row['quant']})")
+        q = quality_check.run_tasks(self.dynalm, str(path), d / "quality.server.log", self.a.quality_max_tokens, nt)
+        (d / "quality.json").write_text(json.dumps(q, indent=1))
+        c = quality_check.compare(q, b, self.a.quality_max_drop)
+        c["base_name"] = base_name
+        R["quality"] = c
+        say(tag, f"quality: {c['passed']}/{c['total']} vs {base_name} {c['base_passed']}/{c['total']}: {c['verdict']}"
+                 f" (lost {', '.join(c['lost']) or '-'}; gained {', '.join(c['gained']) or '-'})")
 
     # 4. smoke
     def smoke(self, path: Path, d: Path, tag: str, R: dict) -> None:
@@ -418,7 +474,12 @@ class Sweep:
                 R["notes"].append("parity: skipped (above --speed-max-gb)")
             else:
                 self.parity(local, d, tag, R)
+            # 6b. quality
+            if self.a.quality:
+                self.quality(local, d, tag, R, row)
             R["status"] = "pass"
+            if R.get("quality", {}).get("verdict") == "FAIL":
+                R["status"] = "quality failed"
         finally:
             # 7. clean
             if downloaded and not self.a.keep:
@@ -455,13 +516,16 @@ def summarize(out: Path, results: list[dict], a: argparse.Namespace, header: lis
                     (f"{dev}_c4_p512_{eng}", "output_tok_s", f"{dev}_4user_tok_s_{eng}"),
                     (None, f"{dev}_peak_rss_gb_{eng}", f"{dev}_peak_rss_gb_{eng}")]
     pcols = [f"parity_{p}_{k}" for p in ("metal", "cpu") for k in ("top1", "kl_mean", "verdict")]
+    qcols = ["quality_score", "quality_base_score", "quality_verdict"]
     with open(out / "results.tsv", "w") as f:
-        f.write("\t".join(cols + [c[2] for c in spk] + pcols + ["seconds", "notes"]) + "\n")
+        f.write("\t".join(cols + [c[2] for c in spk] + pcols + qcols + ["seconds", "notes"]) + "\n")
         for R in results:
             S, P = R.get("speed", {}), R.get("parity", {})
             v = [R.get(c, "") for c in cols]
             v += [S.get(k, {}).get(m) if k else S.get(m) for k, m, _ in spk]
             v += [P.get(p, {}).get(k, "") for p in ("metal", "cpu") for k in ("top1", "kl_mean", "verdict")]
+            Q = R.get("quality", {})
+            v += [Q.get("score", ""), Q.get("base_score", ""), Q.get("verdict", "")]
             v += [R.get("seconds", ""), "; ".join(R.get("notes", []))]
             f.write("\t".join("" if x is None else str(x) for x in v) + "\n")
 
@@ -498,7 +562,23 @@ def summarize(out: Path, results: list[dict], a: argparse.Namespace, header: lis
                      f"{'; '.join(R.get('notes', []))[:160]} |")
         L.append("")
     L += ["D = DynaLM, L = llama.cpp (llama-server), O = Ollama; – = not measured (see Notes).", ""]
+    if any("quality" in R for R in results):
+        L += ["## Quality against Q4_K_M", "",
+              f"{len(quality_check.TASKS)} tasks (tools/bench/quality_check.py), `dynalm serve --cpu`, greedy. "
+              f"PASS: the score drops by at most {a.quality_max_drop:.2f}.", "",
+              "| Name | Score | Q4_K_M name | Q4_K_M score | Verdict | Lost | Gained |", "|---|---|---|---|---|---|---|"]
+        for R in results:
+            Q = R.get("quality")
+            if Q:
+                L.append(f"| {R['short_name']} | {Q['passed']}/{Q['total']} | {Q['base_name']} | {Q['base_passed']}/{Q['total']} "
+                         f"| {Q['verdict']} | {', '.join(Q['lost']) or '–'} | {', '.join(Q['gained']) or '–'} |")
+        L.append("")
     (out / "summary.md").write_text("\n".join(L) + "\n")
+
+
+def base_short_name(name: str) -> str:
+    """The Q4_K_M name of another quantization's name: qwen3:8b-q3_k_m -> qwen3:8b."""
+    return re.sub(r"-(?:ud-)?(?:i?q\d[a-z0-9_]*|tq\d_0|bf16|f16|f32|mxfp4(?:_moe)?)$", "", name, flags=re.I)
 
 
 def load_list(p: Path) -> list[dict]:
@@ -532,6 +612,12 @@ def main() -> int:
     ap.add_argument("--pull-timeout", type=int, default=7200)
     ap.add_argument("--speed-timeout", type=int, default=14400)
     ap.add_argument("--parity-timeout", type=int, default=3600)
+    ap.add_argument("--quality", action="store_true", help="step 6b: task score against the Q4_K_M file")
+    ap.add_argument("--quality-base-list", default=str(HERE / "models-200.tsv"), help="where the Q4_K_M names are")
+    ap.add_argument("--quality-max-drop", type=float, default=0.10, help="largest allowed score drop (fraction)")
+    ap.add_argument("--quality-max-tokens", type=int, default=384)
+    ap.add_argument("--quality-no-think", choices=["auto", "on", "off"], default="auto",
+                    help="add /no_think to the prompts (auto: Qwen3 models)")
     ap.add_argument("--dynalm", default=os.environ.get("DYNALM") or shutil.which("dynalm") or "")
     a = ap.parse_args()
 

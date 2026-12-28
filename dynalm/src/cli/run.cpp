@@ -11,7 +11,9 @@
 
 #include "dynacore/device/device_registry.h"
 #include "cli/chat.h"
+#include "runtime/reasoning.h"
 #include "cli/commands.h"
+#include "registry/hf_quants.h"
 #include "cli/size_arg.h"
 #include "config/config.h"
 #include "dynacore/base/timer.h"
@@ -36,6 +38,8 @@ void usage() {
                "usage: dynalm run <model> -p <prompt> [options]   one answer, then exit\n"
                "       dynalm run <model> [options]               interactive chat (same as dynalm chat)\n"
                "  -p, --prompt TEXT     prompt text\n"
+               "  --quant Q             another quantization of a model name from its Hugging Face repository\n"
+               "                        (e.g. --quant q8_0; same as the name qwen3:8b-q8_0); not benchmarked\n"
                "  -n, --max-tokens N    tokens to generate (default: until the model stops or the context\n"
                "                        is full; chat: 2048 per reply)\n"
                "  --chat                wrap the prompt in the model's chat template (default)\n"
@@ -53,6 +57,8 @@ void usage() {
                "                        --prompt-cache-size SIZE caps the files (oldest deleted first)\n"
                "  --spec-eagle DIR      speculative decoding with an EAGLE-3 head for this model (config.json +\n"
                "                        model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
+               "  --engram FILE         qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
+               "                        the one *engram* file beside the model)\n"
                "  --int8-decode N       --mode exact on the CPU: int8 activations for matmuls of <= N rows (default 4, 64 on ARM; 0 = off)\n"
                "  --gpu                 use the GPU (the default when it can run the model)\n"
                "  --cpu                 use the CPU\n"
@@ -97,6 +103,31 @@ struct SpecModel {
   std::unique_ptr<Transformer> tf;
 };
 
+// Prints a reply as it streams (or at the end without streaming). Chat
+// replies show the thinking of reasoning models in its own block (ThinkDisplay).
+class ReplyPrinter {
+ public:
+  ReplyPrinter(bool chat, bool stream) : chat_(chat), stream_(stream) {}
+  void feed(std::string_view text) { put(chat_ ? think_.feed(text) : std::string(text)); }
+  void finish() {
+    if (chat_) put(think_.finish());
+    std::printf(stream_ ? "\n" : "%s\n", text_.c_str());
+  }
+
+ private:
+  void put(const std::string& s) {
+    if (!stream_) {
+      text_ += s;
+    } else if (!s.empty()) {
+      std::fwrite(s.data(), 1, s.size(), stdout);
+      std::fflush(stdout);
+    }
+  }
+  bool chat_, stream_;
+  ThinkDisplay think_;
+  std::string text_;
+};
+
 Status load_spec_model(const std::string& path, CpuDevice& be, DType kv_dtype, int ctx, int batch, SpecModel& out) {
   ENGINE_ASSIGN_OR_RETURN(out.model, load_model(path));
   ENGINE_ASSIGN_OR_RETURN(out.kv, KvBlockPool::create(kv_geometry_for(out.model->config, kv_dtype, 16, ctx), be));
@@ -136,6 +167,7 @@ int run_speculative(const std::string& path, const std::string& spec, int k, boo
     drafter = std::move(*md);
   }
   std::vector<TokenId> ids;
+  std::string_view reply_prefix;  // the engine's GenerateParams::reply_prefix
   if (chat) {
     if (!target.model->chat_template) {
       std::fprintf(stderr, "run: model has no chat template (use --raw)\n");
@@ -147,6 +179,7 @@ int run_speculative(const std::string& path, const std::string& spec, int k, boo
     auto text = target.model->chat_template->apply(msgs, true);
     if (!text.ok()) return 1;
     ids = tok.encode(*text, true, true);
+    reply_prefix = reply_opening(*text);
   } else {
     ids = tok.encode(prompt, true, false);
   }
@@ -160,7 +193,8 @@ int run_speculative(const std::string& path, const std::string& spec, int k, boo
   so.adaptive = adaptive;
   so.sampling = params.sampling;
   TextStreamer streamer(tok, params.stop);
-  std::string text;
+  ReplyPrinter out(chat, stream);
+  out.feed(reply_prefix);
   SpeculativeStats st;
   const Stopwatch timer;
   double first_ms = -1;
@@ -168,19 +202,11 @@ int run_speculative(const std::string& path, const std::string& spec, int k, boo
     if (first_ms < 0) first_ms = timer.elapsed_ms();
     if (tok.is_eog(t) && go.stop_at_eog) return false;
     const TextStreamer::Delta d = streamer.push(t);
-    if (stream) {
-      std::fwrite(d.text.data(), 1, d.text.size(), stdout);
-      std::fflush(stdout);
-    } else {
-      text += d.text;
-    }
+    out.feed(d.text);
     return !d.stopped;
   }, &st);
-  if (!streamer.stopped()) {
-    const std::string rest = streamer.finish();
-    if (stream) std::fwrite(rest.data(), 1, rest.size(), stdout); else text += rest;
-  }
-  std::printf(stream ? "\n" : "%s\n", text.c_str());
+  if (!streamer.stopped()) out.feed(streamer.finish());
+  out.finish();
   if (!s.ok()) {
     std::fprintf(stderr, "run: %s\n", s.to_string().c_str());
     return 1;
@@ -205,7 +231,7 @@ int run_speculative(const std::string& path, const std::string& spec, int k, boo
 constexpr OptionSpec kRunConfigOptions[] = {
     {"model"}, {"threads"}, {"ctx"}, {"batch"}, {"kv"}, {"backend"}, {"cpu", false}, {"gpu", false}, {"execution"}, {"int8-decode"}, {"temperature"},
     {"max-tokens"}, {"mode"}, {"experts-from-disk", false}, {"expert-cache"}, {"prompt-cache"}, {"prompt-cache-size"},
-    {"spec-eagle"},
+    {"spec-eagle"}, {"engram"},
 };
 
 int cmd_run(std::span<const std::string_view> raw_args) {
@@ -217,7 +243,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   const std::vector<std::string_view> arg_views(merged->begin(), merged->end());
   const std::span<const std::string_view> args(arg_views);
   bool max_set = false, sampling_set = false;
-  std::string path, prompt, system, config_model;
+  std::string path, prompt, system, config_model, quant;
   int max_tokens = 128, threads = 0, ctx = 4096, batch = 0;  // batch 0 = the device default
   bool chat = true, stream = true;
   std::string spec;
@@ -233,6 +259,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     auto value = [&]() -> std::string_view { return i + 1 < args.size() ? args[++i] : std::string_view(); };
     bool ok = true;
     if (a == "-p" || a == "--prompt") prompt = value();
+    else if (a == "--quant") quant = value();
     else if (a == "--system") system = value();
     else if (a == "--stop") params.stop.emplace_back(value());
     else if (a == "-n" || a == "--max-tokens") ok = parse_int(value(), max_tokens), max_set = true;
@@ -244,6 +271,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     else if (a == "--experts-from-disk") opts.expert_cache_bytes = opts.expert_cache_bytes > 0 ? opts.expert_cache_bytes : -1;
     else if (a == "--expert-cache") ok = cli::parse_byte_size(value(), opts.expert_cache_bytes);
     else if (a == "--spec-eagle") ok = !(opts.eagle_path = std::string(value())).empty();
+    else if (a == "--engram") ok = !(opts.engram_path = std::string(value())).empty();
     else if (a == "--prompt-cache") ok = !(opts.scheduler.prompt_cache_dir = std::string(value())).empty();
     else if (a == "--prompt-cache-size") ok = cli::parse_byte_size(value(), opts.scheduler.prompt_cache_max_bytes);
     else if (a == "--chat") chat = true;
@@ -322,6 +350,14 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   if (path.empty() || max_tokens <= 0 || threads < 0 || ctx <= 0 || batch <= 0) {
     usage();
     return 1;
+  }
+  if (!quant.empty()) {
+    auto tag = quant_ref_name(path, quant);
+    if (!tag.ok()) {
+      std::fprintf(stderr, "run: %s\n", tag.status().message().c_str());
+      return 1;
+    }
+    path = *tag;
   }
   if (auto resolved = ensure_model(path, true); resolved.ok()) {
     path = *resolved;
@@ -430,6 +466,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   StreamEvent ev;
   double ttft_ms = -1, last_ms = 0;
   std::vector<double> gaps;
+  ReplyPrinter out(chat, stream);
   while ((*s)->next(ev)) {
     if (!ev.text.empty()) {
       const double now = request_timer.elapsed_ms();
@@ -439,20 +476,11 @@ int cmd_run(std::span<const std::string_view> raw_args) {
         gaps.push_back(now - last_ms);
       }
       last_ms = now;
-      if (stream) {
-        std::fwrite(ev.text.data(), 1, ev.text.size(), stdout);
-        std::fflush(stdout);
-      } else {
-        text += ev.text;
-      }
+      out.feed(ev.text);
     }
     if (ev.done) break;
   }
-  if (stream) {
-    std::printf("\n");
-  } else {
-    std::printf("%s\n", text.c_str());
-  }
+  out.finish();
   if (ev.finish == StreamFinish::kError) {
     std::fprintf(stderr, "run: %s\n", ev.error.to_string().c_str());
     return 1;

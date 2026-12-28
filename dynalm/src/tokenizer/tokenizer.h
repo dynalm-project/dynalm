@@ -75,7 +75,7 @@ class Tokenizer {
                               bool parse_special = false) const;
 
   // Appends the bytes of one token. Control tokens render only when
-  // `render_special`. Output may end mid-UTF-8 sequence (see Utf8Buffer).
+  // `render_special`, except the reasoning markers "<think>" / "</think>". Output may end mid-UTF-8 sequence (see Utf8Buffer).
   void decode_token(TokenId id, std::string& out, bool render_special = false) const;
   std::string decode(std::span<const TokenId> ids, bool render_special = false) const;
 
