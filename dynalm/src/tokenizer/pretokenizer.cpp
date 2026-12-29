@@ -373,7 +373,7 @@ Result<PreTokenizer> pretokenizer_from_name(std::string_view name) {
     return PreTokenizer::kGpt2;
   }
   if (name == "llama3" || name == "llama-bpe" || name == "llama-v3" || name == "dbrx" ||
-      name == "smaug-bpe" || name == "falcon3" || name == "minicpm5") {
+      name == "smaug-bpe" || name == "falcon3" || name == "minicpm5" || name == "lfm2") {
     return PreTokenizer::kLlama3;
   }
   if (name == "qwen2" || name == "deepseek-r1-qwen" || name == "megrez") {

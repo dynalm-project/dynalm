@@ -96,7 +96,7 @@ std::vector<KvLayerShape> kv_layer_shapes(const ModelConfig& c) {
   std::vector<KvLayerShape> shapes;
   if (c.head_dim_local <= 0 && c.layer_kv_heads.empty()) return shapes;
   for (int l = 0; l < c.num_layers; ++l) {
-    if (!c.delta_net.is_recurrent(l) && c.kv_source(l) == l) shapes.push_back({c.layer_head_dim(l), c.layer_num_kv_heads(l)});
+    if (!c.is_recurrent_layer(l) && c.kv_source(l) == l) shapes.push_back({c.layer_head_dim(l), c.layer_num_kv_heads(l)});
   }
   return shapes;
 }

@@ -193,6 +193,10 @@ class Transformer {
     TensorView ssm_in, ssm_qkv, ssm_z, ssm_ba, ssm_out;
     TensorView ssm_qkvz, ssm_beta, ssm_alpha;  // qwen4exp: merged [Q | K | V | z]; separate beta, alpha
     std::vector<float> conv_w, dt_bias, ssm_a, ssm_norm;
+    // Short convolution layers (ShortConvConfig) reuse ssm_in ([b | c | x]),
+    // conv_w ([hidden][l_cache]) and ssm_out. Attention layers: attn_gate
+    // ([heads, hidden]) when ModelConfig::attn_head_gate.
+    TensorView attn_gate;
     // Hyper-connection mixers (HyperConnConfig) before the token mixer and the FFN.
     HcMixer hc_attn, hc_ffn;
     // PLE block (PleConfig) before this layer's mixer: key / value projections
@@ -217,6 +221,9 @@ class Transformer {
   // Gated DeltaNet for rows of `xn` into `out` ([m, hidden]), advancing each
   // sequence's recurrent state (batch_rec_) token by token.
   void delta_net(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out, int64_t m);
+  // Short convolution (LFM2/LFM3) for rows of `xn` into `out`, advancing each
+  // sequence's kept inputs (batch_rec_).
+  void short_conv(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out, int64_t m);
   // Finds or starts each sequence's recurrent state (batch_rec_); fails when
   // a sequence continues at a position its state has not reached.
   Status bind_recurrent_states(std::span<const SeqBatch> seqs);
@@ -289,6 +296,8 @@ class Transformer {
   Tensor router_, moe_x_, moe_a_, moe_b_, moe_y_, sh_gate_;
   Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
   Tensor qg_;                                       // gated attention: [Q | gate] per head
+  Tensor hg_;                                       // per-head attention gates [rows, heads]
+  Tensor sc_proj_;                                  // short convolution: [b | c | x] rows
   Tensor dn_proj_, dn_mix_, dn_z_, dn_ba_, dn_o_;   // DeltaNet scratch
   // Hyper-connections: the residual streams, their normalized copy, the
   // low-rank activations, the stream gates, the inject projections; the
@@ -321,7 +330,7 @@ class Transformer {
   struct RecurrentState {
     int32_t next_pos = 0;  // -1 while a forward pass is updating it
     uint64_t last_use = 0;
-    std::vector<float> conv;  // [recurrent layers][conv_kernel - 1][conv channels]
+    std::vector<float> conv;  // [recurrent layers][conv_kernel - 1][conv channels] (short conv: [l_cache - 1][hidden])
     std::vector<float> ssm;   // [recurrent layers][v heads][head_dim][head_dim]
     std::vector<int32_t> ple_prev;  // PLE: the last ngram_size - 1 tokens, oldest first; -1 = none
     std::vector<float> ple_conv;    // PLE: [PLE layers][conv history][hc * hidden], oldest first

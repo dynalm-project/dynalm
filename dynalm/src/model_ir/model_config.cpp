@@ -10,7 +10,7 @@ int64_t ModelConfig::kv_bytes_per_token(DType kv) const {
   if (head_dim_local > 0 || kv_shared_from > 0 || !layer_kv_heads.empty()) {
     int64_t elems = 0;
     for (int l = 0; l < num_layers; ++l) {
-      if (kv_source(l) == l && !delta_net.is_recurrent(l)) elems += 2 * static_cast<int64_t>(layer_num_kv_heads(l)) * layer_head_dim(l);
+      if (kv_source(l) == l && !is_recurrent_layer(l)) elems += 2 * static_cast<int64_t>(layer_num_kv_heads(l)) * layer_head_dim(l);
     }
     return elems * dtype_block_bytes(kv) / dtype_block_elems(kv);
   }
@@ -19,9 +19,9 @@ int64_t ModelConfig::kv_bytes_per_token(DType kv) const {
 }
 
 int32_t ModelConfig::kv_layers() const {
-  if (!delta_net.enabled() && kv_shared_from <= 0) return num_layers;
+  if (!has_recurrent() && kv_shared_from <= 0) return num_layers;
   int32_t n = 0;
-  for (int l = 0; l < num_layers; ++l) n += delta_net.is_recurrent(l) || kv_source(l) != l ? 0 : 1;
+  for (int l = 0; l < num_layers; ++l) n += is_recurrent_layer(l) || kv_source(l) != l ? 0 : 1;
   return n;
 }
 
@@ -43,6 +43,7 @@ Status ModelConfig::check_limits() const {
       {"context_length", context_length, int64_t{1} << 24}, {"num_experts", moe.num_experts, 4096},
       {"ssm.state_size", delta_net.head_dim, 1024}, {"ssm.group_count", delta_net.k_heads, 1024},
       {"ssm.time_step_rank", delta_net.v_heads, 1024}, {"ssm.conv_kernel", delta_net.conv_kernel, 16},
+      {"shortconv.l_cache", shortconv.l_cache, 64},
       {"hyper_connection.count", hyper.streams, 64}, {"hyper_connection.low_rank", hyper.low_rank, int64_t{1} << 16},
   };
   for (const Limit& l : limits) {
@@ -55,6 +56,10 @@ Status ModelConfig::check_limits() const {
       (delta_net.head_dim <= 0 || delta_net.k_heads <= 0 || delta_net.v_heads % std::max(1, delta_net.k_heads) != 0 ||
        delta_net.recurrent.size() != static_cast<size_t>(num_layers))) {
     return bad("invalid DeltaNet dimensions");
+  }
+  if (shortconv.enabled() &&
+      (shortconv.l_cache < 2 || delta_net.enabled() || shortconv.layers.size() != static_cast<size_t>(num_layers))) {
+    return bad("invalid short convolution layers");
   }
   if (hyper.enabled() && (hyper.streams < 2 || hyper.low_rank <= 0)) return bad("invalid hyper-connection dimensions");
   return Status::Ok();

@@ -90,6 +90,16 @@ struct DeltaNetConfig {
   int64_t conv_channels() const { return 2 * key_dim() + value_dim(); }
 };
 
+// LFM2/LFM3 short convolutions: a recurrent layer is in_proj to [b | c | x],
+// a causal depthwise convolution of b * x over `l_cache` tokens (the last
+// l_cache - 1 inputs kept per sequence), times c, then out_proj.
+struct ShortConvConfig {
+  int32_t l_cache = 0;      // shortconv.l_cache; 0 = none
+  std::vector<bool> layers;  // per layer: short convolution (attention.head_count_kv[l] == 0)
+  bool enabled() const { return l_cache > 0; }
+  bool on(int layer) const { return enabled() && layers[static_cast<size_t>(layer)]; }
+};
+
 // Hyper-connections (qwen4exp): the residual is `streams` parallel copies of
 // the hidden state. Before each block a mixer RMS-normalizes every stream,
 // reads one input as a sigmoid-gated mean of the streams (the gates from a
@@ -206,6 +216,9 @@ struct ModelConfig {
   // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
   // output is multiplied by sigmoid(gate) before the output projection.
   bool attn_output_gate = false;
+  // LFM3: attn_gate projects the block input to one gate per head; each head's
+  // attention output is multiplied by sigmoid(gate) before the output projection.
+  bool attn_head_gate = false;
 
   float embedding_scale = 1.0f;       // Gemma: sqrt(hidden_size); Granite: embedding_multiplier
   float residual_scale = 1.0f;        // Granite: each block's output is scaled before the residual add
@@ -223,6 +236,7 @@ struct ModelConfig {
   MoeConfig moe;
   MlaConfig mla;
   DeltaNetConfig delta_net;
+  ShortConvConfig shortconv;
   HyperConnConfig hyper;
   PleConfig ple;
   QsaConfig qsa;
@@ -274,6 +288,10 @@ struct ModelConfig {
   // blk.<num_layers ...> in the file, not run.
   int32_t nextn_layers = 0;
 
+  // Recurrent layers (Gated DeltaNet or short convolutions) keep a per-sequence state instead of KV.
+  bool has_recurrent() const { return delta_net.enabled() || shortconv.enabled(); }
+  bool is_recurrent_layer(int layer) const { return delta_net.is_recurrent(layer) || shortconv.on(layer); }
+
   int32_t gqa_group() const { return num_kv_heads > 0 ? num_heads / num_kv_heads : 0; }
   const RopeConfig& layer_rope(int layer) const {
     return has_rope_local && layer_uses_sliding_window(layer) ? rope_local : rope;
@@ -285,7 +303,7 @@ struct ModelConfig {
 
   // Bytes of K+V per token across all layers at the given KV dtype.
   int64_t kv_bytes_per_token(DType kv) const;
-  // Layers with a KV cache: all but the recurrent (DeltaNet) ones. The KV
+  // Layers with a KV cache: all but the recurrent (DeltaNet, short convolution) ones. The KV
   // pool holds only these; layer l's KV index counts them up to l.
   int32_t kv_layers() const;
 

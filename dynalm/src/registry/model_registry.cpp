@@ -229,6 +229,10 @@ constexpr RegistryEntry kEntries[] = {
     {"januscoder:8b", "qwen3", "Q4_K_M",
      "https://huggingface.co/unsloth/JanusCoder-8B-GGUF/resolve/main/JanusCoder-8B-Q4_K_M.gguf",
      5028 * kMB, "JanusCoder 8B"},
+    {"lfm3:1.7b", "lfm3", "Q8_0",
+     "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/"
+     "LFM3-1.7B-Q8_0.gguf",
+     1846 * kMB, "LFM3 1.7B (Liquid AI; short convolutions + attention; CPU)"},
     {"llama2:13b", "llama", "Q4_K_M",
      "https://huggingface.co/QuantFactory/Llama-2-13b-chat-hf-GGUF/resolve/main/"
      "Llama-2-13b-chat-hf.Q4_K_M.gguf",
@@ -592,6 +596,7 @@ constexpr std::pair<std::string_view, std::string_view> kAliases[] = {
     {"granite3.1-moe", "granite3.1-moe:1b"},
     {"phi3.5", "phi3.5:3.8b"},
     {"phi", "phi3.5:3.8b"},
+    {"lfm3", "lfm3:1.7b"},
     // Embedding models and rerankers, by their Ollama names where Ollama has them.
     {"all-minilm", "all-minilm:22m"},
     {"bge-m3", "bge-m3:567m"},

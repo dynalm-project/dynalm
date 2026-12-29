@@ -36,6 +36,7 @@ add_library(dynalm_runtime STATIC
   model/arch_qwen.cpp
   model/arch_deepseek.cpp
   model/arch_qwen3next.cpp
+  model/arch_lfm3.cpp
   model/arch_qwen4exp.cpp
   model/architecture.cpp
   model/transformer.cpp
