@@ -307,7 +307,12 @@ Status GgufFile::parse_impl() {
       numel *= ne;
       dims[n_dims - 1 - d] = static_cast<int64_t>(ne);
     }
-    ENGINE_ASSIGN_OR_RETURN(t.shape, TensorShape::from(std::span<const int64_t>(dims.data(), n_dims)));
+    // Outer dims of 1 (unsloth's NemoChonk files store every tensor as 4-D)
+    // are dropped, as ggml's own writer does (ggml_n_dims).
+    uint32_t rank = n_dims;
+    while (rank > 1 && dims[n_dims - rank] == 1) --rank;
+    ENGINE_ASSIGN_OR_RETURN(t.shape,
+                            TensorShape::from(std::span<const int64_t>(dims.data() + (n_dims - rank), rank)));
     if (!r.read(t.ggml_type) || !r.read(t.offset)) return corrupt_at(r, "truncated tensor info");
 
     const GgmlType* gt = ggml_type(t.ggml_type);
@@ -426,6 +431,13 @@ Result<std::vector<float>> GgufFile::array_floats(const Array& a) {
       double d;
       std::memcpy(&d, a.data + i * 8, 8);
       out[i] = static_cast<float>(d);
+    }
+  } else if (a.elem_type == ValueType::kI32) {
+    // Integer scores (unsloth's NemoChonk files): their values, as llama.cpp reads them.
+    for (size_t i = 0; i < out.size(); ++i) {
+      int32_t v;
+      std::memcpy(&v, a.data + i * 4, 4);
+      out[i] = static_cast<float>(v);
     }
   } else {
     return InvalidArgument("array is not a float array");
