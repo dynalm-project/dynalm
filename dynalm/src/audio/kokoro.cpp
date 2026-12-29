@@ -23,7 +23,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr int kSampleRate = 24000;
+constexpr int kKokoroRate = 24000;
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kHarmonics = 9;          // the fundamental and 8 overtones
 constexpr float kSineAmp = 0.1f, kNoiseStd = 0.003f, kVoicedThreshold = 10.0f;
@@ -923,7 +923,7 @@ std::vector<float> KokoroModel::Impl::generator(std::vector<float> x, int64_t t,
     for (int64_t i = 0; i < steps; ++i) {
       for (int h = 0; h < kHarmonics; ++h) {
         const float fn = f0[static_cast<size_t>(i)] * static_cast<float>(h + 1);
-        float rad = fn / static_cast<float>(kSampleRate);
+        float rad = fn / static_cast<float>(kKokoroRate);
         rad = rad - std::floor(rad);  // Python's % 1
         acc[static_cast<size_t>(h)] += rad;
         phase[static_cast<size_t>(i * kHarmonics + h)] =
@@ -981,6 +981,9 @@ std::vector<float> KokoroModel::Impl::generator(std::vector<float> x, int64_t t,
           re += buf[static_cast<size_t>(i)] * std::cos(a);
           im += buf[static_cast<size_t>(i)] * std::sin(a);
         }
+        // A real input's DC and Nyquist bins are real: their phase is exactly 0
+        // or +pi, as torch.stft's FFT returns (+0.0 imaginary parts).
+        if (kb == 0 || 2 * kb == n_fft) im = 0.0;
         out[kb] = static_cast<float>(std::sqrt(re * re + im * im));
         out[nb + kb] = static_cast<float>(std::atan2(im, re));
       }
@@ -1127,7 +1130,7 @@ Result<SpeechAudio> KokoroModel::synthesize(std::string_view input, const Speech
                                                : opts.voice;
   if (impl_->voice_files.count(voice) == 0) return NotFound("no voice named " + voice);
   SpeechAudio out;
-  out.sample_rate = kSampleRate;
+  out.sample_rate = kKokoroRate;
   auto t0 = std::chrono::steady_clock::now();
   std::string ps;
   if (opts.phonemes) {

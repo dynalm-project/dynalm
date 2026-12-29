@@ -71,6 +71,7 @@ void print_usage() {
       "  inspect <model>         architecture, parameters, quantization, memory estimate\n"
       "  benchmark <model>       throughput and latency (in-process or --url server)\n"
       "  transcribe <model> <wav> speech to text with a Whisper model (dynalm transcribe for options)\n"
+      "  speak <model> <text>     text to speech with a Kokoro model (dynalm speak for options)\n"
       "  doctor [--json]         system report: CPU, ISA, RAM, GPU, backends, AutoTune, status\n"
       "  cpu-report              measure DynaLM against llama.cpp on this CPU; report for issue #31\n"
       "  autotune [--run MODEL]  kernels and modes for this machine; tune CPU threads (--clear)\n"
@@ -176,6 +177,7 @@ int main(int argc, char** argv) {
 #endif
   if (cmd == "benchmark") return dynalm::cli::cmd_benchmark(rest);
   if (cmd == "transcribe") return dynalm::cli::cmd_transcribe(rest);
+  if (cmd == "speak") return dynalm::cli::cmd_speak(rest);
   if (cmd == "pull") return dynalm::cli::cmd_pull(rest);
   if (cmd == "models" || cmd == "list" || cmd == "ls") return dynalm::cli::cmd_models(rest);  // list: pre-R1 name
   if (cmd == "rm" || cmd == "delete") return dynalm::cli::cmd_rm(rest);

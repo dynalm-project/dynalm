@@ -175,4 +175,40 @@ Result<std::vector<float>> load_wav_16k(std::span<const uint8_t> bytes) {
   return resample(pcm.samples, pcm.sample_rate, kSampleRate);
 }
 
+std::string encode_pcm16(std::span<const float> pcm) {
+  std::string out(pcm.size() * 2, '\0');
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const float v = std::clamp(pcm[i], -1.0f, 1.0f);
+    const auto s = static_cast<int16_t>(std::lrint(v * 32767.0f));
+    out[2 * i] = static_cast<char>(s & 0xFF);
+    out[2 * i + 1] = static_cast<char>((s >> 8) & 0xFF);
+  }
+  return out;
+}
+
+std::string encode_wav16(std::span<const float> pcm, int sample_rate) {
+  const std::string data = encode_pcm16(pcm);
+  std::string h;
+  auto u32 = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) h.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+  };
+  auto u16 = [&](uint16_t v) {
+    h.push_back(static_cast<char>(v & 0xFF));
+    h.push_back(static_cast<char>(v >> 8));
+  };
+  h += "RIFF";
+  u32(static_cast<uint32_t>(36 + data.size()));
+  h += "WAVEfmt ";
+  u32(16);
+  u16(1);  // PCM
+  u16(1);  // mono
+  u32(static_cast<uint32_t>(sample_rate));
+  u32(static_cast<uint32_t>(sample_rate) * 2);
+  u16(2);
+  u16(16);
+  h += "data";
+  u32(static_cast<uint32_t>(data.size()));
+  return h + data;
+}
+
 }  // namespace dynalm::audio
