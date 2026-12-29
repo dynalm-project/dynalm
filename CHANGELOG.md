@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Added
+- Prompt prefix reuse for Gated DeltaNet models (Qwen4 `qwen4exp`, Qwen3-Next). Until now the
+  prefix cache was off for them, so each chat turn computed the whole history again. The engine
+  now keeps up to 8 checkpoints of the recurrent state: at the last block boundary before a
+  prompt's final token, copied inside the pass so the pass is unchanged, and at the end of each
+  reply. A new prompt reuses the cached KV up to the longest matching checkpoint. On Qwen4-35B-A3B
+  (CPU, experts from disk, M4 Pro 24 GB), the first token of a second or third chat turn comes
+  4.3x to 13x sooner (for example 14.1 s to 2.1 s). The text is the same as without the cache with
+  `--int8-decode 0`. With int8 decode, later turns can differ, as batching already makes them
+  (DD-053). Details: [docs/perf/qwen4-prompt-cache-2026-12.md](docs/perf/qwen4-prompt-cache-2026-12.md).
 - Other quantizations of a registry model (#79, step 1): `dynalm pull qwen3:8b --quant q8_0`, or
   the name `qwen3:8b-q8_0`, fetches that file from the same Hugging Face repository. `run` and
   `serve` accept the same names and `--quant`. Pull reads the repository's file list, handles the
@@ -45,6 +54,9 @@
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
 ### Fixed
+- Radix prefix cache: when the cache was full, adding a block could evict the node it was being
+  added under (another request had cached the same tokens and released them), and then use the
+  freed node.
 - Metal: MoE decode is faster. The routed-expert graph is now built in the order ggml-metal fuses
   (top-k routing in one kernel, the weighted expert sum in one kernel), and paged attention reads
   only the KV cells from the lowest to the highest block in use, not every cell from the start of
