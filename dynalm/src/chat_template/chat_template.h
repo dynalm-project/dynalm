@@ -40,6 +40,8 @@ enum class ChatFormat {
   kDeepSeekChat,   // User: ...\n\nAssistant: ...<｜end▁of▁sentence｜>  (DeepSeek-V2 / V2-Lite Chat)
   kGraniteCode,    // Question:\n...\n\nAnswer:\n...  (IBM Granite Code instruct)
   kQwen4,          // ChatML after a "Reasoning effort is set to high." system turn; <think> blocks (Qwen4)
+  kMistralV15,     // [SYSTEM_PROMPT]...[/SYSTEM_PROMPT][MODEL_SETTINGS]...[INST]...[/INST]...</s>;
+                   // [THINK] blocks (mistral_common tokenizer v15: NemoChonk)
 };
 
 std::string_view chat_format_name(ChatFormat f);

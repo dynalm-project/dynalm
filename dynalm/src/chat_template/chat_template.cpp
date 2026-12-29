@@ -110,6 +110,7 @@ std::string_view chat_format_name(ChatFormat f) {
     case ChatFormat::kDeepSeekChat: return "deepseek-chat";
     case ChatFormat::kGraniteCode: return "granite-code";
     case ChatFormat::kQwen4: return "qwen4";
+    case ChatFormat::kMistralV15: return "mistral-v15";
   }
   return "?";
 }
@@ -117,7 +118,8 @@ std::string_view chat_format_name(ChatFormat f) {
 Result<ChatFormat> parse_chat_format(std::string_view name) {
   for (ChatFormat f : {ChatFormat::kChatMl, ChatFormat::kLlama3, ChatFormat::kLlama2, ChatFormat::kMistral,
                        ChatFormat::kGemma, ChatFormat::kPhi3, ChatFormat::kPhi4, ChatFormat::kDeepSeek2, ChatFormat::kGranite, ChatFormat::kDeepSeekCoder,
-                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode, ChatFormat::kQwen4}) {
+                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode, ChatFormat::kQwen4,
+                       ChatFormat::kMistralV15}) {
     if (chat_format_name(f) == name) return f;
   }
   return InvalidArgument("unknown chat template '" + std::string(name) + "'");
@@ -138,6 +140,10 @@ Result<ChatTemplate> ChatTemplate::from_jinja(std::string_view j) {
   }
   if (contains(j, "<｜User｜>")) return ChatTemplate(ChatFormat::kDeepSeek2);
   if (contains(j, "<<SYS>>")) return ChatTemplate(ChatFormat::kLlama2);
+  // mistral_common tokenizer v15 (NemoChonk): system and settings blocks, [THINK] reasoning.
+  if (contains(j, "[MODEL_SETTINGS]") && contains(j, "[SYSTEM_PROMPT]") && contains(j, "[THINK]")) {
+    return ChatTemplate(ChatFormat::kMistralV15);
+  }
   if (contains(j, "[INST]")) return ChatTemplate(ChatFormat::kMistral);
   if (contains(j, "'User: ' + message['content']") && contains(j, "'Assistant:'")) {
     return ChatTemplate(ChatFormat::kDeepSeekChat);
@@ -252,6 +258,51 @@ Result<std::string> ChatTemplate::apply(std::span<const ChatMessage> msgs, bool 
           out += m.content + " [/INST]";
         } else if (m.role == "assistant") {
           out += " " + m.content + "</s>";
+        }
+      }
+      (void)gen;  // the model continues directly after [/INST]
+      break;
+    }
+
+    case ChatFormat::kMistralV15: {
+      // As the model's template with its defaults (text turns, no tools, reasoning_effort
+      // high): system turns in place; the model settings before the first user turn; a run of
+      // turns of one role in one [INST]...[/INST] or one assistant block, the texts joined by a
+      // blank line; an assistant run's last text without trailing spaces, then </s>. History
+      // carries no reasoning (the template drops it when absent). The reply follows [/INST].
+      bool first_user = true, text = false;
+      size_t strip = msgs.size();
+      for (size_t i = 0; i < msgs.size(); ++i) {
+        const ChatMessage& m = msgs[i];
+        const bool first = i == 0 || msgs[i - 1].role != m.role;
+        const bool last = i + 1 == msgs.size() || msgs[i + 1].role != m.role;
+        if (first || m.role == "system") text = false;
+        if (first && m.role == "assistant") {
+          strip = msgs.size();
+          for (size_t j = i; j < msgs.size() && msgs[j].role == "assistant"; ++j) {
+            if (!msgs[j].content.empty()) strip = j;
+          }
+        }
+        std::string body = m.content;
+        if (i == strip) body.erase(body.find_last_not_of(' ') + 1);
+        auto add = [&] {
+          if (m.content.empty()) return;
+          out += (text ? "\n\n" : "") + body;
+          text = true;
+        };
+        if (m.role == "system") {
+          out += "[SYSTEM_PROMPT]";
+          add();
+          out += "[/SYSTEM_PROMPT]";
+        } else if (m.role == "user") {
+          if (first_user) out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+          first_user = false;
+          if (first) out += "[INST]";
+          add();
+          if (last) out += "[/INST]";
+        } else {
+          add();
+          if (last) out += "</s>";
         }
       }
       (void)gen;  // the model continues directly after [/INST]

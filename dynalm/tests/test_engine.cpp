@@ -1100,6 +1100,28 @@ void test_chat_templates() {
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
         "<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nsum<|im_end|>\n");
 
+  // mistral_common v15 (NemoChonk): the strings llama.cpp b13759 renders (/apply-template) for the
+  // model's own template; BOS is the tokenizer's. Same-role messages share one turn.
+  auto v15 = ChatTemplate::from_jinja("{{- '[SYSTEM_PROMPT]' -}}{{- '[MODEL_SETTINGS]' -}}{{- '[THINK]' -}}[INST]");
+  CHECK(v15.ok() && v15->format() == ChatFormat::kMistralV15);
+  const std::vector<ChatMessage> v15_a = {{"system", "Answer in French."},
+                                          {"user", "Hello!"},
+                                          {"assistant", "Bonjour ! Comment puis-je vous aider ?  "},
+                                          {"user", "Count to 12345 by thousands.\nThen stop."}};
+  CHECK(*v15->apply(v15_a, true) ==
+        "[SYSTEM_PROMPT]Answer in French.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}"
+        "[/MODEL_SETTINGS][INST]Hello![/INST]Bonjour ! Comment puis-je vous aider ?</s>"
+        "[INST]Count to 12345 by thousands.\nThen stop.[/INST]");
+  const std::vector<ChatMessage> v15_b = {{"user", "First line."},
+                                          {"user", "Second message, same turn."},
+                                          {"assistant", "Got both."},
+                                          {"system", "New rule: reply in one word."},
+                                          {"user", "Ok?"}};
+  CHECK(*v15->apply(v15_b, true) ==
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]First line.\n\n"
+        "Second message, same turn.[/INST]Got both.</s>[SYSTEM_PROMPT]New rule: reply in one word."
+        "[/SYSTEM_PROMPT][INST]Ok?[/INST]");
+
   // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
   auto gcode = ChatTemplate::from_jinja(
       "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
@@ -1173,6 +1195,9 @@ void test_reasoning(const std::filesystem::path& dir) {
       {"<think>cut off by max_tokens  </th", "cut off by max_tokens  </th", ""},
       {"<think>a < b and </thinker> too</think>ok", "a < b and </thinker> too", "ok"},
       {"<think>x</think>y <think>z</think>", "x", "y <think>z</think>"},  // only a leading block
+      {"[THINK]Compute 5+46.[/THINK]51", "Compute 5+46.", "51"},       // NemoChonk (mistral-v15)
+      {"[THINK]x <think> y[/THINK]\n\nz", "x <think> y", "z"},
+      {"[THIN", "", "[THIN"},
   };
   for (const Case& c : cases) {
     for (size_t piece : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{1000}}) {
