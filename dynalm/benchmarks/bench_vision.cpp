@@ -87,19 +87,25 @@ int main(int argc, char** argv) {
 
   // Tokens: the text around the marker, <|vision_start|> pads <|vision_end|> (as the engine does).
   const Tokenizer& tok = *(*lm)->tokenizer;
+  // Without a marker: the text alone (a control run), every token's logits written.
   const size_t at = prompt.find(kMediaMarker);
-  if (at == std::string::npos) return fail(InvalidArgument("prompt has no <__media__> marker"));
   std::vector<TokenId> tokens;
-  if (Status s = tok.encode(prompt.substr(0, at), true, true, tokens); !s.ok()) return fail(s);
-  tokens.push_back(tok.find_token("<|vision_start|>"));
-  auto media = std::make_shared<MediaInput>();
-  media->width = c.input_embedding_width();
-  seg->start = static_cast<int32_t>(tokens.size());
-  tokens.insert(tokens.end(), static_cast<size_t>(seg->rows()), tok.find_token("<|image_pad|>"));
-  const auto tail_start = static_cast<int32_t>(tokens.size());
-  tokens.push_back(tok.find_token("<|vision_end|>"));
-  if (Status s = tok.encode(prompt.substr(at + kMediaMarker.size()), false, true, tokens); !s.ok()) return fail(s);
-  media->segments.push_back(std::move(*seg));
+  std::shared_ptr<MediaInput> media;
+  int32_t tail_start = 0;
+  if (at == std::string::npos) {
+    if (Status s = tok.encode(prompt, true, true, tokens); !s.ok()) return fail(s);
+  } else {
+    if (Status s = tok.encode(prompt.substr(0, at), true, true, tokens); !s.ok()) return fail(s);
+    tokens.push_back(tok.find_token("<|vision_start|>"));
+    media = std::make_shared<MediaInput>();
+    media->width = c.input_embedding_width();
+    seg->start = static_cast<int32_t>(tokens.size());
+    tokens.insert(tokens.end(), static_cast<size_t>(seg->rows()), tok.find_token("<|image_pad|>"));
+    tail_start = static_cast<int32_t>(tokens.size());
+    tokens.push_back(tok.find_token("<|vision_end|>"));
+    if (Status s = tok.encode(prompt.substr(at + kMediaMarker.size()), false, true, tokens); !s.ok()) return fail(s);
+    media->segments.push_back(std::move(*seg));
+  }
 
   ThreadPool pool(threads > 0 ? threads : static_cast<int>(dynacore::cpu_info().physical_cores));
   dynacore::CpuDevice dev(pool, dynacore::select_best_isa(dynacore::cpu_info().features));
