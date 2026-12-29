@@ -13,6 +13,7 @@
 #include "api/json.h"
 #include "audio/f32_gemm.h"
 #include "audio/g2p_en.h"
+#include "audio/qwen3_tts.h"
 #include "audio/speech_model.h"
 #include "dynacore/device/device_registry.h"
 #include "loader/torch/torch_file.h"
@@ -1201,6 +1202,10 @@ Result<std::string> KokoroModel::phonemize(std::string_view text) {
 
 Result<SpeechAudio> KokoroModel::synthesize(std::string_view input, const SpeechOptions& opts) {
   if (!(opts.speed >= 0.25f && opts.speed <= 4.0f)) return InvalidArgument("speed must be between 0.25 and 4");
+  if (!opts.instruct.empty()) return InvalidArgument("Kokoro does not take instructions");
+  if (!opts.language.empty() && opts.language != "auto" && opts.language != "english" && opts.language != "en") {
+    return InvalidArgument("Kokoro reads English text (other languages: send phonemes)");
+  }
   const std::string voice = opts.voice.empty() ? (impl_->voice_files.count("af_heart") ? "af_heart" : impl_->voice_files.begin()->first)
                                                : opts.voice;
   if (impl_->voice_files.count(voice) == 0) {
@@ -1277,7 +1282,11 @@ Result<std::unique_ptr<TextToSpeech>> load_tts_model(const std::string& path, in
     ENGINE_ASSIGN_OR_RETURN(auto m, KokoroModel::load(path, threads));
     return std::unique_ptr<TextToSpeech>(std::move(m));
   }
-  return Unsupported("text to speech: " + path + " is not a Kokoro folder (config.json with istftnet and plbert)");
+  if (is_qwen3_tts_path(path)) {
+    ENGINE_ASSIGN_OR_RETURN(auto m, Qwen3TtsModel::load(path, threads));
+    return std::unique_ptr<TextToSpeech>(std::move(m));
+  }
+  return Unsupported("text to speech: " + path + " is neither a Kokoro folder nor a Qwen3-TTS 12 Hz folder");
 }
 
 }  // namespace dynalm::audio

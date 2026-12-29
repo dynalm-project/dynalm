@@ -733,6 +733,14 @@ void Server::Impl::speech(const httplib::Request& req, httplib::Response& res) {
     if (!v->is_number()) return fail(400, "'speed' must be a number");
     so.speed = static_cast<float>(v->as_number());
   }
+  if (const json::Value* v = body->find("instructions"); v != nullptr) {
+    if (!v->is_string()) return fail(400, "'instructions' must be a string");
+    so.instruct = v->as_string();
+  }
+  if (const json::Value* v = body->find("language"); v != nullptr) {
+    if (!v->is_string()) return fail(400, "'language' must be a string");
+    so.language = v->as_string();
+  }
   if (const json::Value* v = body->find("phonemes"); v != nullptr) {
     if (!v->is_bool()) return fail(400, "'phonemes' must be true or false");
     so.phonemes = v->as_bool();
