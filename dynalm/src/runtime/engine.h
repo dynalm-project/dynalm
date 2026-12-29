@@ -38,6 +38,7 @@
 #include "runtime/device_select.h"
 #include "runtime/speculative.h"
 #include "scheduler/scheduler.h"
+#include "audio/audio_encoder.h"
 #include "vision/vision_model.h"
 #include "common/core.h"
 
@@ -336,6 +337,19 @@ class Engine {
   Result<std::shared_ptr<RequestStream>> generate_text_with_images(std::string_view prompt,
                                                                    std::span<const std::string> images,
                                                                    const GenerateParams& params);
+  // Whether the engine takes audio (an mmproj with an audio encoder: LFM3-Audio).
+  bool has_audio() const { return audio_ != nullptr; }
+  // As tokenize_with_images, with kAudioMarker markers replaced by audio clips
+  // (WAV files) too. Either list may be empty.
+  Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> tokenize_with_media(
+      std::string_view prompt, std::span<const std::string> images, std::span<const std::string> audio);
+  // Prompt tokens the audio clips take (markers included).
+  Result<int32_t> audio_tokens(std::span<const std::string> audio) const;
+  // Text, image and audio prompt.
+  Result<std::shared_ptr<RequestStream>> generate_text_with_media(std::string_view prompt,
+                                                                  std::span<const std::string> images,
+                                                                  std::span<const std::string> audio,
+                                                                  const GenerateParams& params);
 
   struct EmbeddingResult {
     std::vector<std::vector<float>> embeddings;
@@ -418,6 +432,7 @@ class Engine {
   std::unique_ptr<Eagle3Drafter> eagle_;  // EngineOptions::eagle_path
   std::unique_ptr<Scheduler> scheduler_;
   std::unique_ptr<vision::VisionModel> vision_;  // EngineOptions::mmproj_path
+  std::unique_ptr<audio::AudioEncoder> audio_;   // the mmproj's audio encoder, when it has one
   // The vocabulary's bytes for structured output, built on first use.
   std::mutex vocab_bytes_mu_;
   std::shared_ptr<const VocabBytes> vocab_bytes_;

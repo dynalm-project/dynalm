@@ -41,6 +41,8 @@ struct VisionConfig {
 class VisionModel {
  public:
   static Result<std::unique_ptr<VisionModel>> load(const std::string& mmproj_path, int threads = 0);
+  // Whether the mmproj file has a vision encoder (false also when it cannot be read).
+  static bool has_vision(const std::string& mmproj_path);
   ~VisionModel();
 
   const VisionConfig& config() const { return cfg_; }

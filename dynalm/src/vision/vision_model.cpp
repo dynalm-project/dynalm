@@ -31,6 +31,13 @@ Result<Tensor> f32_tensor(int64_t rows, int64_t cols) { return Tensor::zeros(DTy
 
 VisionModel::~VisionModel() = default;
 
+bool VisionModel::has_vision(const std::string& mmproj_path) {
+  auto f = gguf::GgufFile::open(mmproj_path);
+  if (!f.ok()) return false;
+  auto v = (*f)->get_bool("clip.has_vision_encoder");
+  return v.ok() && *v;
+}
+
 Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj_path, int threads) {
   ENGINE_ASSIGN_OR_RETURN(std::unique_ptr<gguf::GgufFile> f, gguf::GgufFile::open(mmproj_path));
   auto arch = f->get_string("general.architecture");

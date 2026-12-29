@@ -1,5 +1,7 @@
 #include "runtime/engine.h"
 
+#include "audio/wav.h"
+
 #include "dynacore/cpu/qmm.h"
 
 #include "dynacore/ir/passes.h"
@@ -280,17 +282,30 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     if (opts.backend != DeviceKind::kCpu) {
       return Unsupported("image input (--mmproj) runs on DynaLM's CPU device only; use --cpu");
     }
-    ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
-    const vision::VisionConfig& vc = e->vision_->config();
-    if (!c.rope.mrope()) {
-      return Unsupported("--mmproj: the " + c.architecture + " text model does not take Qwen-VL image rows");
+    // An mmproj may hold a vision encoder, an audio encoder (LFM3-Audio), or both.
+    ENGINE_ASSIGN_OR_RETURN(e->audio_, audio::load_audio_encoder(opts.mmproj_path, opts.vision_threads));
+    if (e->audio_ != nullptr) {
+      const audio::AudioEncoderInfo& ai = e->audio_->info();
+      if (ai.out_width != c.input_embedding_width()) {
+        return InvalidArgument("--mmproj: the audio encoder gives rows of " + std::to_string(ai.out_width) +
+                               " values, the text model takes " + std::to_string(c.input_embedding_width()) +
+                               " (an mmproj file of another model?)");
+      }
+      LOG_INFO("Audio: {} ({} layers, {} values per audio token)", ai.projector, ai.layers, ai.out_width);
     }
-    if (vc.output_width() != c.input_embedding_width()) {
-      return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
-                             " values, the text model takes " + std::to_string(c.input_embedding_width()) +
-                             " (an mmproj file of another model?)");
+    if (e->audio_ == nullptr || vision::VisionModel::has_vision(opts.mmproj_path)) {
+      ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
+      const vision::VisionConfig& vc = e->vision_->config();
+      if (!c.rope.mrope()) {
+        return Unsupported("--mmproj: the " + c.architecture + " text model does not take Qwen-VL image rows");
+      }
+      if (vc.output_width() != c.input_embedding_width()) {
+        return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
+                               " values, the text model takes " + std::to_string(c.input_embedding_width()) +
+                               " (an mmproj file of another model?)");
+      }
+      LOG_INFO("Vision: {} ({} layers, {} values per image token)", vc.projector, vc.layers, vc.output_width());
     }
-    LOG_INFO("Vision: {} ({} layers, {} values per image token)", vc.projector, vc.layers, vc.output_width());
   }
   if (opts.backend != DeviceKind::kCpu) ENGINE_RETURN_IF_ERROR(gpu_model_support(c, opts.kv_dtype, opts.backend));
   // Default threads: every physical core, except for ggml's CPU kernels on a
@@ -815,44 +830,97 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_text(std::string_view pr
 
 Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tokenize_with_images(
     std::string_view prompt, std::span<const std::string> images) {
-  if (!vision_) return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
+  return tokenize_with_media(prompt, images, {});
+}
+
+Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tokenize_with_media(
+    std::string_view prompt, std::span<const std::string> images, std::span<const std::string> audio) {
+  if (!images.empty() && !vision_) {
+    return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
+  }
+  if (!audio.empty() && !audio_) {
+    return Unsupported("this model was started without an mmproj with an audio encoder (--mmproj); it does not take "
+                       "audio");
+  }
   const Tokenizer& tok = *model_->tokenizer;
-  // Qwen-VL: <|vision_start|> image rows <|vision_end|>, as llama.cpp's mtmd lays them out.
-  const TokenId begin = tok.find_token("<|vision_start|>"), end = tok.find_token("<|vision_end|>");
-  const TokenId pad = tok.find_token("<|image_pad|>");
-  if (begin == kNoToken || end == kNoToken || pad == kNoToken) {
-    return Unsupported("image input: the vocabulary has no <|vision_start|> / <|vision_end|> / <|image_pad|> tokens");
+  // <begin> rows <end>, as llama.cpp's mtmd lays them out (Qwen-VL images:
+  // <|vision_start|> <|vision_end|>; LFM3-Audio: the rows alone). `pad` is the
+  // token id the rows' positions carry.
+  struct Markers {
+    TokenId begin = kNoToken, end = kNoToken, pad = kNoToken;
+  } im, au;
+  if (vision_ && !images.empty()) {
+    im = {tok.find_token("<|vision_start|>"), tok.find_token("<|vision_end|>"), tok.find_token("<|image_pad|>")};
+    if (im.begin == kNoToken || im.end == kNoToken || im.pad == kNoToken) {
+      return Unsupported("image input: the vocabulary has no <|vision_start|> / <|vision_end|> / <|image_pad|> tokens");
+    }
+  }
+  if (audio_ && !audio.empty()) {
+    const audio::AudioEncoderInfo& ai = audio_->info();
+    au.begin = ai.begin.empty() ? kNoToken : tok.find_token(ai.begin);
+    au.end = ai.end.empty() ? kNoToken : tok.find_token(ai.end);
+    au.pad = tok.find_token(ai.pad);
+    if ((!ai.begin.empty() && au.begin == kNoToken) || (!ai.end.empty() && au.end == kNoToken) || au.pad == kNoToken) {
+      return Unsupported("audio input: the vocabulary has no " + ai.begin + " / " + ai.end + " / " + ai.pad + " tokens");
+    }
   }
   auto media = std::make_shared<MediaInput>();
   media->width = model_->config.input_embedding_width();
   std::vector<TokenId> tokens;
-  size_t pos = 0, used = 0;
+  size_t pos = 0, used_images = 0, used_audio = 0;
   const int64_t t0 = now_ns();
   while (true) {
-    const size_t at = prompt.find(kMediaMarker, pos);
+    const size_t at_image = prompt.find(kMediaMarker, pos), at_audio = prompt.find(kAudioMarker, pos);
+    const size_t at = std::min(at_image, at_audio);
     const std::string_view piece = prompt.substr(pos, at == std::string_view::npos ? std::string_view::npos : at - pos);
     // BOS (when the model adds one) before the first piece only.
     if (!piece.empty() || pos == 0) {
       ENGINE_RETURN_IF_ERROR(tok.encode(piece, /*add_special=*/pos == 0, /*parse_special=*/true, tokens));
     }
     if (at == std::string_view::npos) break;
-    if (used >= images.size()) return InvalidArgument("the prompt has more image markers than images");
-    ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
-                                                      reinterpret_cast<const uint8_t*>(images[used].data()),
-                                                      images[used].size())));
-    ENGINE_ASSIGN_OR_RETURN(MediaSegment seg, vision_->encode(img));
-    ++used;
-    tokens.push_back(begin);
+    const bool is_audio = at == at_audio;
+    MediaSegment seg;
+    if (is_audio) {
+      if (used_audio >= audio.size()) return InvalidArgument("the prompt has more audio markers than audio clips");
+      ENGINE_ASSIGN_OR_RETURN(std::vector<float> pcm, audio::load_wav_16k(std::span<const uint8_t>(
+                                                          reinterpret_cast<const uint8_t*>(audio[used_audio].data()),
+                                                          audio[used_audio].size())));
+      ENGINE_ASSIGN_OR_RETURN(seg, audio_->encode(pcm));
+      ++used_audio;
+    } else {
+      if (used_images >= images.size()) return InvalidArgument("the prompt has more image markers than images");
+      ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
+                                                        reinterpret_cast<const uint8_t*>(images[used_images].data()),
+                                                        images[used_images].size())));
+      ENGINE_ASSIGN_OR_RETURN(seg, vision_->encode(img));
+      ++used_images;
+    }
+    const Markers& mk = is_audio ? au : im;
+    if (mk.begin != kNoToken) tokens.push_back(mk.begin);
     seg.start = static_cast<int32_t>(tokens.size());
-    tokens.insert(tokens.end(), static_cast<size_t>(seg.rows()), pad);
-    tokens.push_back(end);
+    tokens.insert(tokens.end(), static_cast<size_t>(seg.rows()), mk.pad);
+    if (mk.end != kNoToken) tokens.push_back(mk.end);
     media->segments.push_back(std::move(seg));
-    pos = at + kMediaMarker.size();
+    pos = at + (is_audio ? kAudioMarker.size() : kMediaMarker.size());
   }
-  if (used != images.size()) return InvalidArgument("the prompt has fewer image markers than images");
+  if (used_images != images.size()) return InvalidArgument("the prompt has fewer image markers than images");
+  if (used_audio != audio.size()) return InvalidArgument("the prompt has fewer audio markers than audio clips");
   tokenize_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
   tokenized_.fetch_add(1, std::memory_order_relaxed);
   return std::make_pair(std::move(tokens), std::move(media));
+}
+
+Result<int32_t> Engine::audio_tokens(std::span<const std::string> audio) const {
+  if (!audio_) return Unsupported("this model was started without an mmproj with an audio encoder (--mmproj)");
+  const audio::AudioEncoderInfo& ai = audio_->info();
+  const int32_t markers = (ai.begin.empty() ? 0 : 1) + (ai.end.empty() ? 0 : 1);
+  int32_t n = 0;
+  for (const std::string& b : audio) {
+    ENGINE_ASSIGN_OR_RETURN(std::vector<float> pcm, audio::load_wav_16k(std::span<const uint8_t>(
+                                                        reinterpret_cast<const uint8_t*>(b.data()), b.size())));
+    n += audio_->rows_for(static_cast<int64_t>(pcm.size())) + markers;
+  }
+  return n;
 }
 
 Result<int32_t> Engine::image_tokens(std::span<const std::string> images) const {
@@ -874,8 +942,18 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_text_with_images(std::st
   if (model_->config.is_embedding()) {
     return Unsupported("embedding models do not support text generation; use /v1/embeddings");
   }
-  if (images.empty()) return generate_text(prompt, /*parse_special=*/true, params);
-  ENGINE_ASSIGN_OR_RETURN(auto tm, tokenize_with_images(prompt, images));
+  return generate_text_with_media(prompt, images, {}, params);
+}
+
+Result<std::shared_ptr<RequestStream>> Engine::generate_text_with_media(std::string_view prompt,
+                                                                        std::span<const std::string> images,
+                                                                        std::span<const std::string> audio,
+                                                                        const GenerateParams& params) {
+  if (model_->config.is_embedding()) {
+    return Unsupported("embedding models do not support text generation; use /v1/embeddings");
+  }
+  if (images.empty() && audio.empty()) return generate_text(prompt, /*parse_special=*/true, params);
+  ENGINE_ASSIGN_OR_RETURN(auto tm, tokenize_with_media(prompt, images, audio));
   return submit(std::move(tm.first), params, std::move(tm.second));
 }
 
@@ -888,9 +966,12 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const Cha
   ENGINE_ASSIGN_OR_RETURN(std::string text, model_->chat_template->apply(messages, /*add_generation_prompt=*/true));
   GenerateParams p = params;
   p.reply_prefix = reply_opening(text);
-  std::vector<std::string> images;
-  for (const ChatMessage& m : messages) images.insert(images.end(), m.images.begin(), m.images.end());
-  if (!images.empty()) return generate_text_with_images(text, images, p);
+  std::vector<std::string> images, audio;
+  for (const ChatMessage& m : messages) {
+    images.insert(images.end(), m.images.begin(), m.images.end());
+    audio.insert(audio.end(), m.audio.begin(), m.audio.end());
+  }
+  if (!images.empty() || !audio.empty()) return generate_text_with_media(text, images, audio, p);
   return generate_text(text, /*parse_special=*/true, p);
 }
 

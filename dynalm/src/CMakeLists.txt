@@ -5,6 +5,8 @@ configure_file(common/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/common/
 add_library(dynalm_runtime STATIC
   api/json.cpp
   api/openai.cpp
+  audio/lfm3_audio.cpp
+  audio/wav.cpp
   bench/analysis.cpp
   bench/loadgen.cpp
   bench/cpu_report.cpp
