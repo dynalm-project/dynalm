@@ -807,6 +807,9 @@ Result<Engine::EmbeddingResult> Engine::embed(std::span<const std::string> input
   if (!model_->config.is_embedding()) {
     return Unsupported("this model does not support embeddings (no pooling_type configured)");
   }
+  if (model_->config.is_rerank()) {
+    return Unsupported("this model is a reranker and gives no embeddings; use /v1/rerank");
+  }
   if (inputs.empty()) return InvalidArgument("'input' must not be empty");
   const int64_t dim = model_->config.embedding_dim();
   const int64_t max_toks = std::min<int64_t>(transformer_->max_batch_tokens(), model_->config.context_length);
@@ -832,6 +835,66 @@ Result<Engine::EmbeddingResult> Engine::embed(std::span<const std::string> input
     ENGINE_RETURN_IF_ERROR(transformer_->forward_embed(tokens, *kv_, table.block_table(), vec));
     res.prompt_tokens += static_cast<int32_t>(tokens.size());
     res.embeddings.push_back(std::move(vec));
+  }
+  return res;
+}
+
+Result<Engine::RerankResult> Engine::rerank(std::string_view query, std::span<const std::string> documents) {
+  if (!model_->config.is_rerank()) {
+    return Unsupported("this model is not a reranker (pooling_type rank); use a reranker such as Qwen3-Reranker");
+  }
+  if (documents.empty()) return InvalidArgument("'documents' must not be empty");
+  const int64_t max_toks = std::min<int64_t>(transformer_->max_batch_tokens(), model_->config.context_length);
+  const std::string& tmpl = model_->rerank_template;
+
+  RerankResult res;
+  res.scores.reserve(documents.size());
+  std::lock_guard<std::mutex> lock(embed_mu_);
+  for (const std::string& doc : documents) {
+    std::vector<TokenId> tokens;
+    std::vector<int32_t> types;
+    const int64_t t0 = now_ns();
+    if (!tmpl.empty()) {
+      // llama.cpp format_rerank_template: replace {query} and {document}, then tokenize with
+      // special-token text parsed and no BOS/EOS added.
+      std::string prompt;
+      prompt.reserve(tmpl.size() + query.size() + doc.size());
+      for (size_t pos = 0; pos < tmpl.size();) {
+        if (tmpl.compare(pos, 7, "{query}") == 0) {
+          prompt += query;
+          pos += 7;
+        } else if (tmpl.compare(pos, 10, "{document}") == 0) {
+          prompt += doc;
+          pos += 10;
+        } else {
+          prompt += tmpl[pos++];
+        }
+      }
+      ENGINE_RETURN_IF_ERROR(model_->tokenizer->encode(prompt, /*add_special=*/false, /*parse_special=*/true, tokens));
+    } else {
+      size_t second = 0;
+      tokens = model_->tokenizer->encode_pair(query, doc, &second);
+      // BERT cross-encoders were trained with segment id 1 on the document (HF token_type_ids).
+      // llama.cpp adds only the segment-0 row to every token, which lowers their scores
+      // (ms-marco-MiniLM-L6-v2: 0.52 instead of 7.61 for a matching passage).
+      if (transformer_->token_type_count() >= 2) {
+        types.assign(tokens.size(), 0);
+        std::fill(types.begin() + static_cast<std::ptrdiff_t>(second), types.end(), 1);
+      }
+    }
+    tokenize_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    tokenized_.fetch_add(1, std::memory_order_relaxed);
+    if (tokens.empty()) return InvalidArgument("rerank input produced no tokens");
+    if (static_cast<int64_t>(tokens.size()) > max_toks) {
+      return InvalidArgument("rerank input has " + std::to_string(tokens.size()) + " tokens, exceeding limit " +
+                             std::to_string(max_toks));
+    }
+    KvBlockTable table(*kv_);
+    ENGINE_RETURN_IF_ERROR(table.reserve(static_cast<int64_t>(tokens.size())));
+    std::vector<float> out(static_cast<size_t>(model_->config.embedding_dim()));
+    ENGINE_RETURN_IF_ERROR(transformer_->forward_embed(tokens, *kv_, table.block_table(), out, types));
+    res.prompt_tokens += static_cast<int32_t>(tokens.size());
+    res.scores.push_back(out[0]);
   }
   return res;
 }
