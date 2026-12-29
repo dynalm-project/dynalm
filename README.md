@@ -191,6 +191,8 @@ dynalm models --available                                                       
   Mistral, Mixtral, IBM Granite, DeepSeek-V2 / V3 and the R1 distills, Qwen3-Next (CPU),
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental).
 - **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, nomic-embed-text and EmbeddingGemma.
+- **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
+  large-v3-turbo, from whisper.cpp's `ggml-*.bin` files.
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.
 - **Quantizations:** Q2_K to Q8_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS,
   MXFP4, F16, BF16 and F32.

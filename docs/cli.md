@@ -297,6 +297,37 @@ dynalm run models/qwen2.5-1.5b-instruct-q4_k_m.gguf -p "..." --spec models/qwen2
 
 ---
 
+## Speech to text
+
+### `dynalm transcribe`: audio to text with Whisper
+
+```bash
+curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
+dynalm transcribe ggml-large-v3-turbo-q8_0.bin speech.wav
+dynalm transcribe ggml-large-v3-turbo-q8_0.bin interview.wav --language de --format verbose_json
+```
+
+The model is a Whisper file in whisper.cpp's format (`ggml-*.bin` from
+[ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)): it holds the mel filters
+and the vocabulary, so nothing else is needed. Tested with large-v3-turbo in f16, q8_0 and q5_0
+([perf/stt-whisper-2026-12.md](perf/stt-whisper-2026-12.md)). The loader also takes the other
+Whisper sizes and English-only `.en` files (same format; f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0),
+but those were not tested on real files. The audio is a WAV file in any sample rate and channel
+count; it is resampled to 16 kHz mono.
+
+| Option | Meaning |
+|---|---|
+| `--language CODE` | `en`, `de`, ... or `auto` (default: detect from the first 30 s) |
+| `--translate` | translate to English |
+| `--format FORMAT` | `text` (default), `json` or `verbose_json` (segments with times) |
+| `--threads N` | CPU threads (default: the performance cores) |
+
+Decoding matches whisper.cpp's greedy path without timestamps (`whisper-cli -nt -bs 1 -bo 1 -nf`):
+30 s windows, the previous windows' text as the prompt, the same token filters. The timing line
+on stderr gives the real-time factor (processing time / audio length; below 1 is faster than
+real time). `dynalm serve --whisper FILE` serves the same model at
+`POST /v1/audio/transcriptions` ([api.md](api.md)).
+
 ## Server (OpenAI-compatible API)
 
 ### `dynalm serve`
@@ -336,6 +367,7 @@ dynalm serve <model> [options]
 | `--experts-from-disk` | Mixture-of-experts models larger than RAM: the experts are read from the model file into a RAM cache when the router picks them, the rest of the model stays in RAM. Same output as with the whole model in RAM. Runs on DynaCore's CPU kernels. [perf/moe-ssd-plan.md](perf/moe-ssd-plan.md) |
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
 | `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
+| `--whisper FILE` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations` with a Whisper model in whisper.cpp's format (see [Speech to text](#speech-to-text)). CPU only |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 
