@@ -286,6 +286,13 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     if (qwen_vl ? !c.rope.mrope() : c.architecture != "gemma4") {
       return Unsupported("--mmproj: the " + c.architecture + " text model does not take " + vc.projector + " image rows");
     }
+    // llama.cpp attends bidirectionally over an image's rows on the Gemma 4
+    // models larger than E4B (hidden 2560; E2B: 1536), which is not
+    // implemented: they are refused rather than run causally.
+    if (!qwen_vl && c.hidden_size > 2560) {
+      return Unsupported("--mmproj: image input for Gemma 4 runs on E2B / E4B only (larger models attend "
+                         "bidirectionally over images, not implemented yet)");
+    }
     if (vc.output_width() != c.input_embedding_width()) {
       return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
                              " values, the text model takes " + std::to_string(c.input_embedding_width()) +
