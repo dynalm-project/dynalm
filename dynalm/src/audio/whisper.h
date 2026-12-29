@@ -39,6 +39,7 @@ struct WhisperHparams {
 struct TranscribeOptions {
   std::string language = "auto";  // ISO code ("en"), or "auto" to detect from the first window
   bool translate = false;         // translate to English instead of transcribing
+  bool temperature_fallback = true;  // re-decode failed windows at higher temperatures (whisper-cli's default)
 };
 
 struct TranscriptSegment {
@@ -51,7 +52,8 @@ struct Transcript {
   std::string text;
   std::vector<TranscriptSegment> segments;
   double audio_seconds = 0;
-  int32_t tokens = 0;  // generated text tokens
+  int32_t tokens = 0;     // generated text tokens
+  int32_t fallbacks = 0;  // temperature fallback rounds
   double mel_ms = 0, encode_ms = 0, decode_ms = 0;
 };
 

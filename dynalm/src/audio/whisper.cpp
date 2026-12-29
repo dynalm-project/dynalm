@@ -7,6 +7,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <random>
 
 #include "api/json.h"
 #include "audio/mel.h"
@@ -644,6 +645,7 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
 
   std::vector<float> enc_out, logits, logprobs;
   std::vector<int32_t> prompt_past;
+  std::mt19937 rng(0);  // sampling at t > 0, seeded as whisper.cpp
   for (int seek = 0; seek + kDeltaMin < seek_end; seek += 100 * kWhisperChunkSeconds) {
     if (seek > 0 && seek + 500 >= seek_end) prompt_past.clear();
     t0 = std::chrono::steady_clock::now();
@@ -679,35 +681,95 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
     const size_t n_init = prompt.size() - n_ctx_prompt;
 
     decode(prompt, 0, logits);
+    const std::vector<float> first_logits = logits;
     log_softmax(logits, logprobs);
     const float no_speech = std::exp(logprobs[static_cast<size_t>(tok_nosp)]);
-    std::vector<int32_t> out;
-    double sum_logprob = 0;
-    int32_t n_past = static_cast<int32_t>(prompt.size());
-    for (int32_t i = 0; i < n_max; ++i) {
-      // whisper.cpp's filters for greedy decoding without timestamps.
-      if (out.empty()) {
-        logits[static_cast<size_t>(tok_eot)] = -kInf;
-        if (tok_space >= 0) logits[static_cast<size_t>(tok_space)] = -kInf;
+    const auto n_prompt = static_cast<int32_t>(prompt.size());
+
+    // One decode from the prompt at temperature `temp` (0 = greedy). The
+    // prompt's KV stays in place, so attempts restart from its logits.
+    struct Attempt {
+      std::vector<int32_t> out;
+      double sum_logprob = 0;
+      bool failed = false;
+      double score() const { return out.empty() ? -kInf : sum_logprob / static_cast<double>(out.size()); }
+    };
+    auto attempt = [&](float temp) {
+      Attempt a;
+      logits = first_logits;
+      int32_t n_past = n_prompt;
+      bool ended = false;
+      for (int32_t i = 0; i < n_max; ++i) {
+        if (temp > 0.0f) {
+          for (float& l : logits) l /= temp;
+        }
+        // whisper.cpp's filters for decoding without timestamps.
+        if (a.out.empty()) {
+          logits[static_cast<size_t>(tok_eot)] = -kInf;
+          if (tok_space >= 0) logits[static_cast<size_t>(tok_space)] = -kInf;
+        }
+        for (int32_t t = tok_beg; t < hp.n_vocab; ++t) logits[static_cast<size_t>(t)] = -kInf;
+        for (int32_t t : {tok_not, tok_sot, tok_nosp, tok_solm, tok_translate, tok_transcribe, tok_prev}) {
+          logits[static_cast<size_t>(t)] = -kInf;
+        }
+        for (int32_t l = 0; l < n_languages; ++l) logits[static_cast<size_t>(tok_sot + 1 + l)] = -kInf;
+        log_softmax(logits, logprobs);
+        int32_t tok = 0;
+        if (temp > 0.0f) {
+          std::vector<double> probs(logprobs.size());
+          for (size_t j = 0; j < probs.size(); ++j) probs[j] = std::exp(static_cast<double>(logprobs[j]));
+          std::discrete_distribution<int32_t> dist(probs.begin(), probs.end());
+          tok = dist(rng);
+        } else {
+          tok = static_cast<int32_t>(std::max_element(logprobs.begin(), logprobs.end()) - logprobs.begin());
+        }
+        a.sum_logprob += logprobs[static_cast<size_t>(tok)];
+        a.out.push_back(tok);
+        if (tok == tok_eot) {
+          ended = true;
+          break;
+        }
+        if (n_past + 1 >= hp.n_text_ctx) break;
+        decode({&tok, 1}, n_past, logits);
+        ++n_past;
       }
-      for (int32_t t = tok_beg; t < hp.n_vocab; ++t) logits[static_cast<size_t>(t)] = -kInf;
-      for (int32_t t : {tok_not, tok_sot, tok_nosp, tok_solm, tok_translate, tok_transcribe, tok_prev}) {
-        logits[static_cast<size_t>(t)] = -kInf;
+      // whisper.cpp's failure tests: no end of text within n_max tokens, or the
+      // last 32 tokens repeat (entropy < 2.4).
+      a.failed = !ended;
+      if (!a.failed && a.out.size() > 32) {
+        std::map<int32_t, int> counts;
+        for (size_t j = a.out.size() - 32; j < a.out.size(); ++j) ++counts[a.out[j]];
+        double entropy = 0;
+        for (const auto& [tok, c] : counts) entropy -= c / 32.0 * std::log(c / 32.0);
+        a.failed = entropy < 2.4;
       }
-      for (int32_t l = 0; l < n_languages; ++l) logits[static_cast<size_t>(tok_sot + 1 + l)] = -kInf;
-      log_softmax(logits, logprobs);
-      const auto best = static_cast<int32_t>(std::max_element(logprobs.begin(), logprobs.end()) - logprobs.begin());
-      sum_logprob += logprobs[static_cast<size_t>(best)];
-      out.push_back(best);
-      if (best == tok_eot) break;
-      if (n_past + 1 >= hp.n_text_ctx) break;
-      decode({&best, 1}, n_past, logits);
-      ++n_past;
+      return a;
+    };
+    // Temperature fallback (whisper-cli's default; --no-fallback turns it off): a
+    // failed or unlikely window (mean log-probability < -1 on speech) is decoded
+    // again at 0.2, 0.4, ... 1.0, best of 5 samples each.
+    Attempt best = attempt(0.0f);
+    for (float temp = 0.2f; opts.temperature_fallback && temp < 1.0f + 1e-6f; temp += 0.2f) {
+      const bool unlikely = best.score() < -1.0 && no_speech < 0.6f;
+      if (!best.failed && !unlikely) break;
+      // The best-scoring sample that did not fail; if all failed, the best-scoring one.
+      Attempt round;
+      bool have = false;
+      for (int s = 0; s < 5; ++s) {
+        Attempt a = attempt(temp);
+        const bool better = !have || (round.failed && !a.failed) || (round.failed == a.failed && a.score() > round.score());
+        if (better) {
+          round = std::move(a);
+          have = true;
+        }
+      }
+      best = std::move(round);
+      ++tr.fallbacks;
     }
+    const std::vector<int32_t>& out = best.out;
     tr.decode_ms += ms_since(t0);
     // whisper.cpp drops a window it judges silent (no-speech > 0.6 and mean log-probability < -1).
-    const double avg_logprob = out.empty() ? 0.0 : sum_logprob / static_cast<double>(out.size());
-    const bool silent = no_speech > 0.6f && avg_logprob < -1.0;
+    const bool silent = no_speech > 0.6f && best.score() < -1.0;
     std::vector<int32_t> past(prompt.begin() + (n_ctx_prompt > 0 ? 1 : 0), prompt.end() - static_cast<std::ptrdiff_t>(n_init));
     prompt_past = std::move(past);
     if (!silent) {

@@ -24,6 +24,7 @@ void usage() {
                "  <audio.wav>          WAV (PCM or float, any rate and channel count; resampled to 16 kHz mono)\n"
                "  --language CODE      en, de, ... or auto (default: auto)\n"
                "  --translate          translate to English\n"
+               "  --no-fallback        greedy only: no re-decoding of failed windows at higher temperatures\n"
                "  --format FORMAT      text (default), json or verbose_json (segments with times)\n"
                "  --threads N          CPU threads (default: the performance cores)\n"
                "  --dump-mel FILE      write the log-mel spectrogram ([mels][frames] float32) and exit\n"
@@ -58,6 +59,8 @@ int cmd_transcribe(std::span<const std::string_view> args) {
       if (!next(opts.language)) return usage(), 2;
     } else if (a == "--translate") {
       opts.translate = true;
+    } else if (a == "--no-fallback") {
+      opts.temperature_fallback = false;
     } else if (a == "--format") {
       if (!next(format)) return usage(), 2;
     } else if (a == "--threads" || a == "-t") {
@@ -120,9 +123,9 @@ int cmd_transcribe(std::span<const std::string_view> args) {
   }
   const double total = tr->mel_ms + tr->encode_ms + tr->decode_ms;
   std::fprintf(stderr,
-               "audio %.2f s, language %s, %d tokens | mel %.0f ms, encode %.0f ms, decode %.0f ms | "
+               "audio %.2f s, language %s, %d tokens, %d fallbacks | mel %.0f ms, encode %.0f ms, decode %.0f ms | "
                "real-time factor %.3f\n",
-               tr->audio_seconds, tr->language.c_str(), tr->tokens, tr->mel_ms, tr->encode_ms, tr->decode_ms,
+               tr->audio_seconds, tr->language.c_str(), tr->tokens, tr->fallbacks, tr->mel_ms, tr->encode_ms, tr->decode_ms,
                tr->audio_seconds > 0 ? total / 1000.0 / tr->audio_seconds : 0.0);
   return 0;
 }
