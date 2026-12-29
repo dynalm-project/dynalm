@@ -617,7 +617,9 @@ inline std::vector<uint8_t> tiny_nomic_bert_gguf(uint32_t seed = 17) {
 // `cross_encoder`: a BERT reranker as ms-marco-MiniLM converts: no pooling_type, a pooler
 // (cls.weight / cls.bias, tanh) and a one-label classifier stored as [hidden], EOS between
 // and after the pair, and token types used for the document.
-inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_encoder = false) {
+// `pos_rows`: rows of the position table (context_length is always 128).
+inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_encoder = false,
+                                               uint64_t pos_rows = 128) {
   GgufWriter w;
   const std::string a = "bert";
   constexpr int32_t kLayers = 2, kHidden = 128, kHeads = 4, kFfn = 256, kCtx = 128;
@@ -665,7 +667,8 @@ inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_en
 
   w.tensor("token_embd.weight", 8, {kHidden, vocab}, q8_0_bytes(rnd(kHidden * vocab, 0.5f)));
   w.tensor("token_types.weight", 0, {kHidden, 2}, f32_bytes(rnd(kHidden * 2, 0.1f)));
-  w.tensor("position_embd.weight", 0, {kHidden, kCtx}, f32_bytes(rnd(kHidden * kCtx, 0.05f)));
+  w.tensor("position_embd.weight", 0, {kHidden, pos_rows},
+           f32_bytes(rnd(kHidden * pos_rows, 0.05f)));
   w.tensor("token_embd_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
   w.tensor("token_embd_norm.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
   for (int l = 0; l < kLayers; ++l) {
