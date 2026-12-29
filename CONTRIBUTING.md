@@ -17,7 +17,7 @@ welcome.
   especially ARM64 (Linux boards and servers, Apple Silicon, Windows on ARM).
 - **Pick an open item** from [ROADMAP.md](ROADMAP.md). Good first areas:
   - NEON kernels for Q2_K, Q3_K and Q5_K;
-  - the remaining IQ quantization types (IQ1_M, IQ2_XS, IQ2_S).
+  - the remaining IQ quantization type (IQ1_M).
 
 ## Building
 

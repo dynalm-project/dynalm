@@ -291,6 +291,43 @@ void dequantize_iq3_xxs(const BlockIQ3_XXS* x, float* y, int64_t nb) {
   }
 }
 
+void dequantize_iq2_xs(const BlockIQ2_XS* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(x[i].d);
+    for (int ib32 = 0; ib32 < kQK_K / 32; ++ib32) {
+      const float db[2] = {d * (0.5f + static_cast<float>(x[i].scales[ib32] & 0xf)) * 0.25f,
+                           d * (0.5f + static_cast<float>(x[i].scales[ib32] >> 4)) * 0.25f};
+      for (int l = 0; l < 4; ++l, y += 8) {
+        const uint16_t q = x[i].qs[4 * ib32 + l];
+        const auto* grid = reinterpret_cast<const uint8_t*>(&k_iq2xs_grid[q & 511]);
+        const uint8_t signs = k_ksigns_iq2xs[q >> 9];
+        for (int j = 0; j < 8; ++j) {
+          y[j] = db[l / 2] * grid[j] * ((signs & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+        }
+      }
+    }
+  }
+}
+
+void dequantize_iq2_s(const BlockIQ2_S* x, float* y, int64_t nb) {
+  for (int64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(x[i].d);
+    const uint8_t* qs = x[i].qs;
+    const uint8_t* signs = x[i].qs + kQK_K / 8;
+    for (int ib32 = 0; ib32 < kQK_K / 32; ++ib32, qs += 4, signs += 4) {
+      const float db[2] = {d * (0.5f + static_cast<float>(x[i].scales[ib32] & 0xf)) * 0.25f,
+                           d * (0.5f + static_cast<float>(x[i].scales[ib32] >> 4)) * 0.25f};
+      for (int l = 0; l < 4; ++l, y += 8) {
+        const int idx = qs[l] | ((x[i].qh[ib32] << (8 - 2 * l)) & 0x300);
+        const auto* grid = reinterpret_cast<const uint8_t*>(&k_iq2s_grid[idx]);
+        for (int j = 0; j < 8; ++j) {
+          y[j] = db[l / 2] * grid[j] * ((signs[l] & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+        }
+      }
+    }
+  }
+}
+
 void dequantize_iq3_s(const BlockIQ3_S* x, float* y, int64_t nb) {
   for (int64_t i = 0; i < nb; ++i) {
     const float d = fp16_to_fp32(x[i].d);
