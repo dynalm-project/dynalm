@@ -60,7 +60,8 @@ int main() {
   // Case-insensitive lookup, aliases and family defaults.
   check(find_registry_entry("Qwen3:4B") == find_registry_entry("qwen3:4b"), "case-insensitive name");
   for (const char* a : {"qwen3", "qwen:4b", "qwen2.5", "llama", "llama:1b", "llama:3b", "llama3.2", "gemma",
-                        "gemma:270m", "gemma:1b", "gemma3", "smollm2", "granite3.1-moe", "phi3.5", "phi"}) {
+                        "gemma:270m", "gemma:1b", "gemma3", "smollm2", "granite3.1-moe", "phi3.5", "phi",
+                        "all-minilm", "bge-m3", "qwen3-embedding", "qwen3-reranker"}) {
     check(find_registry_entry(a) != nullptr, std::string("alias without an entry: ") + a);
   }
   check(find_registry_entry("no-such-model:1b") == nullptr, "unknown name resolves");

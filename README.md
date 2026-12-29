@@ -190,7 +190,12 @@ dynalm models --available                                                       
 - **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–3, Phi-3 / 3.5 / 4-mini,
   Mistral, Mixtral, IBM Granite, DeepSeek-V2 / V3 and the R1 distills, Qwen3-Next (CPU),
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental).
-- **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, nomic-embed-text and EmbeddingGemma.
+- **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, all-MiniLM, bge-m3, nomic-embed-text,
+  EmbeddingGemma (not EmbeddingGemma-2 yet) and Qwen3-Embedding. Names: `all-minilm`, `bge-m3`,
+  `qwen3-embedding`.
+- **Rerankers** (`/v1/rerank`, llama.cpp-compatible, CPU): Qwen3-Reranker (`qwen3-reranker:0.6b`,
+  `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
+  ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
 - **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
   large-v3-turbo, from whisper.cpp's `ggml-*.bin` files.
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.

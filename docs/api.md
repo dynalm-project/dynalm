@@ -15,7 +15,8 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | :--- | :---: | :--- |
 | `POST /v1/chat/completions` | Inference | OpenAI-compliant chat completions with the model's chat template; `"stream": true` provides Server-Sent Events (SSE) chunk streaming. |
 | `POST /v1/completions` | Inference | Plain-text raw prompt completion with sampling controls. |
-| `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert`), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
+| `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert` including bge-m3, Qwen3-Embedding), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
+| `POST /v1/rerank` | Reranking | llama.cpp-compatible reranking for reranker models (Qwen3-Reranker, BERT cross-encoders): relevance of each document to a query, sorted. Also at `/rerank`, `/v1/reranking`, `/reranking`. |
 | `POST /v1/audio/transcriptions` | Speech to text | OpenAI-compatible transcription with a Whisper model (`dynalm serve <model> --whisper FILE`): multipart `file` (WAV), `language`, `response_format` `json`, `text` or `verbose_json`. `POST /v1/audio/translations` translates to English. |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
@@ -208,8 +209,9 @@ When `"stream": true` is requested:
 ## Embeddings (`POST /v1/embeddings`)
 
 For embedding models (`gemma-embedding`, e.g. `ggml-org/embeddinggemma-300M-GGUF`,
-`nomic-bert`, e.g. `nomic-ai/nomic-embed-text-v1.5-GGUF`, and
-`bert`, e.g. `ggml-org/bge-small-en-v1.5-Q8_0-GGUF`),
+`nomic-bert`, e.g. `nomic-ai/nomic-embed-text-v1.5-GGUF`,
+`bert`, e.g. `ggml-org/bge-small-en-v1.5-Q8_0-GGUF`, `all-minilm`, `bge-m3`, and Qwen3 embedding
+models, e.g. `qwen3-embedding`),
 `POST /v1/embeddings` accepts `input` as a single string or an array of strings and returns
 L2-normalized vectors in OpenAI's response format:
 
@@ -225,6 +227,42 @@ curl http://127.0.0.1:8000/v1/embeddings \
 - Only `encoding_format: "float"` is supported; `dimensions` truncation is refused with `400`.
 - Calling `/v1/embeddings` on a generative-only model, or `/v1/chat/completions` /
   `/v1/completions` on an embedding-only model, returns `400`.
+
+---
+
+## Reranking (`POST /v1/rerank`)
+
+For reranker models (`qwen3-reranker:0.6b`, `qwen3-reranker:4b`, or a BERT cross-encoder such as
+ms-marco-MiniLM converted with llama.cpp's `convert_hf_to_gguf.py`), `POST /v1/rerank` scores each
+document against the query and returns them best first, in the form llama.cpp's server uses:
+
+```bash
+curl http://127.0.0.1:8000/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "What is the capital of France?",
+    "documents": ["Paris is the capital of France.", "Bananas are rich in potassium."],
+    "top_n": 2
+  }'
+```
+
+```json
+{"model": "qwen3-reranker:0.6b", "object": "list",
+ "results": [{"index": 0, "relevance_score": 0.99747616052627563},
+             {"index": 1, "relevance_score": 1.3975521142128855e-05}],
+ "usage": {"prompt_tokens": 170, "total_tokens": 170}}
+```
+
+- `documents` (or `texts`) is a non-empty array of strings; `top_n` (optional) keeps the best `n`.
+- With `texts` instead of `documents` (the TEI form), the response is the bare array
+  `[{"index", "score"}]`, and `"return_text": true` adds each document's `text`.
+- Qwen3 rerankers give a probability (softmax over "yes" / "no"); BERT cross-encoders give the raw
+  logit. The query and document are joined by the model's rerank template, else
+  `[CLS] query [SEP] document [SEP]`. BERT cross-encoders get segment id 1 on the document, as they
+  were trained; llama.cpp leaves it at 0, which changes their scores
+  ([perf/embed-rerank-2026-12.md](perf/embed-rerank-2026-12.md)).
+- Calling `/v1/rerank` on a model that is not a reranker, or `/v1/embeddings` on a reranker,
+  returns `400`.
 
 ---
 

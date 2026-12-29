@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cmath>
+#include <optional>
 #include <string>
 
 #include "model/architectures.h"
@@ -55,6 +56,15 @@ class BertArchitecture final : public ModelArchitecture {
     c.post_norm = true;
     c.token_embd_norm = w.has(TensorRole::kTokenEmbdNorm);
     return Status::Ok();
+  }
+
+  // XLM-RoBERTa conversions (bge-m3) store the single token-type row as [hidden]: make it [1, hidden].
+  Status prepare_weights(const ModelConfig& c, TensorRegistry& w) const override {
+    const Tensor* tt = w.find(TensorRole::kTokenTypes);
+    if (tt == nullptr || tt->shape().rank() != 1 || tt->shape()[0] != c.hidden_size) return Status::Ok();
+    std::optional<Tensor> t = w.take(TensorRole::kTokenTypes);
+    ENGINE_ASSIGN_OR_RETURN(Tensor r, t->reshape(TensorShape{1, c.hidden_size}));
+    return w.add(TensorRole::kTokenTypes, -1, std::move(r));
   }
 
   Status validate(const ModelConfig& c, const TensorRegistry& w) const override {
