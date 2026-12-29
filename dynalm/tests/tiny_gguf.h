@@ -381,9 +381,11 @@ inline std::vector<uint8_t> tiny_model_gguf(const TinyModelSpec& m = {}) { retur
 // rope_freqs, base 1M); layers 2 and 3 share the KV of layers 0 and 1; FFN
 // widths 64 / 96 / 64 / 96; per-layer inputs of 8; layer output scales; final
 // soft-cap 30. Tokenizer: gemma4 (SentencePiece-style BPE): the 256 <0xXX>
-// byte tokens, U+2581, "a" "b" "c", merges "a b", "▁ ab", and "\n\n" whole.
+// byte tokens, U+2581, "a" "b" "c", merges "a b", "▁ ab", and "\n\n" whole;
+// the image markers <|image> <image|> <|image|>.
 inline std::vector<std::string> tiny_gemma4_tokens() {
-  std::vector<std::string> toks = {"<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"};
+  std::vector<std::string> toks = {"<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>", "<|image>", "<image|>",
+                                   "<|image|>"};
   for (int b = 0; b < 256; ++b) {
     char name[8];
     std::snprintf(name, sizeof(name), "<0x%02X>", b);
@@ -421,8 +423,8 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
   w.kv_bools(a + ".attention.sliding_window_pattern", {true, false, true, false});
   const std::vector<std::string> toks = tiny_gemma4_tokens();
   std::vector<int32_t> types(toks.size(), 1);
-  for (size_t i = 0; i < 6; ++i) types[i] = 3;
-  for (size_t i = 6; i < 6 + 256; ++i) types[i] = 6;  // byte tokens
+  for (size_t i = 0; i < 9; ++i) types[i] = 3;
+  for (size_t i = 9; i < 9 + 256; ++i) types[i] = 6;  // byte tokens
   w.kv_str("tokenizer.ggml.model", "gemma4");
   w.kv_strs("tokenizer.ggml.tokens", toks);
   w.kv_i32s("tokenizer.ggml.token_type", types);
@@ -476,6 +478,57 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
     w.tensor(p + "post_norm.weight", 0, {H}, f32_bytes(ones(H)));
     w.tensor(p + "layer_output_scale.weight", 0, {1}, f32_bytes({0.5f + 0.1f * static_cast<float>(l)}));
   }
+  return w.bytes();
+}
+
+// A tiny gemma4v mmproj for tiny_gemma4_gguf (projection to 64): patch 4,
+// width 32 (2 heads of 16), FFN 64, 2 layers, 3 x 3 pooling, x / y position
+// tables of 32; attn_q of layer 0 and the projection carry clamps.
+inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37) {
+  GgufWriter w;
+  constexpr uint64_t E = 32, F = 64, PS = 4, SIDE = 32, P = 64, HD = 16;
+  w.kv_str("general.architecture", "clip");
+  w.kv_str("clip.vision.projector_type", "gemma4v");
+  w.kv_bool("clip.has_vision_encoder", true);
+  w.kv_bool("clip.use_gelu", true);
+  w.kv_u32("clip.vision.image_size", static_cast<uint32_t>(PS * SIDE));
+  w.kv_u32("clip.vision.patch_size", static_cast<uint32_t>(PS));
+  w.kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(E));
+  w.kv_u32("clip.vision.feed_forward_length", static_cast<uint32_t>(F));
+  w.kv_u32("clip.vision.block_count", 2);
+  w.kv_u32("clip.vision.attention.head_count", 2);
+  w.kv_u32("clip.vision.projection_dim", static_cast<uint32_t>(P));
+  w.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  w.kv_f32s("clip.vision.image_mean", {0.0f, 0.0f, 0.0f});
+  w.kv_f32s("clip.vision.image_std", {1.0f, 1.0f, 1.0f});
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("v.patch_embd.weight", 0, {PS, PS, 3, E}, f32_bytes(rnd(PS * PS * 3 * E, 0.2f)));
+  w.tensor("v.position_embd.weight", 0, {E, SIDE, 2}, f32_bytes(rnd(E * SIDE * 2, 0.1f)));
+  for (int l = 0; l < 2; ++l) {
+    const std::string p = "v.blk." + std::to_string(l) + ".";
+    for (const char* n : {"ln1", "ln2", "attn_post_norm", "ffn_post_norm"}) w.tensor(p + n + ".weight", 0, {E}, f32_bytes(ones(E)));
+    w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+    w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+    for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) w.tensor(p + n + ".weight", 8, {E, E}, q8_0_bytes(rnd(E * E, 0.2f)));
+    w.tensor(p + "ffn_gate.weight", 8, {E, F}, q8_0_bytes(rnd(E * F, 0.2f)));
+    w.tensor(p + "ffn_up.weight", 8, {E, F}, q8_0_bytes(rnd(E * F, 0.2f)));
+    w.tensor(p + "ffn_down.weight", 8, {F, E}, q8_0_bytes(rnd(F * E, 0.15f)));
+  }
+  w.tensor("v.blk.0.attn_q.input_min", 0, {1}, f32_bytes({-0.5f}));
+  w.tensor("v.blk.0.attn_q.input_max", 0, {1}, f32_bytes({0.5f}));
+  w.tensor("mm.input_projection.weight", 8, {E, P}, q8_0_bytes(rnd(E * P, 0.2f)));
+  w.tensor("mm.input_projection.output_min", 0, {1}, f32_bytes({-0.3f}));
+  w.tensor("mm.input_projection.output_max", 0, {1}, f32_bytes({0.3f}));
   return w.bytes();
 }
 

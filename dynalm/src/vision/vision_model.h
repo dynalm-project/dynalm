@@ -4,10 +4,14 @@
 // image in, one row per image token out, for the text model to take in place
 // of token embeddings (model/media.h).
 //
-// Supported projector: qwen3vl_merger (Qwen3-VL, also used by Qwen3.5 and
-// Qwen4 mmproj files): a ViT with 2-D RoPE and learned position embeddings,
-// 2x2 patch merging, and deepstack features from some vision layers. The
-// encoder runs on DynaCore's CPU device with its own threads, serialized.
+// Supported projectors:
+// - qwen3vl_merger (Qwen3-VL, also used by Qwen3.5 and Qwen4 mmproj files): a
+//   ViT with 2-D RoPE and learned position embeddings, 2x2 patch merging, and
+//   deepstack features from some vision layers;
+// - gemma4v (Gemma 4): an RMS-norm ViT with per-head Q/K norms, V norm, 2-D
+//   NeoX RoPE, clamped linears and x / y position tables, average pooling of
+//   n x n patches and a projection to the text width.
+// The encoder runs on DynaCore's CPU device with its own threads, serialized.
 
 #include <array>
 #include <memory>
@@ -34,6 +38,10 @@ struct VisionConfig {
   float mean[3] = {0.5f, 0.5f, 0.5f}, std[3] = {0.5f, 0.5f, 0.5f};
   std::vector<int32_t> deepstack;  // vision layers whose output feeds a deepstack merger, ascending
   int64_t min_pixels = 0, max_pixels = 0;
+  bool round_half_even = true;  // the sizing rule's rounding (Qwen-VL: Python round)
+  float rope_theta = 10000.0f;
+  // Text-side markers around an image's rows, and the token at its rows.
+  std::string image_begin, image_end, image_pad;
   // Values per output row: the merger's and each deepstack merger's.
   int64_t output_width() const { return static_cast<int64_t>(proj_dim) * (1 + static_cast<int64_t>(deepstack.size())); }
 };
@@ -65,6 +73,21 @@ class VisionModel {
     TensorView norm_w, norm_b, fc1_w, fc1_b, fc2_w, fc2_b;
   };
   Status bind(const gguf::GgufFile& f);
+  Status bind_gemma4v(const gguf::GgufFile& f);
+  Result<MediaSegment> encode_gemma4v(std::span<const float> planar, int32_t width, int32_t height);
+  // Gemma 4 clamped linear: y = clamp(clamp(x) W^T) (x unchanged).
+  struct Linear {
+    TensorView w;
+    float in_min = -3.4e38f, in_max = 3.4e38f, out_min = -3.4e38f, out_max = 3.4e38f;
+  };
+  void clamped(const Linear& lin, const TensorView& x, const TensorView& y);
+  struct G4Layer {
+    TensorView ln1, ln2, attn_post_norm, ffn_post_norm, q_norm, k_norm;
+    Linear q, k, v, o, gate, up, down;
+  };
+  std::vector<G4Layer> g4_;
+  std::vector<float> clamp_buf_;
+  Linear g4_proj_;
   void merger(const Merger& mg, const TensorView& in, int64_t rows, const TensorView& out, std::vector<float>& tmp);
 
   VisionConfig cfg_;

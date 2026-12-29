@@ -1766,6 +1766,63 @@ void test_gemma4(const std::filesystem::path& dir) {
   test_basic_and_isolation(**a, "gemma4");
 }
 
+// Gemma 4 image input: the tiny gemma4v encoder against tools/ref_gemma4v.py
+// (fp64 NumPy port of llama.cpp's graph, clamps included) on fixed pixels;
+// the Gemma 4 sizing rule (std::round, 48-pixel alignment for patch 16 and
+// 3 x 3 pooling); a chat request with an image on the tiny Gemma 4 runs and
+// repeats, with <|image> rows <image|> in the prompt.
+void test_gemma4_vision(const std::filesystem::path& dir) {
+  const std::string model = (dir / "tiny-gemma4-v.gguf").string();
+  const std::string mmproj = (dir / "tiny-gemma4v-mmproj.gguf").string();
+  CHECK(test::write_file(model, test::tiny_gemma4_gguf()));
+  CHECK(test::write_file(mmproj, test::tiny_gemma4v_mmproj_gguf()));
+  {
+    auto vm = vision::VisionModel::load(mmproj, 2);
+    if (!vm.ok()) std::fprintf(stderr, "gemma4v: %s\n", vm.status().to_string().c_str());
+    CHECK(vm.ok());
+    CHECK((*vm)->config().image_begin == "<|image>" && (*vm)->config().merge == 3);
+    std::vector<float> px(3 * 24 * 24);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = (std::sin(0.05f * static_cast<float>(i)) + 1.0f) * 0.5f;
+    auto seg = (*vm)->encode_pixels(px, 24, 24);
+    CHECK(seg.ok() && seg->grid_w == 2 && seg->grid_h == 2 && seg->embd.size() == 4 * 64);
+    const std::pair<size_t, float> kRef[] = {{0, -0.300000f}, {1, 0.092635f},  {2, -0.300000f}, {3, 0.300000f},
+                                             {64, -0.300000f}, {100, 0.300000f}, {200, 0.227450f}, {255, 0.300000f}};
+    const double kRefSum = 13.755842;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 1e-3);
+  }
+  // llama.cpp's sizes for gemma-4 (patch 16, 3 x 3 pooling: 48-pixel steps, 70..280 tokens).
+  const int64_t area = 48 * 48;
+  CHECK(vision::smart_resize_size({640, 488}, 48, 70 * area, 280 * area, false).width == 624);
+  CHECK(vision::smart_resize_size({640, 488}, 48, 70 * area, 280 * area, false).height == 480);
+
+  EngineOptions o;
+  o.model_path = model;
+  o.mmproj_path = mmproj;
+  o.backend = DeviceKind::kCpu;
+  o.threads = 2;
+  o.kv_tokens = 512;
+  o.int8_decode_rows = 0;
+  auto e = Engine::create(o);
+  if (!e.ok()) std::fprintf(stderr, "gemma4 vision engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok() && (*e)->has_vision());
+  std::vector<uint8_t> rgb(48 * 48 * 3);
+  for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 29) % 253);
+  const std::vector<uint8_t> bmp = test::bmp_bytes(48, 48, rgb);
+  const std::string image(bmp.begin(), bmp.end());
+  ChatMessage msg{"user", std::string(kMediaMarker) + "ab c", {image}};
+  auto n = (*e)->image_tokens(std::span(&image, 1));
+  CHECK(n.ok() && *n == 9 * 9 + 2);  // 48 x 48 raised to the 70-token minimum: 108 x 108, 9 x 9 pooled rows
+  auto sa = (*e)->generate_chat({&msg, 1}, greedy(6));
+  auto sb = (*e)->generate_chat({&msg, 1}, greedy(6));
+  if (!sa.ok()) std::fprintf(stderr, "gemma4 image chat: %s\n", sa.status().to_string().c_str());
+  CHECK(sa.ok() && sb.ok());
+  const Out a = drain(*sa), b = drain(*sb);
+  CHECK(a.error.ok() && a.text == b.text);
+}
+
 // DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
 // experts; V3: sigmoid routing with a selection bias): the tiny model runs on
 // the CPU, the legacy attn_kv_b layout gives the same text as attn_k_b /
@@ -3570,8 +3627,9 @@ int main() {
     std::printf("  image input (Qwen3-VL): M-RoPE kernel == formula, image positions, sizing and resize, image rows "
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_gemma4(dir);
+    test_gemma4_vision(dir);
     std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
-                "chunked == one pass, isolation\n");
+                "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);

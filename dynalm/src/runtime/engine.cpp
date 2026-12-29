@@ -282,8 +282,16 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     }
     ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
     const vision::VisionConfig& vc = e->vision_->config();
-    if (!c.rope.mrope()) {
-      return Unsupported("--mmproj: the " + c.architecture + " text model does not take Qwen-VL image rows");
+    const bool qwen_vl = vc.projector == "qwen3vl_merger";
+    if (qwen_vl ? !c.rope.mrope() : c.architecture != "gemma4") {
+      return Unsupported("--mmproj: the " + c.architecture + " text model does not take " + vc.projector + " image rows");
+    }
+    // llama.cpp attends bidirectionally over an image's rows on the Gemma 4
+    // models larger than E4B (hidden 2560; E2B: 1536), which is not
+    // implemented: they are refused rather than run causally.
+    if (!qwen_vl && c.hidden_size > 2560) {
+      return Unsupported("--mmproj: image input for Gemma 4 runs on E2B / E4B only (larger models attend "
+                         "bidirectionally over images, not implemented yet)");
     }
     if (vc.output_width() != c.input_embedding_width()) {
       return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
@@ -815,11 +823,14 @@ Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tok
     std::string_view prompt, std::span<const std::string> images) {
   if (!vision_) return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
   const Tokenizer& tok = *model_->tokenizer;
-  // Qwen-VL: <|vision_start|> image rows <|vision_end|>, as llama.cpp's mtmd lays them out.
-  const TokenId begin = tok.find_token("<|vision_start|>"), end = tok.find_token("<|vision_end|>");
-  const TokenId pad = tok.find_token("<|image_pad|>");
+  // <begin> image rows <end>, as llama.cpp's mtmd lays them out (Qwen-VL:
+  // <|vision_start|> <|vision_end|>; Gemma 4: <|image> <image|>).
+  const vision::VisionConfig& vc = vision_->config();
+  const TokenId begin = tok.find_token(vc.image_begin), end = tok.find_token(vc.image_end);
+  const TokenId pad = tok.find_token(vc.image_pad);
   if (begin == kNoToken || end == kNoToken || pad == kNoToken) {
-    return Unsupported("image input: the vocabulary has no <|vision_start|> / <|vision_end|> / <|image_pad|> tokens");
+    return Unsupported("image input: the vocabulary has no " + vc.image_begin + " / " + vc.image_end + " / " +
+                       vc.image_pad + " tokens");
   }
   auto media = std::make_shared<MediaInput>();
   media->width = model_->config.input_embedding_width();
@@ -857,6 +868,7 @@ Result<int32_t> Engine::image_tokens(std::span<const std::string> images) const 
   if (!vision_) return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
   int32_t n = 0;
   const int32_t align = vision_->config().patch_size * vision_->config().merge;
+  // Each image row is one merged (Qwen-VL) or pooled (Gemma 4) block of patches.
   for (const std::string& b : images) {
     ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
                                                       reinterpret_cast<const uint8_t*>(b.data()), b.size())));

@@ -39,7 +39,9 @@ struct ImageSize {
 // The Qwen-VL "smart resize": the size nearest the image's, aligned to
 // `align` on both edges, scaled to keep width * height in [min_pixels,
 // max_pixels] (llama.cpp's calc_size_preserved_ratio with round half even).
-ImageSize smart_resize_size(ImageSize in, int32_t align, int64_t min_pixels, int64_t max_pixels);
+// `round_half_even`: Python's round (Qwen-VL) or std::round (Gemma 4).
+ImageSize smart_resize_size(ImageSize in, int32_t align, int64_t min_pixels, int64_t max_pixels,
+                            bool round_half_even = true);
 
 // Planar float pixels [3][height][width]: (v / 255 - mean[c]) / std[c].
 std::vector<float> normalize_planar(const RgbImage& img, const float mean[3], const float std[3]);
