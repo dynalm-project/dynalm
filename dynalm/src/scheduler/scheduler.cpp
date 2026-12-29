@@ -150,6 +150,8 @@ Scheduler::Scheduler(Transformer& model, KvBlockPool& kv, const Tokenizer& token
   mixed_prefill_budget_ = config_.prefill_token_budget;
   batch_.reserve(static_cast<size_t>(config_.max_running));
   batch_owner_.reserve(static_cast<size_t>(config_.max_running));
+  recurrent_ = model_.config().delta_net.enabled();
+  if (recurrent_ && !model_.recurrent_checkpoints()) config_.enable_prefix_cache = false;
   if (config_.enable_prefix_cache) {
     prefix_cache_ = config_.prefix_cache_kind == PrefixCacheKind::kRadix
                          ? make_radix_prefix_cache(kv_, config_.prefix_cache_max_blocks)
@@ -213,6 +215,15 @@ void Scheduler::emit_final(Entry& e) {
 }
 
 void Scheduler::retire(Entry& e) {
+  if (recurrent_) {
+    // Its state after the last block boundary it passed while decoding
+    // becomes a checkpoint (the next chat turn starts with these tokens).
+    const SequenceStatus s = e.seq->status();
+    if (s == SequenceStatus::kFinished || s == SequenceStatus::kCancelled) {
+      model_.commit_recurrent_stage(e.id, e.seq->tokens());
+    }
+    model_.release_recurrent(e.id);
+  }
   if (draft_ != nullptr) draft_->release(e.id);
   if (eagle_ != nullptr) eagle_->release(e.id);
   switch (e.seq->status()) {
@@ -322,6 +333,15 @@ void Scheduler::admit(int64_t now) {
       const int64_t t0 = now_ns();
       match = prefix_cache_->lookup(e.seq->tokens(), static_cast<int32_t>(e.seq->tokens().size()) - 1);
       stats_.prefix_lookup_ms += static_cast<double>(now_ns() - t0) * 1e-6;
+      if (recurrent_) {
+        // The recurrent state exists only at checkpoints: reuse the KV up to
+        // the longest one (a block boundary) and give the other blocks back.
+        const int32_t n = model_.find_recurrent_checkpoint(e.seq->tokens(), match.tokens);
+        const auto keep = static_cast<size_t>(n / bs);
+        for (size_t i = keep; i < match.blocks.size(); ++i) kv_.release(match.blocks[i]);
+        match.blocks.resize(std::min(keep, match.blocks.size()));
+        match.tokens = n;
+      }
     }
     // Admission control: the remaining pending tokens plus one block of
     // headroom must fit now, so admitted sequences rarely need preemption.
@@ -334,6 +354,11 @@ void Scheduler::admit(int64_t now) {
     if (kv_.free_blocks() < need_blocks && !running_.empty()) {
       for (int32_t b : match.blocks) kv_.release(b);  // give the references back
       break;
+    }
+    if (recurrent_ && e.seq->num_computed() == 0) {
+      if (match.tokens > 0) model_.restore_recurrent_checkpoint(e.id, e.seq->tokens(), match.tokens);
+      const int32_t p = (e.seq->prompt_len() - 1) / bs * bs;
+      e.rec_ckpt_pos = prefix_cache_ && p > match.tokens ? p : 0;
     }
     if (match.tokens > 0) {
       e.seq->adopt_prefix(match.blocks, match.tokens);
@@ -532,6 +557,8 @@ bool Scheduler::step() {
         batch_.push_back({e->seq->tokens().subspan(static_cast<size_t>(start), static_cast<size_t>(n)), start,
                           e->seq->block_table(), n == e->seq->pending()});
       }
+      batch_.back().seq_id = e->id;
+      if (e->rec_ckpt_pos > start && e->rec_ckpt_pos <= start + n) batch_.back().snapshot_at = e->rec_ckpt_pos;
       batch_owner_.push_back(e);
       used += n;
     }
@@ -673,6 +700,15 @@ bool Scheduler::step() {
     if (was_decode) e.last_step = step_no;
     if (batch_[b].want_logits) e.last_token_ns = now_ns();
     if (config_.trace && !was_decode) e.trace.prefill_forward_ms += fwd_ms;
+    if (recurrent_ && prefix_cache_) {
+      const int32_t done = e.seq->num_computed();
+      if (e.rec_ckpt_pos > 0 && done >= e.rec_ckpt_pos) {  // this pass took its snapshot
+        model_.save_recurrent_checkpoint(e.id, e.seq->tokens().first(static_cast<size_t>(e.rec_ckpt_pos)));
+        e.rec_ckpt_pos = 0;
+      } else if (was_decode && done % kv_.geometry().block_size == 0) {
+        model_.stage_recurrent(e.id);
+      }
+    }
     if (prefix_cache_) {
       // Offer newly completed (hence immutable) blocks for reuse.
       const int32_t full = e.seq->num_computed() / kv_.geometry().block_size;

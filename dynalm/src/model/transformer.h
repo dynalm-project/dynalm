@@ -115,6 +115,36 @@ class Transformer {
   // from a wrong state).
   void set_recurrent_slots(int32_t n) { rec_slots_ = std::max(1, n); }
 
+  // Recurrent-state checkpoints (Gated DeltaNet models): a copy of a
+  // sequence's state after exactly the tokens of a prefix, so a later prompt
+  // with that prefix starts from it instead of position 0 (its KV comes from
+  // the prefix cache). At most `n` are kept, least recently used dropped;
+  // 0 = off. Sequences are named by SeqBatch::seq_id.
+  void set_recurrent_checkpoints(int32_t n);
+  bool recurrent_checkpoints() const { return rec_ckpt_max_ > 0; }
+  // Saves sequence `seq_id`'s state as it was after exactly `prefix`: its
+  // current state, or the copy its last pass took at SeqBatch::snapshot_at.
+  void save_recurrent_checkpoint(uint64_t seq_id, std::span<const TokenId> prefix);
+  // Copies sequence `seq_id`'s current state aside (overwriting the previous
+  // copy); commit_recurrent_stage saves that copy as a checkpoint later.
+  void stage_recurrent(uint64_t seq_id);
+  // Saves the staged copy of `seq_id` (taken after tokens[0, p)) as a
+  // checkpoint of tokens[0, p).
+  void commit_recurrent_stage(uint64_t seq_id, std::span<const TokenId> tokens);
+  // The longest checkpoint that is a prefix of `tokens`, at most `max_tokens`
+  // long; 0 = none.
+  int32_t find_recurrent_checkpoint(std::span<const TokenId> tokens, int32_t max_tokens) const;
+  // Starts sequence `seq_id` from that checkpoint; returns its length (0 =
+  // none, and nothing changes).
+  int32_t restore_recurrent_checkpoint(uint64_t seq_id, std::span<const TokenId> tokens, int32_t max_tokens);
+  // Drops sequence `seq_id`'s state and staged copy (it is finished).
+  void release_recurrent(uint64_t seq_id);
+  struct RecurrentCheckpointStats {
+    uint64_t saved = 0, restored = 0, restored_tokens = 0;
+    int32_t kept = 0;
+  };
+  const RecurrentCheckpointStats& recurrent_checkpoint_stats() const { return rec_ckpt_stats_; }
+
   void set_profiling(bool on) { profiling_ = on; }
   const ForwardProfile& profile() const { return profile_; }
   void reset_profile() { profile_ = ForwardProfile{}; }
@@ -262,9 +292,9 @@ class Transformer {
   int32_t num_qsa_ = 0;
   std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
   std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
-  // Per-sequence DeltaNet state, keyed by the sequence's first KV block: a
-  // live sequence owns its blocks (hybrid models run without prefix sharing),
-  // and a sequence that starts again at position 0 starts a fresh state.
+  // Per-sequence DeltaNet state, keyed by SeqBatch::seq_id (or, without one,
+  // by the sequence's first KV block). A sequence that starts again at
+  // position 0 starts a fresh state.
   struct RecurrentState {
     int32_t next_pos = 0;  // -1 while a forward pass is updating it
     uint64_t last_use = 0;
@@ -278,7 +308,22 @@ class Transformer {
     std::vector<std::vector<uint16_t>> idx_raw;
     std::vector<std::vector<float>> idx_pool;
   };
-  std::unordered_map<int32_t, RecurrentState> rec_states_;
+  std::unordered_map<uint64_t, RecurrentState> rec_states_;
+  std::unordered_map<uint64_t, RecurrentState> rec_staged_;  // stage_recurrent copies
+  std::unordered_map<uint64_t, RecurrentState> rec_snap_;    // SeqBatch::snapshot_at copies
+  std::vector<RecurrentState*> batch_snap_;  // per sequence of the current batch, or null
+  std::vector<int64_t> batch_snap_t_;        // the batch token after which it is taken
+  std::vector<int32_t> batch_snap_pos_;      // its position (SeqBatch::snapshot_at)
+  struct RecurrentCheckpoint {
+    std::vector<TokenId> tokens;  // the prefix the state holds
+    RecurrentState state;
+    uint64_t last_use = 0;
+  };
+  std::vector<RecurrentCheckpoint> rec_ckpts_;
+  int32_t rec_ckpt_max_ = 0;
+  uint64_t rec_ckpt_clock_ = 0;
+  RecurrentCheckpointStats rec_ckpt_stats_;
+  void keep_checkpoint(const RecurrentState& st, std::span<const TokenId> prefix);
   std::vector<RecurrentState*> batch_rec_;  // per sequence of the current batch
   std::vector<int32_t> batch_rec_end_;      // its position after this batch
   uint64_t rec_clock_ = 0;

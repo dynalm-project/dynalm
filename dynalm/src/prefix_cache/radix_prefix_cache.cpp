@@ -98,7 +98,9 @@ class RadixPrefixCache final : public PrefixCache {
       (void)first_block;
       Node* child = find_child(*node, chunk);
       if (!child) {
-        if (max_blocks_ > 0 && cached_ >= max_blocks_ && !evict_one()) return;
+        // Never the node this block hangs under: when another sequence cached
+        // the same tokens first, that node holds no reference of ours.
+        if (max_blocks_ > 0 && cached_ >= max_blocks_ && !evict_one(node)) return;
         auto n = std::make_unique<Node>();
         n->tokens.assign(chunk.begin(), chunk.end());
         n->block = blocks[static_cast<size_t>(i)];
@@ -150,10 +152,10 @@ class RadixPrefixCache final : public PrefixCache {
     n.lru = lru_.begin();
   }
 
-  bool evict_one() {
+  bool evict_one(const Node* keep = nullptr) {
     for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
       Node* n = *it;
-      if (!n->children.empty() || pool_.ref_count(n->block) != 1) continue;
+      if (n == keep || !n->children.empty() || pool_.ref_count(n->block) != 1) continue;
       pool_.release(n->block);
       lru_.erase(std::next(it).base());
       Node* parent = n->parent;
