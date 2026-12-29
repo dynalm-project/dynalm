@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "audio/speech_model.h"
+#include "audio/tts_model.h"
 #include "dynacore/device/device_registry.h"
 #include "cli/commands.h"
 #include "registry/hf_quants.h"
@@ -65,6 +66,7 @@ void usage() {
                "                          model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
                "  --stt MODEL             also serve speech to text (POST /v1/audio/transcriptions): a Whisper\n"
                "                          ggml-*.bin file or a Parakeet TDT folder (--whisper is the same)\n"
+               "  --tts MODEL             also serve text to speech (POST /v1/audio/speech): a Kokoro folder\n"
                "  --engram FILE           qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
                "                          the one *engram* file beside the model)\n"
                "  --int8-decode N         native CPU: int8 activations for matmuls of <= N rows (default 4, 64 on ARM; 0 = off;\n"
@@ -130,7 +132,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
   (void)apply_backend_choice("auto", eo);  // --backend auto
   TuneMode mode = TuneMode::kAuto;
   ServerOptions so;
-  std::string stt_path;
+  std::string stt_path, tts_path;
   int threads = 0, ctx = 0, batch = 0, http_threads = 0, max_tokens = 1024, max_active = 64;
   std::string spec;  // --spec: "" / "off" or "ngram"
   int32_t spec_k = 4;
@@ -156,6 +158,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
     else if (a == "--spec-eagle") ok = !(eo.eagle_path = std::string(value())).empty();
     else if (a == "--engram") ok = !(eo.engram_path = std::string(value())).empty();
     else if (a == "--stt" || a == "--whisper") ok = !(stt_path = std::string(value())).empty();
+    else if (a == "--tts") ok = !(tts_path = std::string(value())).empty();
     else if (a == "--prompt-cache") ok = !(eo.scheduler.prompt_cache_dir = std::string(value())).empty();
     else if (a == "--prompt-cache-size") ok = cli::parse_byte_size(value(), eo.scheduler.prompt_cache_max_bytes);
     else if (a == "--policy") ok = parse_scheduler_policy(value(), eo.scheduler.policy);
@@ -332,6 +335,21 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
                                                           : std::filesystem::path(id).stem().string();
     LOG_INFO("Speech to text: {} ({}, {} weights), POST /v1/audio/transcriptions", so.transcriber_id, stt->family(),
              stt->weight_type());
+  }
+  std::unique_ptr<audio::TextToSpeech> tts;
+  if (!tts_path.empty()) {
+    auto tm = audio::load_tts_model(tts_path, threads);
+    if (!tm.ok()) {
+      std::fprintf(stderr, "serve: --tts: %s\n", tm.status().message().c_str());
+      return 1;
+    }
+    tts = std::move(*tm);
+    so.speaker = tts.get();
+    std::string id = tts_path;
+    while (id.size() > 1 && (id.back() == '/' || id.back() == '\\')) id.pop_back();
+    so.speaker_id = std::filesystem::is_directory(id) ? std::filesystem::path(id).filename().string()
+                                                      : std::filesystem::path(id).parent_path().filename().string();
+    LOG_INFO("Text to speech: {} ({}, {} voices), POST /v1/audio/speech", so.speaker_id, tts->family(), tts->voices().size());
   }
   Server server(e, so);
   if (Status st = server.start(); !st.ok()) {

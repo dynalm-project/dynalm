@@ -1193,7 +1193,9 @@ Result<std::vector<float>> KokoroModel::voice_style(const std::string& voice, in
 }
 
 Result<std::string> KokoroModel::phonemize(std::string_view text) {
-  if (impl_->g2p == nullptr) return Unsupported("kokoro: no English lexicon (us_gold.json, us_silver.json) next to the model");
+  if (impl_->g2p == nullptr) {
+    return InvalidArgument("this Kokoro folder has no English lexicon (us_gold.json, us_silver.json): send phonemes instead");
+  }
   return impl_->g2p->phonemize(text);
 }
 
@@ -1201,7 +1203,11 @@ Result<SpeechAudio> KokoroModel::synthesize(std::string_view input, const Speech
   if (!(opts.speed >= 0.25f && opts.speed <= 4.0f)) return InvalidArgument("speed must be between 0.25 and 4");
   const std::string voice = opts.voice.empty() ? (impl_->voice_files.count("af_heart") ? "af_heart" : impl_->voice_files.begin()->first)
                                                : opts.voice;
-  if (impl_->voice_files.count(voice) == 0) return NotFound("no voice named " + voice);
+  if (impl_->voice_files.count(voice) == 0) {
+    std::string names;
+    for (const auto& [name, p] : impl_->voice_files) names += (names.empty() ? "" : ", ") + name;
+    return InvalidArgument("no voice named '" + voice + "' (voices: " + names + ")");
+  }
   SpeechAudio out;
   out.sample_rate = kKokoroRate;
   auto t0 = std::chrono::steady_clock::now();
