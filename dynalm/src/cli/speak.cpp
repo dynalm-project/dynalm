@@ -43,7 +43,9 @@ void usage() {
                "  --instruct TEXT      a style instruction, for example \"Speak slowly and warmly\" (1.7B models)\n"
                "  --greedy             pick the most likely codes instead of sampling (repeatable output)\n"
                "  --dump-codes FILE    write the generated codes ([frames][16] int32)\n"
-               "  --codes FILE         decode these codes ([frames][16] int32) instead of generating\n");
+               "  --codes FILE         decode these codes ([frames][16] int32) instead of generating\n"
+               "  --dump-talker-logits FILE  with --codes and <text>: the talker's logits ([frames + 1][vocab] float32)\n"
+               "                       when each step is fed the given codes (for checks)\n");
 }
 
 }  // namespace
@@ -51,7 +53,7 @@ void usage() {
 int cmd_speak(std::span<const std::string_view> args) {
   std::vector<std::string> pos;
   audio::SpeechOptions opts;
-  std::string out = "speech.wav", format = "wav", dump_dur, dump_codes, codes_in;
+  std::string out = "speech.wav", format = "wav", dump_dur, dump_codes, codes_in, dump_logits;
   bool print_phonemes = false, list_voices = false;
   int threads = 0;
   for (size_t i = 0; i < args.size(); ++i) {
@@ -100,6 +102,8 @@ int cmd_speak(std::span<const std::string_view> args) {
       if (!next(dump_codes)) return usage(), 2;
     } else if (a == "--codes") {
       if (!next(codes_in)) return usage(), 2;
+    } else if (a == "--dump-talker-logits") {
+      if (!next(dump_logits)) return usage(), 2;
     } else if (a.starts_with("-") && a != "-") {
       std::fprintf(stderr, "dynalm speak: unknown option '%.*s'\n", static_cast<int>(a.size()), a.data());
       return 2;
@@ -107,7 +111,7 @@ int cmd_speak(std::span<const std::string_view> args) {
       pos.emplace_back(a);
     }
   }
-  if (pos.size() != (list_voices || !codes_in.empty() ? 1u : 2u)) {
+  if (pos.size() != (list_voices || (!codes_in.empty() && dump_logits.empty()) ? 1u : 2u)) {
     usage();
     return 2;
   }
@@ -143,6 +147,16 @@ int cmd_speak(std::span<const std::string_view> args) {
       std::ofstream f(dump_codes, std::ios::binary);
       f.write(reinterpret_cast<const char*>(codes.data()), static_cast<std::streamsize>(codes.size() * 4));
       std::fprintf(stderr, "%zu frames of codes\n", codes.size() / 16);
+    }
+    if (!dump_logits.empty()) {
+      auto lg = q->talker_logits(pos[1], opts, codes);
+      if (!lg.ok()) {
+        std::fprintf(stderr, "dynalm speak: %s\n", lg.status().message().c_str());
+        return 1;
+      }
+      std::ofstream f(dump_logits, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(lg->data()), static_cast<std::streamsize>(lg->size() * 4));
+      return 0;
     }
     auto pcm = q->decode_codes(codes);
     if (!pcm.ok()) {
