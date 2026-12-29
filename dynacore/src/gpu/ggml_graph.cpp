@@ -179,9 +179,9 @@ class GraphBuilder {
 
   // A dynamic input tensor, shared by calls whose source data are identical.
   ggml_tensor* input(InKind kind, ggml_type type, int64_t ne0, int64_t ne1, int32_t seq = 0, int32_t r0 = 0,
-                     int32_t n = 0, int32_t span = 0) {
+                     int32_t n = 0, int32_t span = 0, int32_t base = 0) {
     for (Input& in : g_.inputs) {
-      if (in.kind == kind && in.seq == seq && in.r0 == r0 && in.n == n && in.span == span &&
+      if (in.kind == kind && in.seq == seq && in.r0 == r0 && in.n == n && in.span == span && in.base == base &&
           in.t->ne[0] == ne0 && in.t->ne[1] == ne1 && same_source(kind, *calls_[in.call], *calls_[ci_], seq)) {
         in.members.push_back(ci_);
         return in.t;
@@ -196,6 +196,7 @@ class GraphBuilder {
     in.r0 = r0;
     in.n = n;
     in.span = span;
+    in.base = base;
     g_.inputs.push_back(std::move(in));
     return g_.inputs.back().t;
   }
@@ -326,9 +327,17 @@ class GraphBuilder {
     ggml_tensor* sel = ggml_argsort_top_k(ctx_, probs, static_cast<int>(k));  // [k, m] expert ids
     ggml_tensor* w = ggml_get_rows(ctx_, ggml_reshape_3d(ctx_, probs, 1, ne, m), sel);  // [1, k, m]
     if (p.normalize_topk) {
+      // The clamp is llama.cpp's guard against a zero sum; it never binds
+      // here (the top-k softmax weights sum to at least k / experts), but the
+      // exact op chain lets Metal fuse softmax + top-k + gather + norm into
+      // one kernel (GGML_METAL_FUSION_TOPK_MOE).
       ggml_tensor* w2 = ggml_reshape_2d(ctx_, w, k, m);
-      w = ggml_reshape_3d(ctx_, ggml_div(ctx_, w2, ggml_sum_rows(ctx_, w2)), 1, k, m);
+      ggml_tensor* s = ggml_clamp(ctx_, ggml_sum_rows(ctx_, w2), 6.103515625e-5f, INFINITY);
+      w = ggml_reshape_3d(ctx_, ggml_div(ctx_, w2, s), 1, k, m);
     }
+    // Into the graph now, before the expert matmuls reach the top-k ids, so
+    // the routing ops stay adjacent (the TOPK_MOE fusion needs them in order).
+    ggml_build_forward_expand(g_.graph, w);
     ggml_tensor* x3 = ggml_reshape_3d(ctx_, x, d, 1, m);
     // fp32 accumulation, as for every matmul (DD-053; Vulkan / CUDA may use fp16).
     ggml_tensor* g = ggml_mul_mat_id(ctx_, wg, x3, sel);  // [ff, k, m]
@@ -341,11 +350,16 @@ class GraphBuilder {
     ggml_tensor* yd = ggml_mul_mat_id(ctx_, wd, h, sel);
     (void)ggml_prec_set_acc(yd, GGML_PREC_F32);
     ggml_tensor* y = ggml_mul(ctx_, yd, w);  // [d, k, m], weighted
-    ggml_tensor* sum = nullptr;
+    // All expert views go into the graph before the adds, as llama.cpp
+    // orders them: Metal then fuses the weighting MUL, the views and the add
+    // chain into one kernel (GGML_METAL_FUSION_MOE_REDUCE, up to 8 experts).
+    std::vector<ggml_tensor*> yv(static_cast<size_t>(k));
     for (int64_t j = 0; j < k; ++j) {
-      ggml_tensor* yj = ggml_view_2d(ctx_, y, d, m, y->nb[2], static_cast<size_t>(j) * y->nb[1]);
-      sum = sum == nullptr ? yj : ggml_add(ctx_, sum, yj);
+      yv[static_cast<size_t>(j)] = ggml_view_2d(ctx_, y, d, m, y->nb[2], static_cast<size_t>(j) * y->nb[1]);
     }
+    for (ggml_tensor* yj : yv) ggml_build_forward_expand(g_.graph, yj);
+    ggml_tensor* sum = nullptr;
+    for (ggml_tensor* yj : yv) sum = sum == nullptr ? yj : ggml_add(ctx_, sum, yj);
     if (k == 1) sum = ggml_cont(ctx_, sum);
     if (p.sh_up.data() != nullptr) {  // shared expert, optionally sigmoid-gated per row
       ENGINE_ASSIGN_OR_RETURN(ggml_tensor * sg, weight(p.sh_gate));
@@ -468,17 +482,19 @@ class GraphBuilder {
     ENGINE_ASSIGN_OR_RETURN(ggml_tensor * vpool, pool(p.kv[0], true));
     const std::vector<SeqRows>& seqs = seqs_[static_cast<size_t>(ci_)];
     if (g.layout == KvLayout::kSlotMajor) {
-      // In-place paged attention: K/V are strided views of the pool's first
-      // `span` cells ([dim, cells, kv_heads]); the mask admits, per row, exactly
+      // In-place paged attention: K/V are strided views of the pool's cells
+      // [base, base + span) ([dim, cells, kv_heads]); the mask admits, per row, exactly
       // the cells of its own sequence at positions [lo, pos] (block tables,
       // causality, window). Keys are stored after RoPE, so attention over
       // physical cell order is exact up to summation order. Fully masked
       // chunks are skipped by the kernel; nothing is gathered or copied.
       const int64_t m = static_cast<int64_t>(p.positions.size()), L = seqs.front().span;
+      const auto base = static_cast<size_t>(seqs.front().base);
       ggml_tensor* qs = ggml_permute(ctx_, ggml_reshape_3d(ctx_, q, hd, nh, m), 0, 2, 1, 3);  // [hd, m, nh]
-      ggml_tensor* ks = ggml_view_3d(ctx_, kpool, hd, L, nkv, kpool->nb[1], ggml_row_size(kpool->type, hd), 0);
-      ggml_tensor* vs = ggml_view_3d(ctx_, vpool, hdv, L, nkv, vpool->nb[1], ggml_row_size(vpool->type, hdv), 0);
-      ggml_tensor* mask = input(InKind::kPagedMask, GGML_TYPE_F16, L, m, -1, 0, static_cast<int32_t>(m), static_cast<int32_t>(L));
+      ggml_tensor* ks = ggml_view_3d(ctx_, kpool, hd, L, nkv, kpool->nb[1], ggml_row_size(kpool->type, hd), base * kpool->nb[1]);
+      ggml_tensor* vs = ggml_view_3d(ctx_, vpool, hdv, L, nkv, vpool->nb[1], ggml_row_size(vpool->type, hdv), base * vpool->nb[1]);
+      ggml_tensor* mask = input(InKind::kPagedMask, GGML_TYPE_F16, L, m, -1, 0, static_cast<int32_t>(m), static_cast<int32_t>(L),
+                                seqs.front().base);
       ggml_tensor* o = ggml_flash_attn_ext(ctx_, qs, ks, vs, mask, scale, 0.0f, p.softcap);  // [hdv, nh, m]
       (void)ggml_prec_set_acc(o, GGML_PREC_F32);  // fp32 softmax/accumulation, as on Metal
       // Sparse K/V: each row visits only its finite mask entries (its own

@@ -99,8 +99,8 @@ Status GgmlDevice::fill_inputs(Prepared& g, std::span<const DeviceCall* const> c
           const int32_t hi = c.ap.causal ? (pos + 1) : (win > 0 ? std::min(seq_len, pos + win) : seq_len);
           ggml_fp16_t* row = mask + static_cast<size_t>(i) * static_cast<size_t>(in.span);
           for (int32_t t = lo; t < hi; ++t) {
-            const int64_t cell = static_cast<int64_t>(kv.block_table[static_cast<size_t>(t / bs)]) * bs + t % bs;
-            if (cell >= in.span) return Internal("paged attention: cell outside its span");
+            const int64_t cell = static_cast<int64_t>(kv.block_table[static_cast<size_t>(t / bs)]) * bs + t % bs - in.base;
+            if (cell < 0 || cell >= in.span) return Internal("paged attention: cell outside its span");
             row[cell] = zero;
           }
         }
@@ -139,7 +139,7 @@ Status GgmlDevice::run_segment(std::span<const DeviceCall* const> calls, std::sp
     for (const SeqRows& s : seqs[i]) {
       key.push_back(static_cast<uint64_t>(s.seq) << 32 | static_cast<uint32_t>(s.r0));
       key.push_back(static_cast<uint64_t>(s.n) << 32 | static_cast<uint32_t>(s.span));
-      key.push_back(static_cast<uint64_t>(static_cast<uint32_t>(s.kv_max)));
+      key.push_back(static_cast<uint64_t>(static_cast<uint32_t>(s.base)) << 32 | static_cast<uint32_t>(s.kv_max));
     }
   }
   key.push_back(static_cast<uint64_t>(opts_.kv_bucket));

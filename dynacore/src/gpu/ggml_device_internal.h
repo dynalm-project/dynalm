@@ -209,6 +209,7 @@ struct Input {
   int32_t call = 0;  // representative call
   int32_t seq = 0;   // sequence (kGatherIdx, kMask)
   int32_t r0 = 0, n = 0, span = 0;  // rows of the sequence, padded span L
+  int32_t base = 0;                 // kPagedMask: pool cell of mask column 0
   std::vector<int32_t> members;     // other calls with identical source data
   std::vector<float> constant;      // kConst
 };
@@ -234,6 +235,9 @@ struct SeqRows {
   // Slot-major: the most KV cells any one row attends to, padded to the
   // bucket (the sparse flash-attention bound; 0 = dense over the span).
   int32_t kv_max = 0;
+  // Slot-major: the first pool cell of the attention window [base, base +
+  // span) (a multiple of the bucket; 0 = from the start of the pool).
+  int32_t base = 0;
 };
 
 class GgmlDevice final : public Device, public SegmentExecutor {
@@ -603,14 +607,20 @@ class GgmlDevice final : public Device, public SegmentExecutor {
   std::vector<std::byte> host_in_;  // staging for dynamic inputs
 };
 
-// Slot-major (in-place) attention: one entry covering every row, whose span is
-// the pool cells [0, span) that hold any block the batch attends to, padded to
-// `bucket` (capped at the pool) so a decode stream reuses one graph per bucket.
+// Slot-major (in-place) attention: one entry covering every row, whose window
+// is the pool cells [base, base + span) that hold every block the batch attends
+// to, both ends on `bucket` boundaries (the end capped at the pool) so a decode
+// stream reuses one graph per bucket. The window starts at the lowest block in
+// use, not at cell 0: blocks of finished requests stay held by the prefix cache,
+// so new requests get ever higher block ids, and a window from cell 0 made one
+// user's attention read the K/V of every cached request before it (Metal,
+// Qwen3-30B-A3B: the span grew to 4x the context after three requests).
 inline Result<std::vector<SeqRows>> paged_span(const DeviceCall& c, int32_t bucket, DeviceType type) {
   const AttentionParams& p = c.ap;
   const KvGeometry& g = *p.kv[0].geom;
   const int32_t bs = g.block_size;
   int64_t cells = 0;
+  int64_t first = static_cast<int64_t>(g.num_blocks) * bs;
   for (size_t r = 0; r < p.positions.size(); ++r) {
     const auto s = static_cast<size_t>(p.row_seq[r]);
     if (s >= p.kv.size()) return InvalidArgument("attention: row sequence out of range");
@@ -620,10 +630,13 @@ inline Result<std::vector<SeqRows>> paged_span(const DeviceCall& c, int32_t buck
     for (size_t b = 0; b < blocks; ++b) {
       if (table[b] < 0 || table[b] >= g.num_blocks) return InvalidArgument("attention: block id out of range");
       cells = std::max<int64_t>(cells, (static_cast<int64_t>(table[b]) + 1) * bs);
+      first = std::min<int64_t>(first, static_cast<int64_t>(table[b]) * bs);
     }
   }
   const int64_t pool_cells = static_cast<int64_t>(g.num_blocks) * bs;
-  const int64_t span = std::min(pool_cells, (cells + bucket - 1) / bucket * bucket);
+  const int64_t end = std::min(pool_cells, (cells + bucket - 1) / bucket * bucket);
+  const int64_t base = std::min(first, cells) / bucket * bucket;
+  const int64_t span = end - base;
   // Sparse attention bound: a row attends to positions [lo, pos] of its own
   // sequence only, so at most max(pos - lo + 1) of the span's cells. With
   // several sequences in the pool that is far below the span.
@@ -635,6 +648,7 @@ inline Result<std::vector<SeqRows>> paged_span(const DeviceCall& c, int32_t buck
   }
   const int64_t kv_max = (most + bucket - 1) / bucket * bucket;
   SeqRows all{-1, 0, static_cast<int32_t>(p.positions.size()), static_cast<int32_t>(cells), static_cast<int32_t>(span)};
+  all.base = static_cast<int32_t>(base);
   // Sparse K/V bound, per step (sparse_kv_bound, ggml_device.h): always-on cost
   // one user 10% on Metal (7.13 -> 7.87 ms/token, 1.5B, 2026-10-18), so kAuto
   // takes it only when the span far exceeds the context (a cache-filled pool).

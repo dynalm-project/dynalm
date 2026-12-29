@@ -464,12 +464,14 @@ void test_sparse_policy() {
               static_cast<long long>(kSparseSpanRatio), static_cast<long long>(kSparseMaxKv));
 }
 
-// A cache-filled pool (the long-running server case): two short sequences whose
-// blocks sit near the top of a large slot-major pool, so the step's span (the
-// pool cells up to its highest block) is ~32x the KV it attends to. The result
-// must match the CPU reference whichever kernel runs; on Metal (auto policy) the
-// step must take the sparse bound, and the same sequences on low block ids must
-// stay dense. Active KV (blocks the rows attend to) vs physical span is printed.
+// A cache-filled pool (the long-running server case). The step's window runs
+// from its lowest block to its highest (paged_span), so two short sequences
+// whose blocks sit together near the top of a large slot-major pool stay dense
+// (the window is small), as do the same sequences on low block ids; one
+// sequence at the bottom and one at the top make the window ~32x the KV they
+// attend to, and on Metal (auto policy) that step must take the sparse bound.
+// The result must match the CPU reference whichever kernel runs. Active KV
+// (blocks the rows attend to) vs physical window is printed.
 void test_dirty_pool_attention(Env& e, DeviceType type) {
   KvGeometry g;
   g.num_layers = 1;
@@ -489,7 +491,8 @@ void test_dirty_pool_attention(Env& e, DeviceType type) {
   gg.layout = KvLayout::kSlotMajor;
   struct Case { const char* name; std::vector<std::vector<int32_t>> tables; };
   for (const Case& cs : {Case{"fresh (low block ids)", {{0, 1, 2}, {3, 4}}},
-                         Case{"cache-filled (high block ids)", {{509, 497, 511}, {503, 500}}}}) {
+                         Case{"cache-filled (high block ids)", {{509, 497, 511}, {503, 500}}},
+                         Case{"spread (low and high block ids)", {{0, 1, 2}, {509, 511}}}}) {
     std::vector<KvLayerView> cv, gv;
     for (const auto& t : cs.tables) {
       cv.push_back(KvLayerView{kc->data(), vc->data(), &g, t});
@@ -534,19 +537,23 @@ void test_dirty_pool_attention(Env& e, DeviceType type) {
     step({40, 25}, {0, 1});
     step({41, 26}, {0, 1});
     const int64_t used = e.stats().sparse_attention - sparse0;
-    int32_t top = 0, active = 0;
+    int32_t top = 0, bottom = g.num_blocks, active = 0;
     for (const auto& t : cs.tables) {
-      for (int32_t b : t) top = std::max(top, b + 1);
+      for (int32_t b : t) {
+        top = std::max(top, b + 1);
+        bottom = std::min(bottom, b);
+      }
       active += static_cast<int32_t>(t.size());
     }
-    const int64_t span = std::min<int64_t>(int64_t{g.num_blocks} * g.block_size, (int64_t{top} * g.block_size + 255) / 256 * 256);
+    const int64_t end = std::min<int64_t>(int64_t{g.num_blocks} * g.block_size, (int64_t{top} * g.block_size + 255) / 256 * 256);
+    const int64_t span = end - int64_t{bottom} * g.block_size / 256 * 256;
     // Steps: a 40-row prompt chunk, then two decode steps; the policy applies to all three.
     const int64_t want = 3 * (sparse_kv_bound(span, 256, gpu_sparse_mode(), type) > 0 ? 1 : 0);
     CHECK(used == want);
     if (gpu_sparse_mode() == GpuSparseMode::kAuto) {  // only the cache-filled case, only Metal
-      CHECK(want == (type == DeviceType::kMetal && top > 16 ? 3 : 0));
+      CHECK(want == (type == DeviceType::kMetal && top > 16 && bottom == 0 ? 3 : 0));
     }
-    std::printf("  %s: %d active blocks (%d cells), physical span %lld cells: %s\n", cs.name, active,
+    std::printf("  %s: %d active blocks (%d cells), physical window %lld cells: %s\n", cs.name, active,
                 active * g.block_size, static_cast<long long>(span),
                 used == 0 ? "dense" : "sparse K/V (prompt and decode steps)");
   }
@@ -1033,6 +1040,8 @@ int main() {
     CHECK(e.gpu->segment_executor() != nullptr);
     CHECK(!e.gpu->host_accessible());
     std::printf("device %s, ggml %s\n", std::string(e.gpu->name()).c_str(), ggml_revision().c_str());
+    // The same random data on every device, whatever the earlier devices' tests drew.
+    g_rng.seed(1234);
     test_matmul(e);
     test_norms_elementwise(e);
     test_rope(e);
