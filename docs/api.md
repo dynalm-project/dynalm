@@ -17,6 +17,7 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | `POST /v1/completions` | Inference | Plain-text raw prompt completion with sampling controls. |
 | `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert` including bge-m3, Qwen3-Embedding), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
 | `POST /v1/rerank` | Reranking | llama.cpp-compatible reranking for reranker models (Qwen3-Reranker, BERT cross-encoders): relevance of each document to a query, sorted. Also at `/rerank`, `/v1/reranking`, `/reranking`. |
+| `POST /v1/audio/transcriptions` | Speech to text | OpenAI-compatible transcription with a Whisper model (`dynalm serve <model> --whisper FILE`): multipart `file` (WAV), `language`, `response_format` `json`, `text` or `verbose_json`. `POST /v1/audio/translations` translates to English. |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
 | `GET /metrics` | Observability | Prometheus text-format metrics covering TTFT, tokens/sec, KV cache blocks, and process RSS memory. |
@@ -262,6 +263,37 @@ curl http://127.0.0.1:8000/v1/rerank \
   ([perf/embed-rerank-2026-12.md](perf/embed-rerank-2026-12.md)).
 - Calling `/v1/rerank` on a model that is not a reranker, or `/v1/embeddings` on a reranker,
   returns `400`.
+
+---
+
+## Speech to text (`POST /v1/audio/transcriptions`)
+
+Start the server with a Whisper model in whisper.cpp's format next to the chat model:
+
+```bash
+curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
+dynalm serve qwen3:4b --whisper ggml-large-v3-turbo-q8_0.bin
+```
+
+Then send audio the way OpenAI's API takes it (multipart form data):
+
+```bash
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=whisper -F response_format=verbose_json
+```
+
+- `file`: a WAV file (8/16/24/32-bit PCM or 32/64-bit float, any sample rate and channel
+  count; DynaLM resamples to 16 kHz mono). Other formats: convert first, for example
+  `ffmpeg -i speech.mp3 -ar 16000 -ac 1 speech.wav`. Uploads up to 25 MB.
+- `language`: an ISO 639-1 code (`en`, `de`, ...); detected from the first 30 s when omitted.
+- `response_format`: `json` (`{"text": ...}`, the default), `text`, or `verbose_json`
+  (`language`, `duration` and one segment per 30 s window).
+- `POST /v1/audio/translations` takes the same form and returns English.
+
+**Current limits:** decoding runs without timestamps or beam search, as `whisper-cli -nt -bs 1`
+(greedy, with temperature fallback);
+`prompt`, `temperature` above 0 and the `srt` / `vtt` formats return `400`. One transcription
+runs at a time; others wait. The Whisper model runs on the CPU.
 
 ---
 

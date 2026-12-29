@@ -18,6 +18,15 @@
   from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
   0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
   prompt (Qwen4's text gap to llama.cpp).
+- Speech to text with Whisper on the CPU: `dynalm transcribe <model> <audio.wav>` and
+  `dynalm serve --whisper FILE` for OpenAI's `POST /v1/audio/transcriptions` and
+  `/v1/audio/translations`. Models are whisper.cpp's `ggml-*.bin` files (large-v3-turbo tested in
+  f16, q8_0 and q5_0); audio is WAV, resampled to 16 kHz mono. The log-mel spectrogram is
+  bit-identical to whisper.cpp's and the encoder equals a float64 reference (cosine 1.000000).
+  On 73 LibriSpeech clips with f16, all 73 greedy transcripts equal whisper.cpp's (WER 4.43% both).
+  Speed on an M4 Pro (481 s of audio, 8 threads): q8_0 35 s against whisper.cpp's 34 to 38 s;
+  q5_0 is about 1.3x slower and f16 about 4x slower than whisper.cpp. Details:
+  [docs/perf/stt-whisper-2026-12.md](docs/perf/stt-whisper-2026-12.md).
 - Rerankers and `POST /v1/rerank` (also `/rerank`, `/v1/reranking`, `/reranking`), in llama.cpp's
   Jina and TEI forms. `pooling_type` 4 (rank): the classifier head on the first token (last when
   causal), with a softmax over [yes, no] for Qwen3 rerankers; the pair is built as llama.cpp's server

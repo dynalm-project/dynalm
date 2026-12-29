@@ -6,7 +6,9 @@
 //   parameters (400), overload (503 + Retry-After), client disconnect frees
 //   the request, drain (503, /health draining); error bodies never echo local
 //   paths; API key loading (file, length rule); DynaLM Studio (/studio files
-//   open, /v1/status behind the key, both off with enable_studio = false).
+//   open, /v1/status behind the key, both off with enable_studio = false);
+//   speech to text (/v1/audio/transcriptions: multipart only, 404 without
+//   a Whisper model, response formats, unsupported options as 400s).
 
 #include <atomic>
 #include <chrono>
@@ -20,9 +22,11 @@
 
 #include "httplib.h"
 #include "api/json.h"
+#include "audio/whisper.h"
 #include "runtime/engine.h"
 #include "server/server.h"
 #include "tests/tiny_gguf.h"
+#include "tests/tiny_whisper.h"
 
 using namespace dynalm;
 
@@ -461,6 +465,73 @@ void test_rerank(const std::string& rerank_model, const std::string& emb_model) 
 
 }  // namespace
 
+std::string wav16k(size_t samples) {
+  std::vector<uint8_t> b = {'R', 'I', 'F', 'F'};
+  test::wput32(b, static_cast<uint32_t>(36 + samples * 2));
+  for (char c : std::string("WAVEfmt ")) b.push_back(static_cast<uint8_t>(c));
+  test::wput32(b, 16);
+  test::wput16(b, 1);
+  test::wput16(b, 1);
+  test::wput32(b, 16000);
+  test::wput32(b, 32000);
+  test::wput16(b, 2);
+  test::wput16(b, 16);
+  for (char c : std::string("data")) b.push_back(static_cast<uint8_t>(c));
+  test::wput32(b, static_cast<uint32_t>(samples * 2));
+  for (size_t i = 0; i < samples; ++i) test::wput16(b, static_cast<uint16_t>(static_cast<int16_t>(3000.0 * std::sin(0.05 * static_cast<double>(i)))));
+  return {b.begin(), b.end()};
+}
+
+void test_transcriptions(const std::string& model, const std::string& whisper_path) {
+  const std::string audio = wav16k(16000);
+  const httplib::UploadFormDataItems ok_form = {{"file", audio, "a.wav", "audio/wav"}, {"model", "whisper", "", ""}};
+  {
+    Fixture f(model, ServerOptions{});
+    auto r = f.client().Post("/v1/audio/transcriptions", ok_form);
+    CHECK(r && r->status == 404);  // no --whisper model
+  }
+  auto wm = audio::WhisperModel::load(whisper_path, 2);
+  CHECK(wm.ok());
+  ServerOptions so;
+  so.transcriber = wm->get();
+  so.transcriber_id = "tiny-whisper";
+  Fixture f(model, so);
+  auto c = f.client();
+  auto r = c.Post("/v1/audio/transcriptions", ok_form);
+  CHECK(r && r->status == 200);
+  auto body = json::parse(r->body);
+  CHECK(body.ok() && body->find("text") != nullptr && body->find("text")->is_string());
+  CHECK(body->find("segments") == nullptr);
+  httplib::UploadFormDataItems form = ok_form;
+  form.push_back({"response_format", "verbose_json", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 200);
+  body = json::parse(r->body);
+  CHECK(body.ok() && body->find("segments") != nullptr && body->find("language") != nullptr && body->find("duration") != nullptr);
+  CHECK(std::abs(body->find("duration")->as_number() - 1.0) < 1e-9);
+  form = ok_form;
+  form.push_back({"response_format", "text", "", ""});
+  r = c.Post("/v1/audio/translations", form);
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type").starts_with("text/plain"));
+  // Clean 400s: no file, not a WAV, unsupported options.
+  r = c.Post("/v1/audio/transcriptions", httplib::UploadFormDataItems{{"model", "whisper", "", ""}});
+  CHECK(r && r->status == 400);
+  r = c.Post("/v1/audio/transcriptions", httplib::UploadFormDataItems{{"file", "not audio", "a.mp3", "audio/mpeg"}});
+  CHECK(r && r->status == 400);
+  for (const auto& [k, v] : {std::pair<const char*, const char*>{"response_format", "srt"}, {"prompt", "hi"}, {"temperature", "0.4"},
+                             {"language", "de"}}) {
+    form = ok_form;
+    form.push_back({k, v, "", ""});
+    r = c.Post("/v1/audio/transcriptions", form);
+    CHECK(r && r->status == 400);
+  }
+  r = c.Post("/v1/audio/transcriptions", R"({"file":"x"})", kJson);  // JSON is not accepted here
+  CHECK(r && r->status == 415);
+  r = c.Get("/v1/models");
+  CHECK(r && r->status == 200 && r->body.find("tiny-whisper") != std::string::npos);
+  std::printf("  transcriptions: multipart WAV, json / verbose_json / text, 404 without a model, clean 400s and 415\n");
+}
+
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("dynalm-srv-" + test::unique_suffix());
   std::filesystem::create_directories(dir);
@@ -490,6 +561,13 @@ int main() {
   test_nomic_bert(nomic_model);
   test_bert_bge(bge_model);
   test_rerank(rerank_model, bge_model);
+  {
+    test::TinyWhisper tw;
+    const std::string wpath = (dir / "tiny-whisper.bin").string();
+    const std::vector<uint8_t> wb = test::tiny_whisper(tw);
+    CHECK(test::write_file(wpath, wb));
+    test_transcriptions(model, wpath);
+  }
   std::filesystem::remove_all(dir);
   std::printf("all server tests passed (%d checks)\n", g_checks);
   return 0;

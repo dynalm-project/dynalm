@@ -5,6 +5,9 @@ configure_file(common/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/common/
 add_library(dynalm_runtime STATIC
   api/json.cpp
   api/openai.cpp
+  audio/mel.cpp
+  audio/wav.cpp
+  audio/whisper.cpp
   bench/analysis.cpp
   bench/loadgen.cpp
   bench/cpu_report.cpp
@@ -70,7 +73,7 @@ target_include_directories(dynalm_runtime PUBLIC
 target_include_directories(dynalm_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 target_link_libraries(dynalm_runtime PUBLIC dynacore)
 
-add_executable(dynalm cli/main.cpp cli/autotune.cpp cli/benchmark.cpp cli/inspect.cpp cli/manage.cpp cli/chat.cpp cli/pull.cpp cli/run.cpp cli/system.cpp)
+add_executable(dynalm cli/main.cpp cli/autotune.cpp cli/benchmark.cpp cli/inspect.cpp cli/manage.cpp cli/chat.cpp cli/pull.cpp cli/run.cpp cli/system.cpp cli/transcribe.cpp)
 if(WIN32)
   target_sources(dynalm PRIVATE cli/dynalm.manifest)  # UTF-8 process code page
 endif()
