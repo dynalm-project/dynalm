@@ -5,6 +5,17 @@ configure_file(common/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/common/
 add_library(dynalm_runtime STATIC
   api/json.cpp
   api/openai.cpp
+  audio/gemma4_audio.cpp
+  audio/f32_gemm.cpp
+  audio/cohere.cpp
+  audio/g2p_en.cpp
+  audio/kokoro.cpp
+  audio/mel.cpp
+  audio/nemo_features.cpp
+  audio/parakeet.cpp
+  audio/speech_model.cpp
+  audio/wav.cpp
+  audio/whisper.cpp
   bench/analysis.cpp
   bench/loadgen.cpp
   bench/cpu_report.cpp
@@ -39,6 +50,7 @@ add_library(dynalm_runtime STATIC
   loader/hf/hf_model.cpp
   loader/hf/hf_tokenizer.cpp
   loader/safetensors/safetensors.cpp
+  loader/torch/torch_file.cpp
   loader/model_loader.cpp
   loader/model_source.cpp
   prefix_cache/hash_prefix_cache.cpp
@@ -71,7 +83,7 @@ target_include_directories(dynalm_runtime PUBLIC
 target_include_directories(dynalm_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 target_link_libraries(dynalm_runtime PUBLIC dynacore)
 
-add_executable(dynalm cli/main.cpp cli/autotune.cpp cli/benchmark.cpp cli/inspect.cpp cli/manage.cpp cli/chat.cpp cli/pull.cpp cli/run.cpp cli/system.cpp)
+add_executable(dynalm cli/main.cpp cli/autotune.cpp cli/benchmark.cpp cli/inspect.cpp cli/manage.cpp cli/chat.cpp cli/pull.cpp cli/run.cpp cli/system.cpp cli/transcribe.cpp cli/speak.cpp)
 if(WIN32)
   target_sources(dynalm PRIVATE cli/dynalm.manifest)  # UTF-8 process code page
 endif()

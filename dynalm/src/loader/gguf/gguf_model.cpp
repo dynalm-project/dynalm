@@ -157,21 +157,35 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t hidden, arch_int(f, arch, "embedding_length"));
   ENGINE_ASSIGN_OR_RETURN(int64_t layers, arch_int(f, arch, "block_count"));
   ENGINE_ASSIGN_OR_RETURN(int64_t heads, arch_int(f, arch, "attention.head_count"));
-  // LFM2/LFM3 store head_count_kv per layer: 0 marks a short convolution layer.
-  std::vector<int64_t> kv_per_layer;
-  if (const auto* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
-    ENGINE_ASSIGN_OR_RETURN(kv_per_layer, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
-  }
-  int64_t kv_heads = 0;
-  if (kv_per_layer.empty()) {
-    ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
-  } else {
-    for (int64_t n : kv_per_layer) {
-      if (n != 0 && kv_heads != 0 && n != kv_heads) return Unsupported("attention.head_count_kv varies across layers");
-      if (n != 0) kv_heads = n;
+  // head_count_kv: one value, or one per layer (EmbeddingGemma-2; LFM2/LFM3,
+  // where 0 marks a short convolution layer, which has no KV).
+  int64_t kv_heads = heads;
+  std::vector<int64_t> layer_kv;
+  if (const Value* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
+    ENGINE_ASSIGN_OR_RETURN(layer_kv, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
+    if (static_cast<int64_t>(layer_kv.size()) != layers) return Corrupt("head_count_kv: one value per layer expected");
+    kv_heads = 0;
+    for (int64_t x : layer_kv) {
+      if (x < 0 || (x > 0 && heads % x != 0)) return Corrupt("head_count_kv: values must divide head_count");
+      kv_heads = std::max(kv_heads, x);
     }
+    if (kv_heads == 0) return Corrupt("head_count_kv: every layer is 0");
+  } else {
+    ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
   }
-  ENGINE_ASSIGN_OR_RETURN(int64_t ffn, arch_int_or(f, arch, "feed_forward_length", 0));
+  // feed_forward_length: one value, or one per layer (Gemma 4 E2B / E4B).
+  int64_t ffn = 0;
+  std::vector<int64_t> layer_ffn;
+  if (const Value* v = f.find(arch + ".feed_forward_length"); v != nullptr && v->type == ValueType::kArray) {
+    ENGINE_ASSIGN_OR_RETURN(layer_ffn, arch_ints_or_empty(f, arch, "feed_forward_length"));
+    if (static_cast<int64_t>(layer_ffn.size()) != layers) return Corrupt("feed_forward_length: one value per layer expected");
+    for (int64_t x : layer_ffn) {
+      if (x <= 0) return Corrupt("feed_forward_length: values must be > 0");
+      ffn = std::max(ffn, x);
+    }
+  } else {
+    ENGINE_ASSIGN_OR_RETURN(ffn, arch_int_or(f, arch, "feed_forward_length", 0));
+  }
   ENGINE_ASSIGN_OR_RETURN(int64_t ctx, arch_int_or(f, arch, "context_length", 2048));
   if (heads <= 0) return Corrupt("attention.head_count must be > 0");
   // Without attention.key_length the head size defaults to hidden / heads. Some
@@ -191,6 +205,15 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   c.num_heads = static_cast<int32_t>(heads);
   c.num_kv_heads = static_cast<int32_t>(kv_heads);
   c.intermediate_size = ffn;
+  c.layer_ffn = std::move(layer_ffn);
+  // Short convolution layers (0) have no KV: the attention layers then share num_kv_heads.
+  if (std::find(layer_kv.begin(), layer_kv.end(), 0) == layer_kv.end()) {
+    c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
+  } else {
+    for (int64_t x : layer_kv) {
+      if (x != 0 && x != kv_heads) return Unsupported("head_count_kv: short convolution layers with varying KV heads");
+    }
+  }
   c.context_length = ctx;
   c.head_dim = static_cast<int32_t>(head_dim);
   c.head_dim_v = static_cast<int32_t>(head_dim_v);
@@ -301,6 +324,35 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   const bool qwen4exp = arch == "qwen4exp";
   if (qwen4exp) ENGINE_RETURN_IF_ERROR(read_qwen4exp(f, arch, c));
 
+  // Gemma 4: sliding-window layers with their own head size, RoPE dims and
+  // base; KV shared by the last layers; per-layer token embeddings.
+  if (arch == "gemma4" || arch == "gemma-embedding2") {
+    ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> pat, arch_ints_or_empty(f, arch, "attention.sliding_window_pattern"));
+    if (static_cast<int64_t>(pat.size()) != c.num_layers) return Corrupt("gemma4: sliding_window_pattern needs one value per layer");
+    c.sliding_layers.assign(pat.begin(), pat.end());
+    ENGINE_ASSIGN_OR_RETURN(int64_t hd_swa, arch_int_or(f, arch, "attention.key_length_swa", c.head_dim));
+    ENGINE_ASSIGN_OR_RETURN(int64_t hdv_swa, arch_int_or(f, arch, "attention.value_length_swa", hd_swa));
+    if (hd_swa <= 0 || hd_swa > 4096 || hdv_swa != hd_swa || c.head_dim != c.head_dim_v) {
+      return Unsupported("gemma4: K and V head sizes must match");
+    }
+    c.head_dim_local = static_cast<int32_t>(hd_swa);
+    ENGINE_ASSIGN_OR_RETURN(int64_t rot_swa, arch_int_or(f, arch, "rope.dimension_count_swa", hd_swa));
+    ENGINE_ASSIGN_OR_RETURN(double base_swa, arch_float_or(f, arch, "rope.freq_base_swa", 10000.0));
+    c.has_rope_local = true;
+    c.rope_local = c.rope;
+    c.rope_local.dim = static_cast<int32_t>(std::min(rot_swa, hd_swa));
+    c.rope_local.freq_base = static_cast<float>(base_swa);
+    ENGINE_ASSIGN_OR_RETURN(int64_t shared, arch_int_or(f, arch, "attention.shared_kv_layers", 0));
+    if (shared < 0 || shared > c.num_layers - 2) return Corrupt("gemma4: invalid shared_kv_layers");
+    c.kv_shared_from = shared > 0 ? static_cast<int32_t>(c.num_layers - shared) : 0;
+    ENGINE_ASSIGN_OR_RETURN(int64_t ple, arch_int_or(f, arch, "embedding_length_per_layer_input", 0));
+    if (ple < 0 || ple > 65536) return Corrupt("gemma4: invalid embedding_length_per_layer_input");
+    c.per_layer_input_dim = static_cast<int32_t>(ple);
+    if (auto ne = arch_int_or(f, arch, "expert_count", 0); ne.ok() && *ne > 0) {
+      return Unsupported("gemma4 mixture-of-experts models (26B-A4B) are not supported yet");
+    }
+  }
+
   // Qwen3-VL: interleaved M-RoPE over (t, h, w, e) sections, and image rows
   // that carry the deepstack features of n_deepstack_layers vision layers.
   if (arch == "qwen3vl" || arch == "qwen3vlmoe") {
@@ -360,13 +412,12 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   }
 
   // LFM2/LFM3 short convolutions: the layers without KV heads.
-  if (!kv_per_layer.empty()) {
+  if (std::find(layer_kv.begin(), layer_kv.end(), 0) != layer_kv.end()) {
     ENGINE_ASSIGN_OR_RETURN(int64_t l_cache, arch_int_or(f, arch, "shortconv.l_cache", 0));
-    if (kv_per_layer.size() < static_cast<size_t>(c.num_layers)) return Corrupt("attention.head_count_kv is too short");
     if (l_cache < 2 || l_cache > 64) return Corrupt(arch + ": invalid shortconv.l_cache");
     c.shortconv.l_cache = static_cast<int32_t>(l_cache);
     c.shortconv.layers.resize(static_cast<size_t>(c.num_layers));
-    for (int32_t l = 0; l < c.num_layers; ++l) c.shortconv.layers[static_cast<size_t>(l)] = kv_per_layer[static_cast<size_t>(l)] == 0;
+    for (int32_t l = 0; l < c.num_layers; ++l) c.shortconv.layers[static_cast<size_t>(l)] = layer_kv[static_cast<size_t>(l)] == 0;
   }
 
   // Granite multipliers (absent elsewhere: identity).
@@ -451,6 +502,9 @@ constexpr NameRole kGlobal[] = {
     {"output_hc_down.weight", TensorRole::kHcHeadDown},
     {"output_hc_up.weight", TensorRole::kHcHeadUp},
     {"per_layer_token_embd.weight", TensorRole::kPerLayerTokenEmbd},
+    // Gemma 4 per-layer inputs.
+    {"per_layer_model_proj.weight", TensorRole::kPerLayerModelProj},
+    {"per_layer_proj_norm.weight", TensorRole::kPerLayerProjNorm},
 };
 
 constexpr NameRole kLayer[] = {
@@ -536,6 +590,11 @@ constexpr NameRole kLayer[] = {
     {"indexer.k_proj.weight", TensorRole::kIdxKProj},
     {"indexer.q_norm.weight", TensorRole::kIdxQNorm},
     {"indexer.k_norm.weight", TensorRole::kIdxKNorm},
+    // Gemma 4.
+    {"inp_gate.weight", TensorRole::kPerLayerInpGate},
+    {"proj.weight", TensorRole::kPerLayerProj},
+    {"post_norm.weight", TensorRole::kPerLayerPostNorm},
+    {"layer_output_scale.weight", TensorRole::kLayerOutScale},
 };
 
 }  // namespace

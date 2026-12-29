@@ -13,6 +13,35 @@
   b13759 (wikitext, 20 x 512): perplexity 23.49 vs 23.55, mean KL 0.0014, same top token 98.0%; an
   fp64 NumPy port (`tools/ref_lfm3.py`) sides with DynaLM where greedy text first differs. Apple M4
   Pro: decode 115 tok/s (llama.cpp 115), prefill of 512 tokens 957 tok/s (llama.cpp 754).
+- EmbeddingGemma-2 (`gemma-embedding2`, CPU, `/v1/embeddings`): a bidirectional Gemma 4 encoder with
+  per-layer KV head counts, per-layer inputs from the embedding's projection, mean pooling and its
+  `output` projection (768 values). llama.cpp's symmetric sliding window (|distance| <= n_swa / 2) is
+  kept. Against llama.cpp b13759's `llama-embedding` (embeddinggemma-2 Q8_0, 5 texts from 9 to
+  about 1300 tokens, 1478 tokens in all): cosine 0.99932 to 0.99992.
+- Audio input for Gemma 4 E2B / E4B (CPU): the mmproj's `gemma4a` Conformer encoder (written from
+  llama.cpp b13759's mtmd), audio as `<|audio>` rows `<audio|>`; `dynalm run --audio FILE` and
+  `input_audio` content parts (base64 WAV) in `/v1/chat/completions`. On jfk.wav with
+  gemma-4-E2B-it Q8_0: the audio rows match an fp64 NumPy port of llama.cpp's graph
+  (`tools/ref_gemma4a.py`) to a relative error of 5e-6 (BF16 mmproj); against llama.cpp the rows
+  have cosine >= 0.9999 (BF16), the logits after the audio have the same top token at 11 of 11
+  positions, and the greedy transcript is identical. Details:
+  [docs/perf/gemma4-audio-2026-12.md](docs/perf/gemma4-audio-2026-12.md).
+- Image input for Gemma 4 (CPU): the `gemma4v` mmproj encoder (RMS-norm ViT with per-head Q/K
+  norms, V norm, 2-D NeoX RoPE, clamped linears, x / y position tables, 3 x 3 average pooling and
+  the projection), images as `<|image>` rows `<image|>`, and their per-layer inputs from the padding
+  token, as llama.cpp. On gemma-4-E2B-it (Q8_0 text, BF16 mmproj): the image rows match an fp64
+  NumPy port of llama.cpp's graph (`tools/ref_gemma4v.py`) to a relative error of 4e-6; against
+  llama.cpp b13759 the rows have per-row cosine >= 0.9969 (llama.cpp rounds activations to BF16),
+  and the logits after the image mean KL 0.0032 with the same top token at 13 of 13 positions.
+- Gemma 4 text models (`gemma4`, dense: E2B / E4B / 12B / 31B; CPU), checked on gemma-4-E2B-it Q8_0:
+  the `gemma4` tokenizer (SentencePiece-style BPE; the same ids as llama-tokenize on a 2772-token
+  mixed text), sliding-window layers with their own head size, RoPE and base, per-layer FFN widths,
+  KV sharing (the last layers read an earlier layer's KV; the KV pool keeps a head size per layer),
+  per-layer token embeddings, V norm, layer output scales and the Gemma 4 chat format. Against
+  llama.cpp b13759 (wikitext-2, 60 KB, context 1024): perplexity 139.19 vs 138.88 (+0.22%), mean
+  KL 0.0060 with the same top token at 97.3% of positions (llama.cpp's CPU path rounds activations
+  to 8 bits for Q8_0 weights). DynaLM's int8 activations against its fp32 reference: mean KL
+  0.000047, perplexity -0.003%. The 26B-A4B mixture-of-experts model is refused with an error.
 - Image input for Qwen3-VL (CPU): `--mmproj FILE` loads the model's vision encoder (an mmproj
   GGUF with the `qwen3vl_merger` projector); `dynalm run --image FILE` and `image_url` parts with
   `data:image/...;base64` URLs in `/v1/chat/completions` put images in the prompt. New: interleaved
@@ -28,6 +57,38 @@
   from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
   0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
   prompt (Qwen4's text gap to llama.cpp).
+- Speech to text with Cohere Transcribe 2.0 on the CPU (`CohereLabs/cohere-transcribe-2.0`, 14
+  languages, from its Hugging Face folder; the bf16 weights stay bf16): `dynalm transcribe <folder>
+  <audio.wav> --language en` and `dynalm serve --stt <folder>`. Same computation as transformers'
+  `CohereAsrV2ForConditionalGeneration`, including the seeded dither and the 35 s chunking of long
+  audio: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical (WER 3.30%
+  both). 481 s of audio takes 19 s on an M4 Pro (transformers on PyTorch: 18 s compute, 21.5 s with
+  loading). Details: [docs/perf/stt-cohere-2026-12.md](docs/perf/stt-cohere-2026-12.md).
+- Text to speech with Kokoro-82M (hexgrad) on the CPU: `dynalm speak <folder> "text" -o out.wav`
+  and `dynalm serve --tts <folder>` for OpenAI's `POST /v1/audio/speech` (`wav`, `pcm`). The
+  weights and voices load straight from the PyTorch files (`kokoro-v1_0.pth`, `voices/*.pt`) with a
+  new checkpoint reader that refuses any pickled global other than tensors and dicts. English text
+  goes through a port of misaki 0.9.4's G2P (its lexicons, stress, -s/-ed/-ing, numbers,
+  currencies); on 70 sentences the phonemes equal misaki's. Words outside the lexicons are dropped
+  (no espeak-ng: GPL). With the same inputs the vocoder matches the reference to 98 dB SNR; end to
+  end, durations are identical and the log-mel cosine is 0.999999. 18.75 s of speech takes 1.05 s on
+  an M4 Pro with 8 threads (the reference on PyTorch: 0.93 to 0.97 s). Details:
+  [docs/perf/tts-kokoro-2026-12.md](docs/perf/tts-kokoro-2026-12.md).
+- Speech to text with NVIDIA Parakeet TDT on the CPU (`nvidia/parakeet-tdt-0.6b-v3` from its
+  Hugging Face folder): `dynalm transcribe <folder> <audio.wav>` and `dynalm serve --stt <folder>`
+  (`--stt` takes Whisper files too; `--whisper` is kept). Same computation as transformers'
+  `ParakeetForTDT`: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical
+  (WER 3.83% both). On an M4 Pro, 481 s of audio takes 12 to 13 s (transformers on PyTorch: 24 to
+  26 s). Details: [docs/perf/stt-parakeet-2026-12.md](docs/perf/stt-parakeet-2026-12.md).
+- Speech to text with Whisper on the CPU: `dynalm transcribe <model> <audio.wav>` and
+  `dynalm serve --whisper FILE` for OpenAI's `POST /v1/audio/transcriptions` and
+  `/v1/audio/translations`. Models are whisper.cpp's `ggml-*.bin` files (large-v3-turbo tested in
+  f16, q8_0 and q5_0); audio is WAV, resampled to 16 kHz mono. The log-mel spectrogram is
+  bit-identical to whisper.cpp's and the encoder equals a float64 reference (cosine 1.000000).
+  On 73 LibriSpeech clips with f16, all 73 greedy transcripts equal whisper.cpp's (WER 4.43% both).
+  Speed on an M4 Pro (481 s of audio, 8 threads): q8_0 35 s against whisper.cpp's 34 to 38 s;
+  q5_0 is about 1.3x slower and f16 about 4x slower than whisper.cpp. Details:
+  [docs/perf/stt-whisper-2026-12.md](docs/perf/stt-whisper-2026-12.md).
 - Rerankers and `POST /v1/rerank` (also `/rerank`, `/v1/reranking`, `/reranking`), in llama.cpp's
   Jina and TEI forms. `pooling_type` 4 (rank): the classifier head on the first token (last when
   causal), with a softmax over [yes, no] for Qwen3 rerankers; the pair is built as llama.cpp's server
