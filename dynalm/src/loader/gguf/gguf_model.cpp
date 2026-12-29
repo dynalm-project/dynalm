@@ -76,6 +76,9 @@ Status read_qwen4exp(const GgufFile& f, const std::string& arch, ModelConfig& c)
       const bool text = (s % 3 == 0 && s < 3 * sec[0]) || (s % 3 == 1 && s < 3 * sec[1]) || (s % 3 == 2 && s < 3 * sec[2]);
       if (!text) return Unsupported("qwen4exp: rope.dimension_sections with a fourth (vision) section");
     }
+    // Image rows (vision input) take distinct (t, h, w) positions: interleaved M-RoPE.
+    for (size_t i = 0; total > 0 && i < 4; ++i) c.rope.mrope_sections[i] = static_cast<int32_t>(sec[i]);
+    c.rope.mrope_interleaved = total > 0;
   }
 
   ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> ple_layers, arch_ints_or_empty(f, arch, "ple.layers"));
@@ -272,6 +275,24 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   const bool qwen4exp = arch == "qwen4exp";
   if (qwen4exp) ENGINE_RETURN_IF_ERROR(read_qwen4exp(f, arch, c));
+
+  // Qwen3-VL: interleaved M-RoPE over (t, h, w, e) sections, and image rows
+  // that carry the deepstack features of n_deepstack_layers vision layers.
+  if (arch == "qwen3vl" || arch == "qwen3vlmoe") {
+    ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> sec, arch_ints_or_empty(f, arch, "rope.dimension_sections"));
+    if (sec.empty() || sec.size() > 4) return Corrupt(arch + ": rope.dimension_sections needs 1 to 4 values");
+    int64_t total = 0;
+    for (size_t i = 0; i < sec.size(); ++i) {
+      if (sec[i] < 0 || sec[i] > c.rope.dim) return Corrupt(arch + ": invalid rope.dimension_sections");
+      c.rope.mrope_sections[i] = static_cast<int32_t>(sec[i]);
+      total += sec[i];
+    }
+    if (total <= 0) return Corrupt(arch + ": rope.dimension_sections are all zero");
+    c.rope.mrope_interleaved = true;
+    ENGINE_ASSIGN_OR_RETURN(int64_t ds, arch_int_or(f, arch, "n_deepstack_layers", 0));
+    if (ds < 0 || ds >= c.num_layers) return Corrupt(arch + ": invalid n_deepstack_layers");
+    c.deepstack_layers = static_cast<int32_t>(ds);
+  }
 
   // Gated DeltaNet (Qwen3-Next, qwen4exp): recurrent layers, every
   // full_attention_interval-th layer is full attention (llama.cpp's default

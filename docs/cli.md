@@ -268,6 +268,8 @@ dynalm run <model> -p <prompt> [options]
 | `--backend cpu` / `ggml-cpu` | The CPU. On CPUs with SME (Apple M4 class), `cpu` (and `auto` without a GPU) uses DynaLM's own CPU kernels (qmm, SME prefill): 1.53× llama.cpp on CPU suite v1, mean KL ≤ 4e-7 against llama.cpp's logits (docs/perf/cpu-suite-v1.md). On other CPUs it uses ggml's CPU kernels: 8-bit activations as in llama.cpp, llama.cpp-level accuracy (Qwen2.5-1.5B: mean KL 0.023 against the fp32 reference). Models they cannot run use DynaLM's own kernels. `ggml-cpu`: the fast kernels only, an error if they cannot run the model. For DD-053 accuracy on the CPU use `--mode exact` (DynaLM's own kernels: int8 activations per 32 values for up to 4 rows, 64 on ARM64, with SIMD on AVX2 and on ARM with dot-product instructions; fp32 otherwise). `--backend native-cpu` is not part of this release: it is an error that names `--mode exact` |
 | `--mode M` | `auto` (default), `performance`, `exact` (DD-053 accuracy on every device, never ggml's 8-bit CPU kernels) or `safe` (fp32 CPU reference kernels only). See [Execution modes and AutoTune](#execution-modes-and-autotune) |
 | `--no-stream` | Print the answer at the end instead of word by word |
+| `--mmproj FILE` | The model's vision encoder (an mmproj GGUF; Qwen3-VL: projector `qwen3vl_merger`). CPU only |
+| `--image FILE` | An image for the prompt (repeatable; PNG, JPEG, BMP, GIF, TGA; needs `--mmproj`). It goes where the prompt has `<__media__>`, else before the prompt |
 
 Sampling (default for `run`: greedy, i.e. always the most likely token):
 
@@ -410,6 +412,17 @@ print(reply.choices[0].message.content)
 
 Request fields: `messages` / `prompt`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`,
 `stop`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `stream`.
+
+Images (server started with `--mmproj`): a message `content` array may hold
+`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts between text
+parts. Only base64 data URLs are accepted: the server never fetches an http URL or opens a file a
+request names.
+
+```sh
+dynalm serve Qwen3-VL-2B-Instruct-Q8_0.gguf --mmproj mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf --cpu
+dynalm run Qwen3-VL-2B-Instruct-Q8_0.gguf --mmproj mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf \
+  --image photo.png -p "Describe this image."
+```
 
 ---
 

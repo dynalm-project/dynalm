@@ -37,6 +37,32 @@ struct RopeConfig {
   // attention factor, Phi-3/4; ggml's attn_factor). The dims past `dim` of a
   // partial RoPE are left as they are.
   float attn_factor = 1.0f;
+  // Multimodal RoPE (ggml_rope_multi, Qwen-VL): each rotated pair takes its
+  // angle from one of four position streams (t, h, w, e), so `positions`
+  // holds 4 values per row, section-major: [t of every row][h ...][w ...][e ...].
+  // Pair i lies in sector i % (sum of sections). Plain M-RoPE gives the
+  // sectors to the streams in order; interleaved (Qwen3-VL) gives sector s
+  // to h when s % 3 == 1 and s < 3 * sections[1], to w when s % 3 == 2 and
+  // s < 3 * sections[2], to t when s % 3 == 0 and s < 3 * sections[0], else
+  // to e. The rotation itself is the half-split one. All zero = off.
+  int32_t mrope_sections[4] = {0, 0, 0, 0};
+  bool mrope_interleaved = false;
+  bool mrope() const { return mrope_sections[0] + mrope_sections[1] + mrope_sections[2] + mrope_sections[3] > 0; }
+  // The stream (0 = t .. 3 = e) of rotated pair i.
+  int32_t mrope_stream(int32_t i) const {
+    const int32_t total = mrope_sections[0] + mrope_sections[1] + mrope_sections[2] + mrope_sections[3];
+    const int32_t s = i % total;
+    if (mrope_interleaved) {
+      if (s % 3 == 1 && s < 3 * mrope_sections[1]) return 1;
+      if (s % 3 == 2 && s < 3 * mrope_sections[2]) return 2;
+      if (s % 3 == 0 && s < 3 * mrope_sections[0]) return 0;
+      return 3;
+    }
+    if (s < mrope_sections[0]) return 0;
+    if (s < mrope_sections[0] + mrope_sections[1]) return 1;
+    if (s < mrope_sections[0] + mrope_sections[1] + mrope_sections[2]) return 2;
+    return 3;
+  }
 };
 
 }  // namespace dynacore

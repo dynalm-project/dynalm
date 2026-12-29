@@ -45,6 +45,12 @@ struct TinyModelSpec {
   // "</think>" as control tokens before the other specials (as Qwen4 has them).
   std::string chat_template;
   bool think_tokens = false;
+  // qwen3vl (implies qwen3): interleaved M-RoPE over rope_sections, image
+  // rows with `deepstack` deepstack slices, and the vision tokens
+  // <|vision_start|> <|vision_end|> <|image_pad|> after the other specials.
+  bool qwen3vl = false;
+  std::vector<int32_t> rope_sections = {6, 5, 5, 0};
+  int32_t deepstack = 1;
 };
 
 class GgufWriter {
@@ -78,6 +84,13 @@ class GgufWriter {
     put(kU64);
     put(static_cast<uint64_t>(v.size()));
     for (uint64_t x : v) put(x);
+    ++n_kv_;
+  }
+  void kv_f32s(const std::string& k, const std::vector<float>& v) {
+    key(k, kArr);
+    put(kF32);
+    put(static_cast<uint64_t>(v.size()));
+    for (float x : v) put(x);
     ++n_kv_;
   }
   void kv_bools(const std::string& k, const std::vector<bool>& v) {
@@ -239,7 +252,7 @@ inline std::vector<std::string> byte_tokens() {
 inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
   GgufWriter w;
   const bool moe = m.experts > 0;
-  const std::string a = moe ? "qwen3moe" : m.qwen3 ? "qwen3" : "qwen2";
+  const std::string a = moe ? "qwen3moe" : m.qwen3vl ? "qwen3vl" : m.qwen3 ? "qwen3" : "qwen2";
   w.kv_str("general.architecture", a);
   w.kv_str("general.name", "dynalm-tiny-test");
   w.kv_u32(a + ".block_count", static_cast<uint32_t>(m.layers));
@@ -256,6 +269,10 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
   } else if (m.head_dim > 0) {
     w.kv_u32(a + ".rope.dimension_count", static_cast<uint32_t>(m.hidden / m.heads));
   }
+  if (m.qwen3vl) {
+    w.kv_i32s(a + ".rope.dimension_sections", m.rope_sections);
+    w.kv_u32(a + ".n_deepstack_layers", static_cast<uint32_t>(m.deepstack));
+  }
   if (moe) {
     w.kv_u32(a + ".expert_count", static_cast<uint32_t>(m.experts));
     w.kv_u32(a + ".expert_used_count", static_cast<uint32_t>(m.experts_used));
@@ -265,6 +282,12 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
   std::vector<int32_t> types(toks.size(), 1);
   if (m.think_tokens) {
     for (const char* special : {"<think>", "</think>"}) {
+      toks.emplace_back(special);
+      types.push_back(3);
+    }
+  }
+  if (m.qwen3vl) {
+    for (const char* special : {"<|vision_start|>", "<|vision_end|>", "<|image_pad|>"}) {
       toks.emplace_back(special);
       types.push_back(3);
     }
@@ -318,7 +341,7 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
       w.tensor(p + "attn_k.weight", 8, {H, kvd}, q8_0_bytes(wk));
       w.tensor(p + "attn_v.weight", 8, {H, kvd}, q8_0_bytes(wv));
     }
-    if (m.qwen3 || moe) {
+    if (m.qwen3 || m.qwen3vl || moe) {
       w.tensor(p + "attn_q_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
       w.tensor(p + "attn_k_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
     } else {
@@ -351,6 +374,102 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
 }
 
 inline std::vector<uint8_t> tiny_model_gguf(const TinyModelSpec& m = {}) { return tiny_model_writer(m).bytes(); }
+
+// A tiny qwen3vl_merger mmproj (clip) for the qwen3vl TinyModelSpec: patch 4,
+// a 16 x 16 learned position grid (64-pixel images), 2 layers of width 32
+// (2 heads of 16), FFN 64; layer 0 feeds a deepstack merger. Output rows:
+// (1 + 1) * proj_dim values (proj_dim = the text model's hidden size).
+inline std::vector<uint8_t> tiny_qwen3vl_mmproj_gguf(int32_t proj_dim = 128, uint32_t seed = 29) {
+  GgufWriter w;
+  constexpr uint64_t E = 32, F = 64, PS = 4, SIDE = 16, M = 4 * E;
+  const auto P = static_cast<uint64_t>(proj_dim);
+  w.kv_str("general.architecture", "clip");
+  w.kv_str("clip.projector_type", "qwen3vl_merger");
+  w.kv_bool("clip.has_vision_encoder", true);
+  w.kv_bool("clip.use_gelu", true);
+  w.kv_u32("clip.vision.image_size", static_cast<uint32_t>(PS * SIDE));
+  w.kv_u32("clip.vision.patch_size", static_cast<uint32_t>(PS));
+  w.kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(E));
+  w.kv_u32("clip.vision.feed_forward_length", static_cast<uint32_t>(F));
+  w.kv_u32("clip.vision.block_count", 2);
+  w.kv_u32("clip.vision.attention.head_count", 2);
+  w.kv_u32("clip.vision.projection_dim", static_cast<uint32_t>(P));
+  w.kv_u32("clip.vision.spatial_merge_size", 2);
+  w.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  w.kv_f32s("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+  w.kv_f32s("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+  w.kv_bools("clip.vision.is_deepstack_layers", {true, false});
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("v.patch_embd.weight", 0, {PS, PS, 3, E}, f32_bytes(rnd(PS * PS * 3 * E, 0.2f)));
+  w.tensor("v.patch_embd.weight.1", 0, {PS, PS, 3, E}, f32_bytes(rnd(PS * PS * 3 * E, 0.2f)));
+  w.tensor("v.patch_embd.bias", 0, {E}, f32_bytes(rnd(E, 0.05f)));
+  w.tensor("v.position_embd.weight", 0, {E, SIDE * SIDE}, f32_bytes(rnd(E * SIDE * SIDE, 0.1f)));
+  for (int l = 0; l < 2; ++l) {
+    const std::string p = "v.blk." + std::to_string(l) + ".";
+    w.tensor(p + "ln1.weight", 0, {E}, f32_bytes(ones(E)));
+    w.tensor(p + "ln1.bias", 0, {E}, f32_bytes(rnd(E, 0.02f)));
+    w.tensor(p + "attn_qkv.weight", 8, {E, 3 * E}, q8_0_bytes(rnd(E * 3 * E, 0.2f)));
+    w.tensor(p + "attn_qkv.bias", 0, {3 * E}, f32_bytes(rnd(3 * E, 0.02f)));
+    w.tensor(p + "attn_out.weight", 8, {E, E}, q8_0_bytes(rnd(E * E, 0.2f)));
+    w.tensor(p + "attn_out.bias", 0, {E}, f32_bytes(rnd(E, 0.02f)));
+    w.tensor(p + "ln2.weight", 0, {E}, f32_bytes(ones(E)));
+    w.tensor(p + "ln2.bias", 0, {E}, f32_bytes(rnd(E, 0.02f)));
+    w.tensor(p + "ffn_up.weight", 8, {E, F}, q8_0_bytes(rnd(E * F, 0.2f)));
+    w.tensor(p + "ffn_up.bias", 0, {F}, f32_bytes(rnd(F, 0.02f)));
+    w.tensor(p + "ffn_down.weight", 8, {F, E}, q8_0_bytes(rnd(F * E, 0.15f)));
+    w.tensor(p + "ffn_down.bias", 0, {E}, f32_bytes(rnd(E, 0.02f)));
+  }
+  w.tensor("v.post_ln.weight", 0, {E}, f32_bytes(ones(E)));
+  w.tensor("v.post_ln.bias", 0, {E}, f32_bytes(rnd(E, 0.02f)));
+  w.tensor("v.deepstack.0.norm.weight", 0, {M}, f32_bytes(ones(M)));
+  w.tensor("v.deepstack.0.norm.bias", 0, {M}, f32_bytes(rnd(M, 0.02f)));
+  for (const std::string p : {"v.deepstack.0.fc", "mm."}) {
+    const bool ds = p == "v.deepstack.0.fc";
+    w.tensor(p + (ds ? "1" : "0") + ".weight", 8, {M, M}, q8_0_bytes(rnd(M * M, 0.1f)));
+    w.tensor(p + (ds ? "1" : "0") + ".bias", 0, {M}, f32_bytes(rnd(M, 0.02f)));
+    w.tensor(p + "2.weight", 8, {M, P}, q8_0_bytes(rnd(M * P, 0.1f)));
+    w.tensor(p + "2.bias", 0, {P}, f32_bytes(rnd(P, 0.02f)));
+  }
+  return w.bytes();
+}
+
+// An uncompressed 24-bit BMP of an RGB image (row-major, top row first).
+inline std::vector<uint8_t> bmp_bytes(int32_t width, int32_t height, const std::vector<uint8_t>& rgb) {
+  const int32_t row = (width * 3 + 3) / 4 * 4;
+  const auto size = static_cast<uint32_t>(54 + row * height);
+  std::vector<uint8_t> b(size, 0);
+  auto u32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
+  auto u16 = [&](size_t at, uint16_t v) { b[at] = static_cast<uint8_t>(v); b[at + 1] = static_cast<uint8_t>(v >> 8); };
+  b[0] = 'B';
+  b[1] = 'M';
+  u32(2, size);
+  u32(10, 54);
+  u32(14, 40);
+  u32(18, static_cast<uint32_t>(width));
+  u32(22, static_cast<uint32_t>(height));
+  u16(26, 1);
+  u16(28, 24);
+  for (int32_t y = 0; y < height; ++y) {  // bottom-up rows, BGR
+    uint8_t* dst = b.data() + 54 + static_cast<size_t>(height - 1 - y) * static_cast<size_t>(row);
+    for (int32_t x = 0; x < width; ++x) {
+      const uint8_t* s = rgb.data() + (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3;
+      dst[x * 3 + 0] = s[2];
+      dst[x * 3 + 1] = s[1];
+      dst[x * 3 + 2] = s[0];
+    }
+  }
+  return b;
+}
 
 // A tiny synthetic EmbeddingGemma GGUF (arch gemma-embedding): 2 layers,
 // hidden 128, 4 query heads / 2 KV heads of 32, FFN 256, non-causal attention,

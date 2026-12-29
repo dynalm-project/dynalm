@@ -196,6 +196,8 @@ dynalm models --available                                                       
 - **Rerankers** (`/v1/rerank`, llama.cpp-compatible, CPU): Qwen3-Reranker (`qwen3-reranker:0.6b`,
   `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
   ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
+- **Image input** (CPU): Qwen3-VL and Qwen4-35B-A3B with their mmproj files (`--mmproj`, `--image`,
+  `image_url` data URLs).
 - **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
   large-v3-turbo, from whisper.cpp's `ggml-*.bin` files.
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.
