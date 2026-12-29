@@ -44,6 +44,11 @@
 
 namespace dynalm {
 
+namespace audio {
+class SpeechModel;
+class TextToSpeech;
+}
+
 struct ServerOptions {
   std::string host = "127.0.0.1";
   int port = 8000;                 // 0 = pick a free port (tests)
@@ -59,6 +64,14 @@ struct ServerOptions {
   bool enable_studio = true;            // GET /studio (web page), /v1/status, /v1/studio/models
   std::vector<std::string> api_keys;    // empty = no authentication (loopback deployments)
   std::function<void()> on_shutdown_request;  // invoked by /admin/shutdown
+  // Speech to text for POST /v1/audio/transcriptions and /v1/audio/translations
+  // (dynalm serve --stt MODEL). Not owned; null = those endpoints answer 404.
+  audio::SpeechModel* transcriber = nullptr;
+  std::string transcriber_id;   // its name in /v1/models
+  // Text to speech for POST /v1/audio/speech (dynalm serve --tts MODEL). Not
+  // owned; null = that endpoint answers 404.
+  audio::TextToSpeech* speaker = nullptr;
+  std::string speaker_id;       // its name in /v1/models
 };
 
 // HTTP status for an engine error.
