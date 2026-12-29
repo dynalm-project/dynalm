@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Independent NumPy reference of the gemma4v vision encoder (Gemma 4 mmproj).
+
+Written from llama.cpp's tools/mtmd/models/gemma4v.cpp and the generic
+build_vit (mtmd-graph.cpp), in fp64: pixels scaled to [-1, 1], the patch conv
+(no bias), x / y position tables, RMS-norm ViT layers with per-head Q/K norms,
+V RMS norm without a weight, 2-D NeoX RoPE (x on the first half of each head,
+y on the second, base 100), attention scale 1, clamped linears
+(Gemma4ClippableLinear), gated GELU (tanh) FFN, post norms, k x k average
+pooling times sqrt(width), RMS norm and the input projection.
+
+    python tools/ref_gemma4v.py mmproj.gguf --pixels px.bin --out rows.bin [--merge 3]
+
+px.bin: as bench_vision writes it (planar [3][h][w] values in [0, 1]).
+"""
+import argparse
+
+import numpy as np
+from gguf import GGUFReader
+
+from ref_model import load
+
+
+def scalar(r, name, default):
+    for t in r.tensors:
+        if t.name == name:
+            return float(np.asarray(t.data).reshape(-1)[0])
+    return default
+
+
+def encode(path, px, merge):
+    kv, w = load(path)
+    r = GGUFReader(path)
+    get = lambda n: w[n].astype(np.float64)
+    E = kv["clip.vision.embedding_length"]
+    nh = kv["clip.vision.attention.head_count"]
+    L = kv["clip.vision.block_count"]
+    ps = kv["clip.vision.patch_size"]
+    eps = kv["clip.vision.attention.layer_norm_epsilon"]
+    hd = E // nh
+    _, H, W = px.shape
+    npx, npy = W // ps, H // ps
+    n = npx * npy
+
+    def lin(x, base):
+        lo_i, hi_i = scalar(r, base + ".input_min", -np.inf), scalar(r, base + ".input_max", np.inf)
+        lo_o, hi_o = scalar(r, base + ".output_min", -np.inf), scalar(r, base + ".output_max", np.inf)
+        y = np.clip(x, lo_i, hi_i) @ get(base + ".weight").T
+        return np.clip(y, lo_o, hi_o)
+
+    def rms(x, wt=None):
+        y = x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)
+        return y if wt is None else y * wt
+
+    p = 2.0 * px - 1.0
+    patches = np.stack([p[:, (i // npx) * ps:(i // npx + 1) * ps, (i % npx) * ps:(i % npx + 1) * ps].reshape(-1)
+                        for i in range(n)])
+    x = patches @ get("v.patch_embd.weight").reshape(E, -1).T
+    pe = get("v.position_embd.weight")  # [2, side, E]
+    cols, rows = np.arange(n) % npx, np.arange(n) // npx
+    x = x + pe[0][cols] + pe[1][rows]
+    half, q4 = hd // 2, hd // 4
+    inv = 100.0 ** (-2.0 * np.arange(q4) / half)
+
+    def rope(t):  # t [n, nh, hd]
+        out = t.copy()
+        for part, pos in ((0, cols), (1, rows)):
+            s = t[..., part * half:(part + 1) * half]
+            ang = pos[:, None].astype(np.float64) * inv[None]
+            c, sn = np.cos(ang)[:, None], np.sin(ang)[:, None]
+            a, b = s[..., :q4], s[..., q4:]
+            out[..., part * half:(part + 1) * half] = np.concatenate([a * c - b * sn, a * sn + b * c], -1)
+        return out
+
+    def gelu(v):
+        return 0.5 * v * (1 + np.tanh(np.sqrt(2 / np.pi) * (v + 0.044715 * v ** 3)))
+
+    for l in range(L):
+        b = f"v.blk.{l}."
+        h = rms(x, get(b + "ln1.weight"))
+        q = rms(lin(h, b + "attn_q").reshape(n, nh, hd), get(b + "attn_q_norm.weight"))
+        k = rms(lin(h, b + "attn_k").reshape(n, nh, hd), get(b + "attn_k_norm.weight"))
+        v = rms(lin(h, b + "attn_v").reshape(n, nh, hd))
+        q, k = rope(q), rope(k)
+        att = np.einsum("qhd,khd->hqk", q, k)
+        att = np.exp(att - att.max(-1, keepdims=True))
+        att /= att.sum(-1, keepdims=True)
+        o = np.einsum("hqk,khd->qhd", att, v).reshape(n, E)
+        x = x + rms(lin(o, b + "attn_out"), get(b + "attn_post_norm.weight"))
+        h = rms(x, get(b + "ln2.weight"))
+        f = lin(gelu(lin(h, b + "ffn_gate")) * lin(h, b + "ffn_up"), b + "ffn_down")
+        x = x + rms(f, get(b + "ffn_post_norm.weight"))
+    ox, oy = npx // merge, npy // merge
+    g = x.reshape(npy, npx, E)[:oy * merge, :ox * merge].reshape(oy, merge, ox, merge, E).mean((1, 3)).reshape(-1, E)
+    g = g * np.sqrt(E)
+    return lin(rms(g), "mm.input_projection")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mmproj")
+    ap.add_argument("--pixels", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--merge", type=int, default=3)
+    a = ap.parse_args()
+    hdr = np.fromfile(a.pixels, dtype=np.int32, count=2)
+    px = np.fromfile(a.pixels, dtype=np.float32, offset=8).reshape(3, int(hdr[0]) // 3, int(hdr[1])).astype(np.float64)
+    rows = encode(a.mmproj, px, a.merge).astype(np.float32)
+    with open(a.out, "wb") as f:
+        np.array(rows.shape, dtype=np.int32).tofile(f)
+        rows.tofile(f)
+
+
+if __name__ == "__main__":
+    main()

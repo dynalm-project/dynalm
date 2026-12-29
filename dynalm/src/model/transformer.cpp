@@ -1707,7 +1707,14 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (c.per_layer_input_dim > 0) {
     const int64_t pd = c.per_layer_input_dim, nl = c.num_layers;
     const TensorView pin = rows_of(pl_in_, m), pp = rows_of(pl_tmp_, m);
-    backend_.embedding(pl_tok_, tokens, pin);
+    // Image rows take the padding token's (id 0) row, as llama.cpp.
+    std::span<const TokenId> pl_ids = tokens;
+    if (!media_rows_.empty()) {
+      pl_tokens_.assign(tokens.begin(), tokens.end());
+      for (const auto& mr : media_rows_) pl_tokens_[static_cast<size_t>(mr.first)] = 0;
+      pl_ids = pl_tokens_;
+    }
+    backend_.embedding(pl_tok_, pl_ids, pin);
     backend_.scale(pin, std::sqrt(static_cast<float>(pd)) / std::sqrt(2.0f));
     backend_.matmul(x, pl_model_proj_, nullptr, pp);
     const TensorView ppl = view2d(pp.data(), m * nl, pd, pd * 4);

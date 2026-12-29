@@ -266,6 +266,7 @@ class Transformer {
   // and the projection, [rows, dim] for a layer's gate; a vector of ones (V norm).
   TensorView pl_tok_, pl_model_proj_, pl_proj_norm_, ones_;
   Tensor pl_in_, pl_tmp_, pl_gate_;
+  std::vector<TokenId> pl_tokens_;
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
   std::vector<Layer> layers_;
