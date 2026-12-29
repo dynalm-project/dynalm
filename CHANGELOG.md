@@ -8,6 +8,16 @@
   attention with the lightning indexer (top_k tokens past top_k), clamped squared-ReLU FFNs and
   the latent MoE; the `tekken-num3` pre-tokenizer. Checked against llama.cpp on a tiny
   synthetic model; the multi-token prediction head and vision are not run.
+- Liquid AI LFM3 (GGUF arch `lfm3`, CPU; registry `lfm3:1.7b`): short convolution layers (layers
+  with no KV heads in `attention.head_count_kv`; `ShortConvConfig`, a per-sequence state of the last
+  `l_cache - 1` inputs, kept, checkpointed and reused like the Gated DeltaNet state) and grouped-query
+  attention with a per-head sigmoid output gate, sliding-window layers from
+  `attention.sliding_window_pattern` with `rope.freq_base_swa` (rope_freqs on the full layers only)
+  and sandwich norms. The `lfm2` pre-tokenizer (Llama 3 splits, merges ignored for whole-token
+  words): tokens equal llama-tokenize on 60 KB of wikitext. LFM3-1.7B Q8_0 against llama.cpp
+  b13759 (wikitext, 20 x 512): perplexity 23.49 vs 23.55, mean KL 0.0014, same top token 98.0%; an
+  fp64 NumPy port (`tools/ref_lfm3.py`) sides with DynaLM where greedy text first differs. Apple M4
+  Pro: decode 115 tok/s (llama.cpp 115), prefill of 512 tokens 957 tok/s (llama.cpp 754).
 - EmbeddingGemma-2 (`gemma-embedding2`, CPU, `/v1/embeddings`): a bidirectional Gemma 4 encoder with
   per-layer KV head counts, per-layer inputs from the embedding's projection, mean pooling and its
   `output` projection (768 values). llama.cpp's symmetric sliding window (|distance| <= n_swa / 2) is

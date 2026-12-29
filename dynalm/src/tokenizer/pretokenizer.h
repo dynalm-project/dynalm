@@ -25,7 +25,7 @@
 //               ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 //               (qwen35, qwen4; qwen4's BPE also ignores merges for whole-token words)
 //   kDeepSeekLlm, kDeepSeek3, kDeepSeekCoder: llama.cpp's regex sequences (pretokenizer.cpp)
-// Also mapped: granite-docling to kGpt2, minicpm5 to kLlama3 (equivalent splits).
+// Also mapped: granite-docling to kGpt2, minicpm5 and lfm2 to kLlama3 (equivalent splits).
 
 #include <string_view>
 #include <vector>

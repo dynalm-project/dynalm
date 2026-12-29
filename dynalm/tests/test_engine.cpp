@@ -2293,6 +2293,122 @@ void test_qwen4exp(const std::filesystem::path& dir) {
   }
 }
 
+// LFM3 (short convolutions + gated, partly sliding-window attention): the
+// tiny model's logits after a 65-token prompt (past the window of 8 and the
+// convolution's 4 taps) and 8 greedy tokens (decoded one by one: the kept
+// convolution inputs carried across steps; f32 KV) match tools/ref_lfm3.py (fp64); a
+// chunked prefill equals one pass; through the engine (Q8_0): deterministic,
+// chunked == one pass, concurrent == alone, prefix reuse through state
+// checkpoints; graph devices refuse it.
+void test_lfm3(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-lfm3.gguf").string();
+  CHECK(test::write_file(path, test::tiny_lfm3_gguf(11, /*f32_weights=*/true)));
+  // Golden values from: python tools/ref_lfm3.py tiny-lfm3.gguf --steps 8
+  //   --tokens (the bytes of the text below)
+  const std::string text = "Short convolutions carry state; a sliding window of eight tokens.";
+  const std::vector<TokenId> prompt(text.begin(), text.end());
+  const std::vector<TokenId> want_greedy = {46, 46, 175, 175, 133, 44, 231, 224};
+  const std::pair<TokenId, float> want_top[] = {
+      {46, 27.764938f}, {109, 21.704510f}, {91, 19.427254f}, {2, 14.948374f}, {51, 14.532809f}, {16, 14.397667f},
+      {119, 14.340623f}, {158, 13.193670f}, {20, 12.373066f}, {137, 12.029943f}, {41, 11.896234f}, {125, 11.833606f},
+      {199, 11.003856f}, {80, 10.855869f}, {156, 10.585480f}, {251, 10.468306f}, {50, 10.362693f}, {116, 10.205091f},
+      {211, 9.844095f}, {25, 9.250371f}, {180, 9.187497f}, {216, 8.682760f}, {36, 8.607900f}, {252, 8.553132f},
+      {138, 8.464026f}, {134, 8.237284f}, {257, 8.077929f}, {117, 7.763212f}, {113, 7.666531f}, {219, 7.579204f},
+      {212, 7.489488f}, {231, 7.471932f}};
+  const double want_sum = 41.135446, want_sumsq = 11329.850713;
+  CHECK(prompt.size() == 65);
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto mdl = load_model(path);
+  CHECK(mdl.ok());
+  if (!mdl.ok()) {
+    std::fprintf(stderr, "lfm3: %s\n", mdl.status().to_string().c_str());
+    return;
+  }
+  const ModelConfig& mc = (*mdl)->config;
+  auto run = [&](size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto t = Transformer::create(mc, (*mdl)->weights, **dev, 128, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF32, 16, 128), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;  // 73 positions: 5 blocks of 16
+    for (int i = 0; i < 5; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    std::iota(pos.begin(), pos.end(), 0);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, n), std::span(pos).subspan(b, n), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked;
+  std::vector<TokenId> greedy_one, greedy_chunked;
+  run(prompt.size(), one, greedy_one);
+  run(3, chunked, greedy_chunked);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 2e-3 || std::fabs(sum - want_sum) > 1e-2 || greedy_one != want_greedy) {
+    std::fprintf(stderr, "lfm3 vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f), greedy",
+                 worst, sum, want_sum, sumsq, want_sumsq);
+    for (TokenId g : greedy_one) std::fprintf(stderr, " %d", g);
+    std::fprintf(stderr, "\n");
+  }
+  CHECK(worst <= 2e-3);
+  CHECK(std::fabs(sum - want_sum) <= 1e-2 && std::fabs(sumsq - want_sumsq) <= 1e-4 * want_sumsq);
+  CHECK(greedy_one == want_greedy && greedy_chunked == want_greedy);
+  for (size_t i = 0; i < one.size(); ++i) CHECK(std::fabs(one[i] - chunked[i]) <= 1e-3f);
+
+  // Through the engine, Q8_0 weights.
+  const std::string q8 = (dir / "tiny-lfm3-q8.gguf").string();
+  CHECK(test::write_file(q8, test::tiny_lfm3_gguf(11, /*f32_weights=*/false)));
+  auto open = [&](DeviceKind dev_kind, int32_t batch) {
+    EngineOptions o;
+    o.model_path = q8;
+    o.backend = dev_kind;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(DeviceKind::kCpu, 0), small = open(DeviceKind::kCpu, 16);
+  CHECK(a.ok() && small.ok());
+  if (!a.ok() || !small.ok()) return;
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength);
+    CHECK(z.text == x.text && again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "lfm3");
+  test_recurrent_prefix_reuse(q8, "lfm3");
+  if (ggml_cpu_usable()) {
+    auto g = open(DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // qwen4exp sparse attention (QSA) past the indexer's dense range: the tiny
 // model keeps 2 blocks of 4 tokens (top_k 8), so from position 11 on a token
 // attends to a subset of the earlier ones. Logits after a 54-token prompt (they
@@ -2452,7 +2568,7 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
     const ModelConfig& mc = mdl.config;
     auto t = Transformer::create(mc, mdl.weights, **dev, 64, 512);
     CHECK(t.ok());
-    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 128), **dev);
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF32, 16, 128), **dev);
     CHECK(kv.ok());
     std::vector<int32_t> blocks[2];
     for (auto& b : blocks) {
@@ -3901,6 +4017,8 @@ int main() {
     std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
+    test_lfm3(dir);
+    std::printf("  LFM3: logits == NumPy reference, chunked == one pass, short-conv state across steps and requests\n");
     test_qwen4exp(dir);
     std::printf("  qwen4exp: logits == NumPy reference, MTP layer skipped, merged == split weights, "
                 "chunked == one pass\n");

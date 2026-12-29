@@ -235,7 +235,8 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t heads, arch_int(f, arch, "attention.head_count"));
   // NemoChonk keeps these per layer (read_nemochonk).
   const bool nemochonk = arch == "nemochonk";
-  // head_count_kv: one value, or one per layer (EmbeddingGemma-2).
+  // head_count_kv: one value, or one per layer (EmbeddingGemma-2; LFM2/LFM3,
+  // where 0 marks a short convolution layer, which has no KV).
   // feed_forward_length: one value, or one per layer (Gemma 4 E2B / E4B).
   int64_t kv_heads = nemochonk ? 1 : heads;
   int64_t ffn = 0;
@@ -247,9 +248,10 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
       if (static_cast<int64_t>(layer_kv.size()) != layers) return Corrupt("head_count_kv: one value per layer expected");
       kv_heads = 0;
       for (int64_t x : layer_kv) {
-        if (x <= 0 || heads % x != 0) return Corrupt("head_count_kv: values must divide head_count");
+        if (x < 0 || (x > 0 && heads % x != 0)) return Corrupt("head_count_kv: values must divide head_count");
         kv_heads = std::max(kv_heads, x);
       }
+      if (kv_heads == 0) return Corrupt("head_count_kv: every layer is 0");
     } else {
       ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
     }
@@ -284,7 +286,14 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   c.num_kv_heads = static_cast<int32_t>(kv_heads);
   c.intermediate_size = ffn;
   c.layer_ffn = std::move(layer_ffn);
-  c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
+  // Short convolution layers (0) have no KV: the attention layers then share num_kv_heads.
+  if (std::find(layer_kv.begin(), layer_kv.end(), 0) == layer_kv.end()) {
+    c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
+  } else {
+    for (int64_t x : layer_kv) {
+      if (x != 0 && x != kv_heads) return Unsupported("head_count_kv: short convolution layers with varying KV heads");
+    }
+  }
   c.context_length = ctx;
   c.head_dim = static_cast<int32_t>(head_dim);
   c.head_dim_v = static_cast<int32_t>(head_dim_v);
@@ -332,6 +341,18 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   ENGINE_ASSIGN_OR_RETURN(int64_t window, arch_int_or(f, arch, "attention.sliding_window", 0));
   c.sliding_window = static_cast<int32_t>(window);
+  // An explicit per-layer pattern (true: sliding window), and its RoPE base.
+  ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> swa_pattern, arch_ints_or_empty(f, arch, "attention.sliding_window_pattern"));
+  if (window > 0 && !swa_pattern.empty()) {
+    if (swa_pattern.size() < static_cast<size_t>(c.num_layers)) return Corrupt("attention.sliding_window_pattern is too short");
+    c.sliding_layers.assign(static_cast<size_t>(c.num_layers), false);
+    for (int32_t l = 0; l < c.num_layers; ++l) c.sliding_layers[static_cast<size_t>(l)] = swa_pattern[static_cast<size_t>(l)] != 0;
+  }
+  if (auto swa_base = f.get_float(arch + ".rope.freq_base_swa"); swa_base.ok() && window > 0) {
+    c.has_rope_local = true;
+    c.rope_local = c.rope;
+    c.rope_local.freq_base = static_cast<float>(*swa_base);
+  }
   ENGINE_ASSIGN_OR_RETURN(double attn_cap, arch_float_or(f, arch, "attn_logit_softcapping", 0.0));
   ENGINE_ASSIGN_OR_RETURN(double final_cap, arch_float_or(f, arch, "final_logit_softcapping", 0.0));
   c.attn_logit_softcap = static_cast<float>(attn_cap);
@@ -472,6 +493,15 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
       d.ba_concat = true;
       d.gate_sigmoid = true;
     }
+  }
+
+  // LFM2/LFM3 short convolutions: the layers without KV heads.
+  if (std::find(layer_kv.begin(), layer_kv.end(), 0) != layer_kv.end()) {
+    ENGINE_ASSIGN_OR_RETURN(int64_t l_cache, arch_int_or(f, arch, "shortconv.l_cache", 0));
+    if (l_cache < 2 || l_cache > 64) return Corrupt(arch + ": invalid shortconv.l_cache");
+    c.shortconv.l_cache = static_cast<int32_t>(l_cache);
+    c.shortconv.layers.resize(static_cast<size_t>(c.num_layers));
+    for (int32_t l = 0; l < c.num_layers; ++l) c.shortconv.layers[static_cast<size_t>(l)] = layer_kv[static_cast<size_t>(l)] == 0;
   }
 
   // Granite multipliers (absent elsewhere: identity).
@@ -622,6 +652,10 @@ constexpr NameRole kLayer[] = {
     {"ssm_beta.weight", TensorRole::kSsmBeta},
     {"ssm_alpha.weight", TensorRole::kSsmAlpha},
     {"ssm_beta_alpha.weight", TensorRole::kSsmBetaAlphaCat},
+    // LFM2/LFM3 short convolutions use the recurrent-layer roles.
+    {"shortconv.in_proj.weight", TensorRole::kSsmIn},
+    {"shortconv.conv.weight", TensorRole::kSsmConv1d},
+    {"shortconv.out_proj.weight", TensorRole::kSsmOut},
     {"hc_attn_norm.weight", TensorRole::kHcAttnNorm},
     {"hc_attn_down.weight", TensorRole::kHcAttnDown},
     {"hc_attn_up.weight", TensorRole::kHcAttnUp},
