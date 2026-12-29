@@ -40,6 +40,7 @@ enum class TensorRole : uint8_t {
   kHcHeadDown,         // [low_rank, hc * hidden]
   kHcHeadUp,           // [hc * hidden, low_rank]
   kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp, unused yet)
+  kHcHeadRead,         // [streams]: NemoChonk's stream weights of the output read
 
   // Per layer: attention
   kAttnNorm,
@@ -134,6 +135,22 @@ enum class TensorRole : uint8_t {
   kIdxKProj,  // [indexer head_dim, hidden]
   kIdxQNorm,  // [indexer head_dim]
   kIdxKNorm,  // [indexer head_dim]
+  // NemoChonk: static hyper-connections (read / write [streams], mix
+  // [streams, streams]), the latent MoE and the lightning indexer's extras.
+  kHcAttnRead,
+  kHcAttnWrite,
+  kHcAttnMix,
+  kHcFfnRead,
+  kHcFfnWrite,
+  kHcFfnMix,
+  kHcMoeRead,       // the stream read of the router and latent input
+  kFfnPreExpNorm,   // [hidden]: RMSNorm gamma of that read
+  kFfnLatentDown,   // [latent, hidden]
+  kFfnLatentUp,     // [hidden, latent]
+  kFfnRoutedNorm,   // [latent]: RMSNorm gamma of the expert sum
+  kIdxProj,         // [indexer heads, hidden]: per-head score weights
+  kIdxQNormBias,    // [hidden]: LayerNorm bias (the indexer's q norm is on the block input)
+  kIdxKNormBias,    // [indexer head_dim]
 
   kCount,
 };

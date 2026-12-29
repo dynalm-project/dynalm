@@ -187,7 +187,8 @@ class BpeTokenizer final : public Tokenizer {
   Status init() {
     ENGINE_RETURN_IF_ERROR(init_common());
     ENGINE_ASSIGN_OR_RETURN(pre_, pretokenizer_from_name(data_.pre));
-    ignore_merges_ = data_.pre == "qwen4";  // llama.cpp: pre "qwen4" sets ignore_merges
+    // llama.cpp: pre "qwen4" and "tekken-num3" set ignore_merges.
+    ignore_merges_ = data_.pre == "qwen4" || data_.pre == "tekken-num3";
     const ByteMap& bm = byte_map();
     for (int b = 0; b < 256; ++b) {
       std::string s;
