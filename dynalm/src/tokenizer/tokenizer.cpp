@@ -68,7 +68,7 @@ Status Tokenizer::init_common() {
   for (TokenId id : data_.eog) eog_.insert(id);
   static constexpr std::string_view kTerminators[] = {
       "<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|eom_id|>",
-      "<|end_of_text|>", "<｜end▁of▁sentence｜>", "<EOT>", "<|return|>"};
+      "<|end_of_text|>", "<｜end▁of▁sentence｜>", "<EOT>", "<|return|>", "<turn|>"};
   for (std::string_view t : kTerminators) {
     const TokenId id = find_token(t);
     if (id != kNoToken && token_type(id) == TokenType::kControl) eog_.insert(id);

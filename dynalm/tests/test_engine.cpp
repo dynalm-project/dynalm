@@ -1647,6 +1647,7 @@ void test_gemma4(const std::filesystem::path& dir) {
   CHECK((tok.encode("\n\n\n", false, false) == std::vector<TokenId>{n1, n1, n1}));
   CHECK((tok.encode("q", false, false) == std::vector<TokenId>{tok.find_token("<0x71>")}));
   CHECK(tok.decode(tok.encode("ab ab\n\nc q", false, false)) == "ab ab\n\nc q");
+  CHECK(tok.is_eog(tok.find_token("<turn|>")) && tok.is_eog(1));  // Gemma 4 ends a reply with <turn|>
 
   ThreadPool pool(1);
   auto dev = create_device(DeviceKind::kCpu, pool);
