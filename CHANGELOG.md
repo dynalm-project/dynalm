@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Added
+- Audio input for Gemma 4 E2B / E4B (CPU): the mmproj's `gemma4a` Conformer encoder (written from
+  llama.cpp b13759's mtmd), audio as `<|audio>` rows `<audio|>`; `dynalm run --audio FILE` and
+  `input_audio` content parts (base64 WAV) in `/v1/chat/completions`. On jfk.wav with
+  gemma-4-E2B-it Q8_0: the audio rows match an fp64 NumPy port of llama.cpp's graph
+  (`tools/ref_gemma4a.py`) to a relative error of 5e-6 (BF16 mmproj); against llama.cpp the rows
+  have cosine >= 0.9999 (BF16), the logits after the audio have the same top token at 11 of 11
+  positions, and the greedy transcript is identical. Details:
+  [docs/perf/gemma4-audio-2026-12.md](docs/perf/gemma4-audio-2026-12.md).
 - Image input for Gemma 4 (CPU): the `gemma4v` mmproj encoder (RMS-norm ViT with per-head Q/K
   norms, V norm, 2-D NeoX RoPE, clamped linears, x / y position tables, 3 x 3 average pooling and
   the projection), images as `<|image>` rows `<image|>`, and their per-layer inputs from the padding

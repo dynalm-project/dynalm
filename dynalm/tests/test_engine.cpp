@@ -36,6 +36,7 @@
 
 #include "api/json.h"
 #include "api/openai.h"
+#include "audio/gemma4_audio.h"
 #include "bench/cpu_report.h"
 #include "chat_template/chat_template.h"
 #include "sampling/json_constraint.h"
@@ -1821,6 +1822,106 @@ void test_gemma4_vision(const std::filesystem::path& dir) {
   CHECK(sa.ok() && sb.ok());
   const Out a = drain(*sa), b = drain(*sb);
   CHECK(a.error.ok() && a.text == b.text);
+}
+
+// Gemma 4 audio input: the tiny gemma4a encoder against tools/ref_gemma4a.py
+// (fp64 NumPy port of llama.cpp's graph, clamps included) on fixed samples;
+// a chat request with audio on the tiny Gemma 4 runs and repeats, with
+// <|audio> rows <audio|> in the prompt; bad marker counts and audio on an
+// mmproj without an audio encoder are errors; input_audio content parts.
+std::string wav16(const std::vector<float>& s) {
+  auto u32 = [](std::string& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<char>(v >> (8 * i))); };
+  auto u16 = [](std::string& b, uint16_t v) { b.push_back(static_cast<char>(v)); b.push_back(static_cast<char>(v >> 8)); };
+  std::string b = "RIFF";
+  u32(b, static_cast<uint32_t>(36 + 2 * s.size()));
+  b += "WAVEfmt ";
+  u32(b, 16);
+  u16(b, 1);
+  u16(b, 1);
+  u32(b, 16000);
+  u32(b, 32000);
+  u16(b, 2);
+  u16(b, 16);
+  b += "data";
+  u32(b, static_cast<uint32_t>(2 * s.size()));
+  for (float v : s) u16(b, static_cast<uint16_t>(static_cast<int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f))));
+  return b;
+}
+
+void test_gemma4_audio(const std::filesystem::path& dir) {
+  const std::string model = (dir / "tiny-gemma4-a.gguf").string();
+  const std::string mmproj = (dir / "tiny-gemma4av-mmproj.gguf").string();
+  CHECK(test::write_file(model, test::tiny_gemma4_gguf(31, true)));
+  CHECK(test::write_file(mmproj, test::tiny_gemma4v_mmproj_gguf(37, true)));
+  std::vector<float> s(4800);
+  for (size_t i = 0; i < s.size(); ++i) {
+    s[i] = 0.3f * std::sin(0.07f * static_cast<float>(i)) + 0.1f * std::sin(0.011f * static_cast<float>(i * i % 977));
+  }
+  {
+    auto am = audio::Gemma4AudioEncoder::load(mmproj, 2);
+    if (!am.ok()) std::fprintf(stderr, "gemma4a: %s\n", am.status().to_string().c_str());
+    CHECK(am.ok() && *am != nullptr);
+    CHECK((*am)->config().audio_begin == "<|audio>" && (*am)->config().proj_dim == 64);
+    CHECK((*am)->rows_for(4800) == 8);  // 29 frames -> 15 -> 8
+    auto seg = (*am)->encode(s);
+    CHECK(seg.ok() && seg->rows() == 8 && seg->grid_h == 1 && seg->embd.size() == 8 * 64);
+    const std::pair<size_t, float> kRef[] = {{0, -0.138006f},  {1, 1.127753f},  {7, -0.876322f},  {64, 0.326037f},
+                                             {100, -0.040121f}, {200, 0.650551f}, {300, -0.694971f}, {511, 0.267740f}};
+    const double kRefSum = -73.690873;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 2e-3);
+    // An mmproj without an audio encoder gives none (not an error).
+    const std::string vonly = (dir / "tiny-gemma4v-only.gguf").string();
+    CHECK(test::write_file(vonly, test::tiny_gemma4v_mmproj_gguf()));
+    auto none = audio::Gemma4AudioEncoder::load(vonly, 2);
+    CHECK(none.ok() && *none == nullptr);
+  }
+  EngineOptions o;
+  o.model_path = model;
+  o.mmproj_path = mmproj;
+  o.backend = DeviceKind::kCpu;
+  o.threads = 2;
+  o.kv_tokens = 512;
+  o.int8_decode_rows = 0;
+  auto e = Engine::create(o);
+  if (!e.ok()) std::fprintf(stderr, "gemma4 audio engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok() && (*e)->has_audio() && (*e)->has_vision());
+  const std::string clip = wav16(s);
+  auto n = (*e)->audio_tokens(std::span(&clip, 1));
+  CHECK(n.ok() && *n == 8 + 2);
+  ChatMessage msg{"user", std::string(kAudioMarker) + "ab c", {}, {clip}};
+  auto sa = (*e)->generate_chat({&msg, 1}, greedy(6));
+  auto sb = (*e)->generate_chat({&msg, 1}, greedy(6));
+  if (!sa.ok()) std::fprintf(stderr, "gemma4 audio chat: %s\n", sa.status().to_string().c_str());
+  CHECK(sa.ok() && sb.ok());
+  const Out a = drain(*sa), b = drain(*sb);
+  CHECK(a.error.ok() && a.text == b.text);
+  auto tm = (*e)->tokenize_with_media(std::string(kAudioMarker) + "x", {}, std::span(&clip, 1));
+  CHECK(tm.ok() && tm->second->segments.size() == 1 && tm->second->segments[0].rows() == 8);
+  ChatMessage two{"user", std::string(kAudioMarker) + std::string(kAudioMarker) + "x", {}, {clip}};
+  auto mismatch = (*e)->generate_chat({&two, 1}, greedy(4));
+  CHECK(!mismatch.ok() && mismatch.status().code() == StatusCode::kInvalidArgument);
+  ChatMessage junk{"user", std::string(kAudioMarker) + "x", {}, {std::string("not a wav file")}};
+  CHECK(!(*e)->generate_chat({&junk, 1}, greedy(4)).ok());
+  {
+    // The vision-only mmproj takes images but no audio.
+    EngineOptions ov = o;
+    ov.mmproj_path = (dir / "tiny-gemma4v-only.gguf").string();
+    auto ev = Engine::create(ov);
+    CHECK(ev.ok() && (*ev)->has_vision() && !(*ev)->has_audio());
+    auto refused = (*ev)->generate_chat({&msg, 1}, greedy(4));
+    CHECK(!refused.ok() && refused.status().code() == StatusCode::kUnsupported);
+  }
+  // OpenAI input_audio parts become kAudioMarker plus the decoded bytes.
+  auto body = json::parse(R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"hi"}]}]})");
+  CHECK(body.ok());
+  auto req = api::parse_chat_request(*body, 16);
+  CHECK(req.ok() && req->messages.size() == 1 && req->messages[0].audio.size() == 1 &&
+        req->messages[0].audio[0] == "RIFF" && req->messages[0].content == std::string(kAudioMarker) + "hi");
+  auto mp3 = json::parse(R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}}]}]})");
+  CHECK(mp3.ok() && !api::parse_chat_request(*mp3, 16).ok());
 }
 
 // DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
@@ -3628,8 +3729,10 @@ int main() {
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_gemma4(dir);
     test_gemma4_vision(dir);
+    test_gemma4_audio(dir);
     std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
-                "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image\n");
+                "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image; "
+                "gemma4a encoder == NumPy reference, chat with audio, input_audio parts\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
