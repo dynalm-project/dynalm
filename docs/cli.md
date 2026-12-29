@@ -41,7 +41,7 @@ Wherever a command takes `<model>`, any of these work:
 | GGUF file | `./models/qwen3-4b.gguf` |
 | Hugging Face model folder | `./models/st/qwen2.5-0.5b-instruct` |
 
-`dynalm models --available` lists the names (116). Each name maps to one tested GGUF download (source,
+`dynalm models --available` lists the names (140). Each name maps to one tested GGUF download (source,
 quantization and size are listed there). The plain names are the files measured against llama.cpp in
 [perf/cpu-model-sweep-2026-12.md](perf/cpu-model-sweep-2026-12.md); `qwen3:0.6b-q8_0`,
 `qwen3:1.7b-q8_0` and `smollm2:135m-q8_0` are the 8-bit files those names gave before. Downloads go to `$DYNALM_MODELS_DIR`, or
