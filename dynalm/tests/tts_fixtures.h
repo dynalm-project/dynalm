@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 // Fixtures for test_tts, generated with PyTorch 2.16 (torch.save) and misaki 0.9.4
 // (en.G2P with spaCy en_core_web_sm, no fallback, on the tiny lexicon below).
 
@@ -177,3 +179,18 @@ inline const char* const kG2pCases[][2] = {
 
 inline const char kG2pGold[] = R"JSON({"hello": "həlˈO", "world": "wˈɜɹld", "the": "ðə", "cat": "kˈæt", "sat": "sˈæt", "on": "ˈɑn", "mat": "mˈæt", "dog": "dˈɔɡ", "walk": "wˈɔk", "five": "fˈIv", "dollar": "dˈɑləɹ", "dollars": "dˈɑləɹz", "and": "ænd", "fifty": "fˈɪfti", "cent": "sˈɛnt", "cents": "sˈɛnts", "twenty": "twˈɛnti", "four": "fˈɔɹ", "a": "ɐ", "big": "bˈɪɡ", "I": "ˈI", "it": "ɪt", "is": "ɪz", "nice": "nˈIs", "A": "ˈA", "B": "bˈi", "C": "sˈi", "read": {"DEFAULT": "ɹˈid", "VBD": "ɹˈɛd", "VBN": "ɹˈɛd"}, "hundred": "hˈʌndɹəd", "one": "wˈʌn", "two": "tˈu", "three": "θɹˈi", "nineteen": "nˌInˈtin", "ninety": "nˈInti", "nine": "nˈIn"})JSON";
 inline const char kG2pSilver[] = R"JSON({"zebra": "zˈibɹə"})JSON";
+
+// Qwen3-TTS text tokenizer: token ids of "<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+// from transformers 4.57.3's Qwen2Tokenizer on Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice.
+struct QwenTokCase {
+  const char* text;
+  std::vector<int> ids;
+};
+inline const std::vector<QwenTokCase> kQwenTokCases = {
+    {"Hello world. This is a test of the speech system.", {151644, 77091, 198, 9707, 1879, 13, 1096, 374, 264, 1273, 315, 279, 8806, 1849, 13, 151645, 198, 151644, 77091, 198}},
+    {"The quick brown fox jumps over the lazy dog, 3 times!", {151644, 77091, 198, 785, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 11, 220, 18, 3039, 0, 151645, 198, 151644, 77091, 198}},
+    {"今天天气很好，我们去公园散步吧。", {151644, 77091, 198, 100644, 104307, 101243, 3837, 97639, 85336, 102077, 111261, 100003, 1773, 151645, 198, 151644, 77091, 198}},
+    {"こんにちは、元気ですか？", {151644, 77091, 198, 89015, 5373, 23305, 94121, 131938, 11319, 151645, 198, 151644, 77091, 198}},
+    {"Ça coûte 12,50 € — c'est cher.", {151644, 77091, 198, 45913, 64, 1062, 29772, 665, 220, 16, 17, 11, 20, 15, 12984, 1959, 272, 17321, 22216, 13, 151645, 198, 151644, 77091, 198}},
+    {"Tabs\tand   spaces,  and \"quotes\" (brackets) [x] {y}.", {151644, 77091, 198, 36985, 52477, 256, 12621, 11, 220, 323, 330, 53282, 1, 320, 1323, 18382, 8, 508, 87, 60, 314, 88, 7810, 151645, 198, 151644, 77091, 198}},
+};

@@ -64,6 +64,60 @@ inline float sin_small(float d) {
 
 }  // namespace
 
+// Byte-level BPE from vocab.json and merges.txt (Qwen2), with the added tokens
+// of tokenizer_config.json.
+Result<std::unique_ptr<Tokenizer>> load_qwen3_tts_tokenizer(const std::string& folder, int text_vocab) {
+  const fs::path dir(folder);
+  TokenizerData td;
+  td.model = TokenizerData::Model::kBpe;
+  td.pre = "qwen2";
+  ENGINE_ASSIGN_OR_RETURN(std::string vtext, read_text(dir / "vocab.json"));
+  json::ParseLimits lim;
+  lim.max_bytes = 64 << 20;
+  ENGINE_ASSIGN_OR_RETURN(json::Value vj, json::parse(vtext, lim));
+  if (!vj.is_object()) return Corrupt("qwen3-tts: vocab.json is not an object");
+  std::vector<std::pair<int, std::string>> entries;
+  for (const auto& [tok, id] : vj.as_object()) {
+    if (!id.is_number()) return Corrupt("qwen3-tts: vocab.json ids must be numbers");
+    entries.emplace_back(static_cast<int>(id.as_number()), tok);
+  }
+  if (auto tctext = read_text(dir / "tokenizer_config.json"); tctext.ok()) {
+    if (auto tcj = json::parse(*tctext); tcj.ok()) {
+      if (const json::Value* added = tcj->find("added_tokens_decoder"); added != nullptr && added->is_object()) {
+        for (const auto& [id, info] : added->as_object()) {
+          const json::Value* content = info.find("content");
+          if (content != nullptr && content->is_string()) entries.emplace_back(std::atoi(id.c_str()), content->as_string());
+        }
+      }
+    }
+  }
+  int max_id = 0;
+  for (const auto& [id, tok] : entries) max_id = std::max(max_id, id);
+  if (max_id >= text_vocab) return Corrupt("qwen3-tts: token id beyond the text vocabulary");
+  td.tokens.assign(static_cast<size_t>(max_id + 1), std::string());
+  td.types.assign(td.tokens.size(), TokenType::kUnused);
+  const int first_added = static_cast<int>(vj.as_object().size());
+  for (const auto& [id, tok] : entries) {
+    if (id < 0) continue;
+    td.tokens[static_cast<size_t>(id)] = tok;
+    td.types[static_cast<size_t>(id)] = id >= first_added ? TokenType::kControl : TokenType::kNormal;
+  }
+  for (size_t i = 0; i < td.tokens.size(); ++i) {
+    if (td.tokens[i].empty()) td.tokens[i] = "<unused" + std::to_string(i) + ">";
+  }
+  ENGINE_ASSIGN_OR_RETURN(std::string mtext, read_text(dir / "merges.txt"));
+  size_t p = 0;
+  while (p < mtext.size()) {
+    size_t e = mtext.find('\n', p);
+    if (e == std::string::npos) e = mtext.size();
+    std::string line = mtext.substr(p, e - p);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty() && line.rfind("#version", 0) != 0) td.merges.push_back(std::move(line));
+    p = e + 1;
+  }
+  return Tokenizer::create(std::move(td));
+}
+
 bool is_qwen3_tts_path(const std::string& path) {
   std::error_code ec;
   const fs::path dir = folder_of(path);
@@ -607,58 +661,7 @@ Status Qwen3TtsModel::Impl::load(const std::string& path, int threads) {
     }
   }
 
-  // Text tokenizer: byte-level BPE from vocab.json and merges.txt (Qwen2), with
-  // the added tokens of tokenizer_config.json.
-  {
-    TokenizerData td;
-    td.model = TokenizerData::Model::kBpe;
-    td.pre = "qwen2";
-    ENGINE_ASSIGN_OR_RETURN(std::string vtext, read_text(dir / "vocab.json"));
-    json::ParseLimits lim;
-    lim.max_bytes = 64 << 20;
-    ENGINE_ASSIGN_OR_RETURN(json::Value vj, json::parse(vtext, lim));
-    if (!vj.is_object()) return Corrupt("qwen3-tts: vocab.json is not an object");
-    std::vector<std::pair<int, std::string>> entries;
-    for (const auto& [tok, id] : vj.as_object()) {
-      if (!id.is_number()) return Corrupt("qwen3-tts: vocab.json ids must be numbers");
-      entries.emplace_back(static_cast<int>(id.as_number()), tok);
-    }
-    if (auto tctext = read_text(dir / "tokenizer_config.json"); tctext.ok()) {
-      if (auto tcj = json::parse(*tctext); tcj.ok()) {
-        if (const json::Value* added = tcj->find("added_tokens_decoder"); added != nullptr && added->is_object()) {
-          for (const auto& [id, info] : added->as_object()) {
-            const json::Value* content = info.find("content");
-            if (content != nullptr && content->is_string()) entries.emplace_back(std::atoi(id.c_str()), content->as_string());
-          }
-        }
-      }
-    }
-    int max_id = 0;
-    for (const auto& [id, tok] : entries) max_id = std::max(max_id, id);
-    if (max_id >= text_vocab) return Corrupt("qwen3-tts: token id beyond the text vocabulary");
-    td.tokens.assign(static_cast<size_t>(max_id + 1), std::string());
-    td.types.assign(td.tokens.size(), TokenType::kUnused);
-    const int first_added = static_cast<int>(vj.as_object().size());
-    for (const auto& [id, tok] : entries) {
-      if (id < 0) continue;
-      td.tokens[static_cast<size_t>(id)] = tok;
-      td.types[static_cast<size_t>(id)] = id >= first_added ? TokenType::kControl : TokenType::kNormal;
-    }
-    for (size_t i = 0; i < td.tokens.size(); ++i) {
-      if (td.tokens[i].empty()) td.tokens[i] = "<unused" + std::to_string(i) + ">";
-    }
-    ENGINE_ASSIGN_OR_RETURN(std::string mtext, read_text(dir / "merges.txt"));
-    size_t p = 0;
-    while (p < mtext.size()) {
-      size_t e = mtext.find('\n', p);
-      if (e == std::string::npos) e = mtext.size();
-      std::string line = mtext.substr(p, e - p);
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      if (!line.empty() && line.rfind("#version", 0) != 0) td.merges.push_back(std::move(line));
-      p = e + 1;
-    }
-    ENGINE_ASSIGN_OR_RETURN(tokenizer, Tokenizer::create(std::move(td)));
-  }
+  ENGINE_ASSIGN_OR_RETURN(tokenizer, load_qwen3_tts_tokenizer(dir.string(), text_vocab));
 
   if (threads <= 0) threads = default_speech_threads();
   pool = std::make_unique<ThreadPool>(std::max(threads, 1));

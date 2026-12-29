@@ -13,6 +13,7 @@
 
 #include "audio/g2p_en.h"
 #include "audio/kokoro.h"
+#include "audio/qwen3_tts.h"
 #include "audio/wav.h"
 #include "loader/torch/torch_file.h"
 #include "tests/tiny_gguf.h"
@@ -155,6 +156,33 @@ void test_kokoro_real() {
   std::printf("  Kokoro-82M: phonemes, durations and length equal the reference for the fixed sentence\n");
 }
 
+// The Qwen3-TTS text tokenizer, when DYNALM_QWEN3_TTS_DIR names a Qwen3-TTS
+// folder: token ids equal transformers' Qwen2Tokenizer.
+void test_qwen3_tts_tokenizer() {
+  const char* dir = std::getenv("DYNALM_QWEN3_TTS_DIR");
+  if (dir == nullptr) {
+    std::printf("  Qwen3-TTS tokenizer: skipped (set DYNALM_QWEN3_TTS_DIR to a Qwen3-TTS folder to run)\n");
+    return;
+  }
+  auto tok = audio::load_qwen3_tts_tokenizer(dir);
+  check(tok.ok(), "load the Qwen3-TTS tokenizer");
+  if (!tok.ok()) return;
+  int same = 0;
+  for (const auto& c : kQwenTokCases) {
+    std::vector<TokenId> ids;
+    for (const char* part : {"<|im_start|>assistant\n"}) (*tok)->encode(part, false, true, ids);
+    std::vector<TokenId> body, tail;
+    (*tok)->encode(c.text, false, false, body);
+    (*tok)->encode("<|im_end|>\n<|im_start|>assistant\n", false, true, tail);
+    ids.insert(ids.end(), body.begin(), body.end());
+    ids.insert(ids.end(), tail.begin(), tail.end());
+    const bool ok = std::vector<int>(ids.begin(), ids.end()) == c.ids;
+    same += ok;
+    check(ok, std::string("Qwen3-TTS tokens for \"") + c.text + "\"");
+  }
+  std::printf("  Qwen3-TTS tokenizer: %d of %zu texts give transformers' token ids\n", same, kQwenTokCases.size());
+}
+
 }  // namespace
 
 int main() {
@@ -164,6 +192,7 @@ int main() {
   test_g2p(dir);
   test_wav();
   test_kokoro_real();
+  test_qwen3_tts_tokenizer();
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
   if (failures != 0) {

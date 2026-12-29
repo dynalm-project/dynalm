@@ -16,6 +16,7 @@
 #include "audio/tts_model.h"
 #include "dynacore/base/status.h"
 #include "common/core.h"
+#include "tokenizer/tokenizer.h"
 
 namespace dynalm::audio {
 
@@ -50,5 +51,8 @@ class Qwen3TtsModel final : public TextToSpeech {
 
 // A folder (or a file in it) whose config.json has model_type qwen3_tts and a 12 Hz tokenizer.
 bool is_qwen3_tts_path(const std::string& path);
+
+// The text tokenizer of a Qwen3-TTS folder (vocab.json, merges.txt, tokenizer_config.json).
+Result<std::unique_ptr<Tokenizer>> load_qwen3_tts_tokenizer(const std::string& folder, int text_vocab = 151936);
 
 }  // namespace dynalm::audio
