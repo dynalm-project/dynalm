@@ -3,6 +3,18 @@
 ## [Unreleased]
 
 ### Added
+- Rerankers and `POST /v1/rerank` (also `/rerank`, `/v1/reranking`, `/reranking`), in llama.cpp's
+  Jina and TEI forms. `pooling_type` 4 (rank): the classifier head on the first token (last when
+  causal), with a softmax over [yes, no] for Qwen3 rerankers; the pair is built as llama.cpp's server
+  builds it (the model's rerank template, else `[BOS] query [EOS] [SEP] document [EOS]`). Checked
+  against llama.cpp b13741: Qwen3-Reranker-0.6B max score difference 0.0014, Qwen3-Reranker-4B 0.00015,
+  same order. BERT cross-encoders get segment id 1 on the document, as they were trained (llama.cpp
+  uses 0): ms-marco-MiniLM-L6-v2 now matches sentence-transformers within 0.003.
+- SentencePiece unigram tokenizer (`tokenizer.ggml.model` "t5") for XLM-RoBERTa models: bge-m3
+  runs (cosine to llama.cpp ≥ 0.999989; tokens equal to llama-tokenize on a 152 KB mixed-script text).
+- Registry: `all-minilm:22m`, `bge-m3:567m`, `qwen3-embedding:0.6b`, `qwen3-reranker:0.6b`,
+  `qwen3-reranker:4b` (140 -> 145 names), checked for accuracy, not speed
+  ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
 - Prompt prefix reuse for Gated DeltaNet models (Qwen4 `qwen4exp`, Qwen3-Next). Until now the
   prefix cache was off for them, so each chat turn computed the whole history again. The engine
   now keeps up to 8 checkpoints of the recurrent state: at the last block boundary before a
@@ -56,6 +68,10 @@
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
 ### Fixed
+- BERT WordPiece: accented and some non-Latin text was tokenized wrong (all-MiniLM-L6-v2: cosine
+  0.963 to the official model on German text, now 0.9998). Accents are stripped for uncased
+  vocabularies as llama.cpp does, control characters are skipped, and non-ASCII symbols stay in the
+  word; tokens now equal llama-tokenize on a 152 KB mixed-script text.
 - Radix prefix cache: when the cache was full, adding a block could evict the node it was being
   added under (another request had cached the same tokens and released them), and then use the
   freed node.
