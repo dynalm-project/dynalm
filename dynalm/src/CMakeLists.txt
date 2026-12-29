@@ -6,7 +6,9 @@ add_library(dynalm_runtime STATIC
   api/json.cpp
   api/openai.cpp
   audio/f32_gemm.cpp
+  audio/cohere.cpp
   audio/mel.cpp
+  audio/nemo_features.cpp
   audio/parakeet.cpp
   audio/speech_model.cpp
   audio/wav.cpp

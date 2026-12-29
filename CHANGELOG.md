@@ -18,6 +18,13 @@
   from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
   0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
   prompt (Qwen4's text gap to llama.cpp).
+- Speech to text with Cohere Transcribe 2.0 on the CPU (`CohereLabs/cohere-transcribe-2.0`, 14
+  languages, from its Hugging Face folder; the bf16 weights stay bf16): `dynalm transcribe <folder>
+  <audio.wav> --language en` and `dynalm serve --stt <folder>`. Same computation as transformers'
+  `CohereAsrV2ForConditionalGeneration`, including the seeded dither and the 35 s chunking of long
+  audio: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical (WER 3.30%
+  both). 481 s of audio takes 19 s on an M4 Pro (transformers on PyTorch: 18 s compute, 21.5 s with
+  loading). Details: [docs/perf/stt-cohere-2026-12.md](docs/perf/stt-cohere-2026-12.md).
 - Speech to text with NVIDIA Parakeet TDT on the CPU (`nvidia/parakeet-tdt-0.6b-v3` from its
   Hugging Face folder): `dynalm transcribe <folder> <audio.wav>` and `dynalm serve --stt <folder>`
   (`--stt` takes Whisper files too; `--whisper` is kept). Same computation as transformers'

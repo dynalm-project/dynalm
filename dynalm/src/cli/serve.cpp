@@ -64,7 +64,7 @@ void usage() {
                "  --spec-eagle DIR        speculative decoding with an EAGLE-3 head for this model (config.json +\n"
                "                          model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
                "  --stt MODEL             also serve speech to text (POST /v1/audio/transcriptions): a Whisper\n"
-               "                          ggml-*.bin file or a Parakeet TDT folder (--whisper is the same)\n"
+               "                          ggml-*.bin file, or a Parakeet TDT or Cohere Transcribe folder (--whisper is the same)\n"
                "  --engram FILE           qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
                "                          the one *engram* file beside the model)\n"
                "  --mmproj FILE           the model's vision encoder (an mmproj GGUF: Qwen3-VL; CPU): chat\n"

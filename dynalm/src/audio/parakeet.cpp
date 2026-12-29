@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <complex>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +11,7 @@
 
 #include "api/json.h"
 #include "audio/f32_gemm.h"
+#include "audio/nemo_features.h"
 #include "audio/wav.h"
 #include "dynacore/device/device_registry.h"
 #include "dynacore/tensor/fp16.h"
@@ -23,12 +23,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr int kNfft = 512, kWin = 400, kHop = 160;
-constexpr float kLogGuard = 5.9604644775390625e-08f;  // 2^-24
-constexpr float kNormEps = 1e-5f;
 constexpr float kLnEps = 1e-5f;
 constexpr float kBnEps = 1e-5f;
-constexpr double kPi = 3.14159265358979323846;
 constexpr double kMaxSeconds = 24 * 60;  // full attention over the whole recording
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -44,55 +40,6 @@ Result<std::string> read_text(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
   if (!f) return NotFound("cannot open " + p.string());
   return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-}
-
-// transformers' mel_filter_bank(norm="slaney", mel_scale="slaney"), in double: [n_mel][n_freq].
-std::vector<float> slaney_mel_filters(int n_mel, int n_freq, double sample_rate) {
-  auto hz_to_mel = [](double f) {
-    constexpr double kMinLogHz = 1000.0, kMinLogMel = 15.0, kLogStep = 27.0 / 1.8562979903656263;  // log(6.4)
-    return f >= kMinLogHz ? kMinLogMel + std::log(f / kMinLogHz) * kLogStep : 3.0 * f / 200.0;
-  };
-  auto mel_to_hz = [](double m) {
-    constexpr double kMinLogHz = 1000.0, kMinLogMel = 15.0, kLogStep = 1.8562979903656263 / 27.0;
-    return m >= kMinLogMel ? kMinLogHz * std::exp(kLogStep * (m - kMinLogMel)) : 200.0 * m / 3.0;
-  };
-  const double mel_lo = hz_to_mel(0.0), mel_hi = hz_to_mel(sample_rate / 2);
-  std::vector<double> f_pts(static_cast<size_t>(n_mel + 2));
-  for (int i = 0; i < n_mel + 2; ++i) f_pts[static_cast<size_t>(i)] = mel_to_hz(mel_lo + (mel_hi - mel_lo) * i / (n_mel + 1));
-  std::vector<float> out(static_cast<size_t>(n_mel) * n_freq);
-  for (int k = 0; k < n_freq; ++k) {
-    const double f = sample_rate / 2 * k / (n_freq - 1);
-    for (int m = 0; m < n_mel; ++m) {
-      const double down = -(f_pts[static_cast<size_t>(m)] - f) / (f_pts[static_cast<size_t>(m + 1)] - f_pts[static_cast<size_t>(m)]);
-      const double up = (f_pts[static_cast<size_t>(m + 2)] - f) / (f_pts[static_cast<size_t>(m + 2)] - f_pts[static_cast<size_t>(m + 1)]);
-      const double enorm = 2.0 / (f_pts[static_cast<size_t>(m + 2)] - f_pts[static_cast<size_t>(m)]);
-      out[static_cast<size_t>(m) * n_freq + k] = static_cast<float>(std::max(0.0, std::min(down, up)) * enorm);
-    }
-  }
-  return out;
-}
-
-// In-place radix-2 FFT of 512 complex values.
-void fft512(std::complex<double>* a) {
-  for (int i = 1, j = 0; i < kNfft; ++i) {
-    int bit = kNfft >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) std::swap(a[i], a[j]);
-  }
-  for (int len = 2; len <= kNfft; len <<= 1) {
-    const double ang = -2 * kPi / len;
-    const std::complex<double> wl(std::cos(ang), std::sin(ang));
-    for (int i = 0; i < kNfft; i += len) {
-      std::complex<double> w(1);
-      for (int j = 0; j < len / 2; ++j) {
-        const std::complex<double> u = a[i + j], v = a[i + j + len / 2] * w;
-        a[i + j] = u + v;
-        a[i + j + len / 2] = u - v;
-        w *= wl;
-      }
-    }
-  }
 }
 
 float silu(float x) { return x / (1.0f + std::exp(-x)); }
@@ -136,8 +83,7 @@ struct ParakeetModel::Impl {
   std::vector<F32Weight> lstm_ih, lstm_hh;  // per layer, gates [4 dh] (i, f, g, o) with the biases
   F32Weight dec_proj, head;
   std::vector<std::string> pieces;  // id -> text ("" for skipped tokens)
-  std::vector<float> mel_filters;   // [n_mels][257]
-  std::vector<float> window;        // [512]: the 400-point symmetric Hann, centred
+  NemoFeatures mel;  // the log-mel front end
 
   std::unique_ptr<ThreadPool> pool;
   std::unique_ptr<Device> dev;
@@ -382,12 +328,7 @@ Status ParakeetModel::Impl::load(const std::string& path, int threads) {
   }
   if (blank >= 0 && blank < vocab) pieces[static_cast<size_t>(blank)].clear();
 
-  mel_filters = slaney_mel_filters(n_mels, kNfft / 2 + 1, kSampleRate);
-  window.assign(kNfft, 0.0f);
-  const int left = (kNfft - kWin) / 2;
-  for (int i = 0; i < kWin; ++i) {
-    window[static_cast<size_t>(left + i)] = static_cast<float>(0.5 - 0.5 * std::cos(2 * kPi * i / (kWin - 1)));
-  }
+  mel = NemoFeatures(n_mels);
   LOG_INFO("Parakeet TDT: {} Conformer layers, width {}, {} heads; decoder {} x LSTM {}; vocab {}, durations {}; "
            "f32 weights ({} MiB), {} threads",
            layers, d, heads, dec_layers, dh, vocab, durations.size(), weight_bytes >> 20, threads);
@@ -395,42 +336,7 @@ Status ParakeetModel::Impl::load(const std::string& path, int threads) {
 }
 
 std::vector<float> ParakeetModel::Impl::features(std::span<const float> pcm, int& frames) {
-  const auto n = static_cast<int64_t>(pcm.size());
-  // Pre-emphasis, then the STFT of the zero-padded signal (center = True).
-  std::vector<float> x(static_cast<size_t>(n + kNfft), 0.0f);
-  for (int64_t i = 0; i < n; ++i) x[static_cast<size_t>(i + kNfft / 2)] = i == 0 ? pcm[0] : pcm[static_cast<size_t>(i)] - 0.97f * pcm[static_cast<size_t>(i - 1)];
-  frames = static_cast<int>(n / kHop);  // the frames transformers keeps (its last frame is masked)
-  const int n_freq = kNfft / 2 + 1;
-  std::vector<float> feat(static_cast<size_t>(frames) * n_mels);
-  pool->parallel_for(static_cast<size_t>(frames), 16, [&](size_t f0, size_t f1) {
-    std::vector<std::complex<double>> buf(kNfft);
-    std::vector<float> power(static_cast<size_t>(n_freq));
-    for (size_t f = f0; f < f1; ++f) {
-      const float* s = x.data() + f * kHop;
-      for (int i = 0; i < kNfft; ++i) buf[static_cast<size_t>(i)] = static_cast<double>(s[i] * window[static_cast<size_t>(i)]);
-      fft512(buf.data());
-      for (int k = 0; k < n_freq; ++k) power[static_cast<size_t>(k)] = static_cast<float>(std::norm(buf[static_cast<size_t>(k)]));
-      for (int m = 0; m < n_mels; ++m) {
-        const float* fl = mel_filters.data() + static_cast<size_t>(m) * n_freq;
-        float acc = 0;
-        for (int k = 0; k < n_freq; ++k) acc += fl[k] * power[static_cast<size_t>(k)];
-        feat[f * static_cast<size_t>(n_mels) + static_cast<size_t>(m)] = std::log(acc + kLogGuard);
-      }
-    }
-  });
-  // Per-bin normalization over the frames (unbiased variance).
-  for (int m = 0; m < n_mels; ++m) {
-    double mean = 0, var = 0;
-    for (int f = 0; f < frames; ++f) mean += feat[static_cast<size_t>(f) * n_mels + m];
-    mean /= frames;
-    for (int f = 0; f < frames; ++f) var += std::pow(feat[static_cast<size_t>(f) * n_mels + m] - mean, 2);
-    const double sd = std::sqrt(var / std::max(frames - 1, 1));
-    for (int f = 0; f < frames; ++f) {
-      float& v = feat[static_cast<size_t>(f) * n_mels + m];
-      v = static_cast<float>((v - mean) / (sd + kNormEps));
-    }
-  }
-  return feat;
+  return mel.compute(pcm, 0.0f, *pool, frames);
 }
 
 void ParakeetModel::Impl::attention(const Block& B, const float* x, int64_t T, const std::vector<float>& pos_emb, float* out) {
