@@ -14,7 +14,7 @@
 #include "api/json.h"
 #include "api/openai.h"
 #include "audio/wav.h"
-#include "audio/whisper.h"
+#include "audio/speech_model.h"
 #include "dynacore/base/timer.h"
 #include "dynacore/cpu/cpu_device.h"
 #include "dynacore/hardware/cpu_info.h"
@@ -625,7 +625,7 @@ void Server::Impl::rerank(const httplib::Request& req, httplib::Response& res) {
 // response_format (json, text, verbose_json), temperature (only 0).
 void Server::Impl::transcriptions(const httplib::Request& req, httplib::Response& res, bool translate) {
   if (opts.transcriber == nullptr) {
-    return send_error(res, 404, "no speech-to-text model loaded (start the server with --whisper FILE)");
+    return send_error(res, 404, "no speech-to-text model loaded (start the server with --stt MODEL)");
   }
   requests_total.inc();
   if (draining.load()) {

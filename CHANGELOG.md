@@ -18,6 +18,12 @@
   from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
   0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
   prompt (Qwen4's text gap to llama.cpp).
+- Speech to text with NVIDIA Parakeet TDT on the CPU (`nvidia/parakeet-tdt-0.6b-v3` from its
+  Hugging Face folder): `dynalm transcribe <folder> <audio.wav>` and `dynalm serve --stt <folder>`
+  (`--stt` takes Whisper files too; `--whisper` is kept). Same computation as transformers'
+  `ParakeetForTDT`: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical
+  (WER 3.83% both). On an M4 Pro, 481 s of audio takes 12 to 13 s (transformers on PyTorch: 24 to
+  26 s). Details: [docs/perf/stt-parakeet-2026-12.md](docs/perf/stt-parakeet-2026-12.md).
 - Speech to text with Whisper on the CPU: `dynalm transcribe <model> <audio.wav>` and
   `dynalm serve --whisper FILE` for OpenAI's `POST /v1/audio/transcriptions` and
   `/v1/audio/translations`. Models are whisper.cpp's `ggml-*.bin` files (large-v3-turbo tested in

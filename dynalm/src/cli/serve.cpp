@@ -12,7 +12,7 @@
 #include <string>
 #include <thread>
 
-#include "audio/whisper.h"
+#include "audio/speech_model.h"
 #include "dynacore/device/device_registry.h"
 #include "cli/commands.h"
 #include "registry/hf_quants.h"
@@ -63,8 +63,8 @@ void usage() {
                "                          --prompt-cache-size SIZE caps the files (oldest deleted first)\n"
                "  --spec-eagle DIR        speculative decoding with an EAGLE-3 head for this model (config.json +\n"
                "                          model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
-               "  --whisper FILE          also serve speech to text (POST /v1/audio/transcriptions) with a\n"
-               "                          Whisper model in whisper.cpp's format (ggml-*.bin)\n"
+               "  --stt MODEL             also serve speech to text (POST /v1/audio/transcriptions): a Whisper\n"
+               "                          ggml-*.bin file or a Parakeet TDT folder (--whisper is the same)\n"
                "  --engram FILE           qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
                "                          the one *engram* file beside the model)\n"
                "  --mmproj FILE           the model's vision encoder (an mmproj GGUF: Qwen3-VL; CPU): chat\n"
@@ -132,7 +132,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
   (void)apply_backend_choice("auto", eo);  // --backend auto
   TuneMode mode = TuneMode::kAuto;
   ServerOptions so;
-  std::string whisper_path;
+  std::string stt_path;
   int threads = 0, ctx = 0, batch = 0, http_threads = 0, max_tokens = 1024, max_active = 64;
   std::string spec;  // --spec: "" / "off" or "ngram"
   int32_t spec_k = 4;
@@ -158,7 +158,7 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
     else if (a == "--spec-eagle") ok = !(eo.eagle_path = std::string(value())).empty();
     else if (a == "--engram") ok = !(eo.engram_path = std::string(value())).empty();
     else if (a == "--mmproj") ok = !(eo.mmproj_path = std::string(value())).empty();
-    else if (a == "--whisper") ok = !(whisper_path = std::string(value())).empty();
+    else if (a == "--stt" || a == "--whisper") ok = !(stt_path = std::string(value())).empty();
     else if (a == "--prompt-cache") ok = !(eo.scheduler.prompt_cache_dir = std::string(value())).empty();
     else if (a == "--prompt-cache-size") ok = cli::parse_byte_size(value(), eo.scheduler.prompt_cache_max_bytes);
     else if (a == "--policy") ok = parse_scheduler_policy(value(), eo.scheduler.policy);
@@ -319,17 +319,22 @@ int cmd_serve(std::span<const std::string_view> raw_args) {
     LOG_INFO("Speculative decoding: prompt lookup, up to {} drafts per stream", sc.spec_k);
   }
 
-  std::unique_ptr<audio::WhisperModel> whisper;
-  if (!whisper_path.empty()) {
-    auto wm = audio::WhisperModel::load(whisper_path, threads);
+  std::unique_ptr<audio::SpeechModel> stt;
+  if (!stt_path.empty()) {
+    auto wm = audio::load_speech_model(stt_path, threads);
     if (!wm.ok()) {
-      std::fprintf(stderr, "serve: --whisper: %s\n", wm.status().message().c_str());
+      std::fprintf(stderr, "serve: --stt: %s\n", wm.status().message().c_str());
       return 1;
     }
-    whisper = std::move(*wm);
-    so.transcriber = whisper.get();
-    so.transcriber_id = std::filesystem::path(whisper_path).stem().string();
-    LOG_INFO("Speech to text: {} ({} weights), POST /v1/audio/transcriptions", so.transcriber_id, whisper->weight_type());
+    stt = std::move(*wm);
+    so.transcriber = stt.get();
+    // Its name in /v1/models: the file stem, or the folder name.
+    std::string id = stt_path;
+    while (id.size() > 1 && (id.back() == '/' || id.back() == '\\')) id.pop_back();
+    so.transcriber_id = std::filesystem::is_directory(id) ? std::filesystem::path(id).filename().string()
+                                                          : std::filesystem::path(id).stem().string();
+    LOG_INFO("Speech to text: {} ({}, {} weights), POST /v1/audio/transcriptions", so.transcriber_id, stt->family(),
+             stt->weight_type());
   }
   Server server(e, so);
   if (Status st = server.start(); !st.ok()) {

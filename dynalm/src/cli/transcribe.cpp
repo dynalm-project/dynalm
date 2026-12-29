@@ -1,5 +1,5 @@
 // `dynalm transcribe <model> <audio.wav>`: speech to text with a Whisper model
-// (whisper.cpp ggml file).
+// (whisper.cpp ggml file) or a Parakeet TDT folder.
 
 #include <cstdio>
 #include <fstream>
@@ -8,6 +8,8 @@
 
 #include "api/json.h"
 #include "audio/wav.h"
+#include "audio/parakeet.h"
+#include "audio/speech_model.h"
 #include "audio/whisper.h"
 #include "cli/commands.h"
 #include "common/core.h"
@@ -17,18 +19,22 @@ namespace {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: dynalm transcribe <model.bin> <audio.wav> [options]\n"
+               "usage: dynalm transcribe <model> <audio.wav> [options]\n"
                "\n"
-               "  <model.bin>          a Whisper model in whisper.cpp's format, for example\n"
-               "                       https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin\n"
+               "  <model>              a Whisper model in whisper.cpp's format, for example\n"
+               "                       https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin,\n"
+               "                       or a Parakeet TDT folder (config.json, model.safetensors, tokenizer.json), for\n"
+               "                       example a download of nvidia/parakeet-tdt-0.6b-v3\n"
                "  <audio.wav>          WAV (PCM or float, any rate and channel count; resampled to 16 kHz mono)\n"
-               "  --language CODE      en, de, ... or auto (default: auto)\n"
+               "  --language CODE      Whisper: en, de, ... or auto (default: auto; Parakeet detects it)\n"
                "  --translate          translate to English\n"
                "  --no-fallback        greedy only: no re-decoding of failed windows at higher temperatures\n"
                "  --format FORMAT      text (default), json or verbose_json (segments with times)\n"
                "  --threads N          CPU threads (default: the performance cores)\n"
-               "  --dump-mel FILE      write the log-mel spectrogram ([mels][frames] float32) and exit\n"
-               "  --dump-encoder FILE  write the encoder output of the first 30 s window (float32) and exit\n");
+               "  --dump-mel FILE      write the model's input features (float32) and exit: Whisper [mels][frames],\n"
+               "                       Parakeet [frames][mels]\n"
+               "  --dump-encoder FILE  write the encoder output (float32) and exit: Whisper's first 30 s window,\n"
+               "                       Parakeet's whole recording\n");
 }
 
 bool write_f32(const std::string& path, const std::vector<float>& v) {
@@ -91,18 +97,34 @@ int cmd_transcribe(std::span<const std::string_view> args) {
     return 1;
   }
   const std::vector<float> samples = audio::resample(pcm->samples, pcm->sample_rate, audio::kSampleRate);
-  auto model = audio::WhisperModel::load(pos[0], threads);
+  auto model = audio::load_speech_model(pos[0], threads);
   if (!model.ok()) {
     std::fprintf(stderr, "dynalm transcribe: %s\n", model.status().message().c_str());
     return 1;
   }
-  if (!dump_mel.empty() || !dump_enc.empty()) {
+  if (auto* pk = dynamic_cast<audio::ParakeetModel*>(model->get()); pk != nullptr && (!dump_mel.empty() || !dump_enc.empty())) {
+    int frames = 0;
+    const std::vector<float> feat = pk->features(samples, &frames);
+    std::fprintf(stderr, "features: %d frames\n", frames);
+    if (!dump_mel.empty() && !write_f32(dump_mel, feat)) return 1;
+    if (!dump_enc.empty()) {
+      auto enc = pk->encode(feat, frames);
+      if (!enc.ok()) {
+        std::fprintf(stderr, "dynalm transcribe: %s\n", enc.status().message().c_str());
+        return 1;
+      }
+      if (!write_f32(dump_enc, *enc)) return 1;
+    }
+    return 0;
+  }
+  auto* wm = dynamic_cast<audio::WhisperModel*>(model->get());
+  if (wm != nullptr && (!dump_mel.empty() || !dump_enc.empty())) {
     int n_len = 0, n_len_org = 0;
-    const std::vector<float> mel = (*model)->log_mel(samples, &n_len, &n_len_org);
-    std::fprintf(stderr, "mel: %d bins x %d frames (%d cover the audio)\n", (*model)->hparams().n_mels, n_len, n_len_org);
+    const std::vector<float> mel = wm->log_mel(samples, &n_len, &n_len_org);
+    std::fprintf(stderr, "mel: %d bins x %d frames (%d cover the audio)\n", wm->hparams().n_mels, n_len, n_len_org);
     if (!dump_mel.empty() && !write_f32(dump_mel, mel)) return 1;
     if (!dump_enc.empty()) {
-      auto enc = (*model)->encode(mel, n_len, 0);
+      auto enc = wm->encode(mel, n_len, 0);
       if (!enc.ok()) {
         std::fprintf(stderr, "dynalm transcribe: %s\n", enc.status().message().c_str());
         return 1;

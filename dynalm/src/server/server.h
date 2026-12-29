@@ -45,7 +45,7 @@
 namespace dynalm {
 
 namespace audio {
-class WhisperModel;
+class SpeechModel;
 }
 
 struct ServerOptions {
@@ -64,8 +64,8 @@ struct ServerOptions {
   std::vector<std::string> api_keys;    // empty = no authentication (loopback deployments)
   std::function<void()> on_shutdown_request;  // invoked by /admin/shutdown
   // Speech to text for POST /v1/audio/transcriptions and /v1/audio/translations
-  // (dynalm serve --whisper FILE). Not owned; null = those endpoints answer 404.
-  audio::WhisperModel* transcriber = nullptr;
+  // (dynalm serve --stt MODEL). Not owned; null = those endpoints answer 404.
+  audio::SpeechModel* transcriber = nullptr;
   std::string transcriber_id;   // its name in /v1/models
 };
 
