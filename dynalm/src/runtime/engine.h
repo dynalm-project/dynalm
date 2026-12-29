@@ -327,6 +327,14 @@ class Engine {
   // Computes L2-normalized embeddings for each input string (embedding models only).
   Result<EmbeddingResult> embed(std::span<const std::string> inputs);
 
+  struct RerankResult {
+    std::vector<float> scores;  // one per document, in input order
+    int32_t prompt_tokens = 0;
+  };
+  // Relevance of each document to `query` (reranker models only, PoolingType::kRank). The pair is
+  // built as llama.cpp's server does: the model's rerank template, else [BOS] query [EOS] [SEP] doc [EOS].
+  Result<RerankResult> rerank(std::string_view query, std::span<const std::string> documents);
+
   const LoadedModel& model() const { return *model_; }
   std::string backend_name() const { return std::string(compiled_ ? compiled_->name() : backend_->name()); }
   // Interleaved weight copies made at load (DD-078).

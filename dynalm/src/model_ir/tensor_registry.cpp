@@ -8,7 +8,7 @@ namespace dynalm {
 std::string_view tensor_role_name(TensorRole r) {
   static constexpr std::string_view kNames[] = {
       "token_embedding", "output_norm", "output_norm_bias", "output", "rope_freqs", "rope_freqs_long",
-      "dense_2_out", "dense_3_out",
+      "dense_2_out", "dense_3_out", "cls_dense", "cls_dense_bias", "cls_out", "cls_out_bias",
       "token_types", "position_embedding", "token_embd_norm", "token_embd_norm_bias",
       "hc_head_norm", "hc_head_down", "hc_head_up", "per_layer_token_embd",
       "attn_norm", "attn_norm_bias", "attn_q", "attn_k", "attn_v", "attn_qkv",
