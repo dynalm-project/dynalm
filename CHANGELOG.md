@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- EmbeddingGemma-2 (`gemma-embedding2`, CPU, `/v1/embeddings`): a bidirectional Gemma 4 encoder with
+  per-layer KV head counts, per-layer inputs from the embedding's projection, mean pooling and its
+  `output` projection (768 values). llama.cpp's symmetric sliding window (|distance| <= n_swa / 2) is
+  kept. Against llama.cpp b13759's `llama-embedding` (embeddinggemma-2 Q8_0, 5 texts from 9 to
+  about 1300 tokens, 1478 tokens in all): cosine 0.99932 to 0.99992.
 - Image input for Gemma 4 (CPU): the `gemma4v` mmproj encoder (RMS-norm ViT with per-head Q/K
   norms, V norm, 2-D NeoX RoPE, clamped linears, x / y position tables, 3 x 3 average pooling and
   the projection), images as `<|image>` rows `<image|>`, and their per-layer inputs from the padding

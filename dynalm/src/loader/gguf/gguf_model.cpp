@@ -157,7 +157,20 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t hidden, arch_int(f, arch, "embedding_length"));
   ENGINE_ASSIGN_OR_RETURN(int64_t layers, arch_int(f, arch, "block_count"));
   ENGINE_ASSIGN_OR_RETURN(int64_t heads, arch_int(f, arch, "attention.head_count"));
-  ENGINE_ASSIGN_OR_RETURN(int64_t kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
+  // head_count_kv: one value, or one per layer (EmbeddingGemma-2).
+  int64_t kv_heads = heads;
+  std::vector<int64_t> layer_kv;
+  if (const Value* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
+    ENGINE_ASSIGN_OR_RETURN(layer_kv, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
+    if (static_cast<int64_t>(layer_kv.size()) != layers) return Corrupt("head_count_kv: one value per layer expected");
+    kv_heads = 0;
+    for (int64_t x : layer_kv) {
+      if (x <= 0 || heads % x != 0) return Corrupt("head_count_kv: values must divide head_count");
+      kv_heads = std::max(kv_heads, x);
+    }
+  } else {
+    ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
+  }
   // feed_forward_length: one value, or one per layer (Gemma 4 E2B / E4B).
   int64_t ffn = 0;
   std::vector<int64_t> layer_ffn;
@@ -191,6 +204,7 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   c.num_kv_heads = static_cast<int32_t>(kv_heads);
   c.intermediate_size = ffn;
   c.layer_ffn = std::move(layer_ffn);
+  c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
   c.context_length = ctx;
   c.head_dim = static_cast<int32_t>(head_dim);
   c.head_dim_v = static_cast<int32_t>(head_dim_v);
@@ -291,7 +305,7 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   // Gemma 4: sliding-window layers with their own head size, RoPE dims and
   // base; KV shared by the last layers; per-layer token embeddings.
-  if (arch == "gemma4") {
+  if (arch == "gemma4" || arch == "gemma-embedding2") {
     ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> pat, arch_ints_or_empty(f, arch, "attention.sliding_window_pattern"));
     if (static_cast<int64_t>(pat.size()) != c.num_layers) return Corrupt("gemma4: sliding_window_pattern needs one value per layer");
     c.sliding_layers.assign(pat.begin(), pat.end());

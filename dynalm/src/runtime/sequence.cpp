@@ -92,13 +92,13 @@ KvGeometry kv_geometry_for(const ModelConfig& c, DType dtype, int32_t block_size
   return g;
 }
 
-std::vector<int32_t> kv_layer_head_dims(const ModelConfig& c) {
-  std::vector<int32_t> dims;
-  if (c.head_dim_local <= 0) return dims;
+std::vector<KvLayerShape> kv_layer_shapes(const ModelConfig& c) {
+  std::vector<KvLayerShape> shapes;
+  if (c.head_dim_local <= 0 && c.layer_kv_heads.empty()) return shapes;
   for (int l = 0; l < c.num_layers; ++l) {
-    if (!c.delta_net.is_recurrent(l) && c.kv_source(l) == l) dims.push_back(c.layer_head_dim(l));
+    if (!c.delta_net.is_recurrent(l) && c.kv_source(l) == l) shapes.push_back({c.layer_head_dim(l), c.layer_num_kv_heads(l)});
   }
-  return dims;
+  return shapes;
 }
 
 int64_t kv_tokens_for_budget(const ModelConfig& c, DType dtype, int64_t budget_bytes) {

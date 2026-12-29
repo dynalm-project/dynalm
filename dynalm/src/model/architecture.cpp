@@ -39,7 +39,9 @@ Status validate_standard_decoder(const ModelConfig& c, const TensorRegistry& w) 
 
   if (c.per_layer_input_dim > 0) {
     const int64_t pd = c.per_layer_input_dim, all = pd * c.num_layers;
-    ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerTokenEmbd, -1, {c.vocab_size, all}));
+    if (!c.per_layer_input_no_table) {
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerTokenEmbd, -1, {c.vocab_size, all}));
+    }
     ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerModelProj, -1, {all, d}));
     ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerProjNorm, -1, {pd}));
   }
@@ -47,8 +49,8 @@ Status validate_standard_decoder(const ModelConfig& c, const TensorRegistry& w) 
     // Per-layer sizes (Gemma 4: sliding-window head size, per-layer FFN).
     const int64_t hd = c.layer_head_dim(l), hdv = c.head_dim_local > 0 ? hd : c.head_dim_v;
     const int64_t q_dim = static_cast<int64_t>(c.num_heads) * hd;
-    const int64_t k_dim = static_cast<int64_t>(c.num_kv_heads) * hd;
-    const int64_t v_dim = static_cast<int64_t>(c.num_kv_heads) * hdv;
+    const int64_t k_dim = static_cast<int64_t>(c.layer_num_kv_heads(l)) * hd;
+    const int64_t v_dim = static_cast<int64_t>(c.layer_num_kv_heads(l)) * hdv;
     const int64_t o_dim = static_cast<int64_t>(c.num_heads) * hdv;
     const int64_t ff = c.layer_intermediate(l);
     // Layers that read another layer's KV (KV sharing) need no K / V of their
