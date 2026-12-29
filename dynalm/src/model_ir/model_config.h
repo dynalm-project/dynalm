@@ -32,6 +32,7 @@ enum class PoolingType : uint8_t {
   kMean = 1,  // average across tokens
   kCls = 2,   // first token
   kLast = 3,  // last token
+  kRank = 4,  // reranker: the classification head on the first token (last when causal)
 };
 
 struct MoeConfig {
@@ -222,8 +223,17 @@ struct ModelConfig {
   bool causal_attention = true;
   PoolingType pooling = PoolingType::kNone;
   int64_t embedding_out_dim = 0;  // 0 = hidden_size; set when dense projection heads change dim
+  // Rerankers (PoolingType::kRank, llama.cpp's LLAMA_POOLING_TYPE_RANK): the classifier gives
+  // `cls_out_count` scores (`<arch>.classifier.output_labels`); the first is the relevance score.
+  // Qwen3 rerankers give [yes, no] and take a softmax over them.
+  int32_t cls_out_count = 1;
+  bool cls_softmax = false;
   bool is_embedding() const { return pooling != PoolingType::kNone; }
-  int64_t embedding_dim() const { return embedding_out_dim > 0 ? embedding_out_dim : hidden_size; }
+  bool is_rerank() const { return pooling == PoolingType::kRank; }
+  int64_t embedding_dim() const {
+    if (is_rerank()) return cls_out_count;
+    return embedding_out_dim > 0 ? embedding_out_dim : hidden_size;
+  }
   // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
   // output is multiplied by sigmoid(gate) before the output projection.
   bool attn_output_gate = false;
@@ -248,6 +258,50 @@ struct ModelConfig {
   PleConfig ple;
   QsaConfig qsa;
   NemoChonkConfig nemochonk;
+  // Gemma 4. head_dim_local: the per-head Q/K/V size of the sliding-window
+  // layers (0 = head_dim). layer_ffn: the FFN width of each layer (empty =
+  // intermediate_size, which is then their maximum). Layers from
+  // kv_shared_from on keep no KV of their own and read that of the last
+  // earlier layer of the same kind (sliding or global; 0 = none). v_norm: V
+  // is RMS-normalized without a weight. rope_freqs_global_only: the
+  // rope_freqs factors (proportional RoPE) apply to the global layers only.
+  // per_layer_input_dim: per-layer token embeddings of that width (0 = none).
+  int32_t head_dim_local = 0;
+  std::vector<int64_t> layer_ffn;
+  int32_t kv_shared_from = 0;
+  bool v_norm = false;
+  bool rope_freqs_global_only = false;
+  int32_t per_layer_input_dim = 0;
+  // Per-layer KV head counts (EmbeddingGemma-2: head_count_kv per layer);
+  // empty = num_kv_heads, which is then their maximum.
+  std::vector<int32_t> layer_kv_heads;
+  int32_t layer_num_kv_heads(int layer) const {
+    return layer_kv_heads.empty() ? num_kv_heads : layer_kv_heads[static_cast<size_t>(layer)];
+  }
+  // Per-layer inputs from the embedding's projection only (EmbeddingGemma-2:
+  // no per_layer_token_embd table; RMS norm of proj(x) / sqrt(hidden)).
+  bool per_layer_input_no_table = false;
+  int32_t layer_head_dim(int layer) const {
+    return head_dim_local > 0 && layer_uses_sliding_window(layer) ? head_dim_local : head_dim;
+  }
+  int64_t layer_intermediate(int layer) const {
+    return layer_ffn.empty() ? intermediate_size : layer_ffn[static_cast<size_t>(layer)];
+  }
+  // The layer whose KV layer `layer` reads: itself, or (KV sharing) the last
+  // layer before kv_shared_from with the same attention kind.
+  int32_t kv_source(int layer) const {
+    if (kv_shared_from <= 0 || layer < kv_shared_from) return layer;
+    for (int s = kv_shared_from - 1; s >= 0; --s) {
+      if (layer_uses_sliding_window(s) == layer_uses_sliding_window(layer)) return s;
+    }
+    return layer;
+  }
+  // Qwen3-VL deepstack: an image row is (1 + deepstack_layers) * hidden_size
+  // values; slice i + 1 is added to the residual after layer i (i <
+  // deepstack_layers). Text rows have zeros there. 0 = none.
+  int32_t deepstack_layers = 0;
+  // Width of one input embedding row (image rows from a vision encoder).
+  int64_t input_embedding_width() const { return (1 + static_cast<int64_t>(deepstack_layers)) * hidden_size; }
   // Multi-token prediction layers stored after the trunk (nextn_predict_layers):
   // blk.<num_layers ...> in the file, not run.
   int32_t nextn_layers = 0;

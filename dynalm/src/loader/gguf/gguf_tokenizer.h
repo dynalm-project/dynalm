@@ -22,5 +22,7 @@ Status check_tokenizer_kind(std::string_view model, std::string_view pre);
 
 // Empty string when the file carries no template.
 std::string read_chat_template(const GgufFile& file);
+// `tokenizer.chat_template.rerank`: a reranker's prompt with {query} and {document}, or empty.
+std::string read_rerank_template(const GgufFile& file);
 
 }  // namespace dynalm::gguf

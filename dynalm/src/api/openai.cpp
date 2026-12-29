@@ -1,6 +1,7 @@
 #include "api/openai.h"
 #include "sampling/json_constraint.h"
 
+#include <algorithm>
 #include <cmath>
 #include "common/core.h"
 
@@ -130,8 +131,74 @@ Status read_common(const json::Value& body, int32_t default_max_tokens, float de
   return read_sampling(body, default_temperature, r.params.sampling);
 }
 
-// Message content: a string, or an array of {"type": "text", "text": ...} parts.
-Status read_content(const json::Value& c, std::string& out) {
+// Standard base64 (RFC 4648, padding optional; whitespace ignored).
+Result<std::string> base64_decode(std::string_view in) {
+  std::string out;
+  out.reserve(in.size() / 4 * 3);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (const char ch : in) {
+    int v;
+    if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+    else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+    else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+    else if (ch == '+' || ch == '-') v = 62;
+    else if (ch == '/' || ch == '_') v = 63;
+    else if (ch == '=') break;
+    else if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+    else return bad("invalid base64 in an image data URL");
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<char>((acc >> bits) & 0xff));
+    }
+  }
+  return out;
+}
+
+// An image_url part: a data URL ("data:image/png;base64,..."). Remote
+// (http) and local (file) URLs are refused: the server never fetches or
+// opens what a request names.
+Status read_image_url(const json::Value& part, std::vector<std::string>& images) {
+  const json::Value* iu = part.find("image_url");
+  const json::Value* url = iu && iu->is_object() ? iu->find("url") : iu;
+  if (!url || !url->is_string()) return bad("an image_url part needs 'image_url': {'url': ...}");
+  const std::string& u = url->as_string();
+  if (!u.starts_with("data:")) {
+    return bad("image_url: only data URLs (data:image/...;base64,...) are supported; the server does not fetch URLs");
+  }
+  const size_t comma = u.find(',');
+  if (comma == std::string::npos || !std::string_view(u).substr(0, comma).ends_with(";base64")) {
+    return bad("image_url: the data URL must be base64-encoded");
+  }
+  if (!u.starts_with("data:image/")) return bad("image_url: the data URL is not an image");
+  ENGINE_ASSIGN_OR_RETURN(std::string bytes, base64_decode(std::string_view(u).substr(comma + 1)));
+  if (bytes.empty()) return bad("image_url: empty image");
+  images.push_back(std::move(bytes));
+  return Status::Ok();
+}
+
+// An input_audio part (OpenAI's form): {"input_audio": {"data": base64, "format": "wav"}}.
+Status read_input_audio(const json::Value& part, std::vector<std::string>& audio) {
+  const json::Value* ia = part.find("input_audio");
+  const json::Value* data = ia && ia->is_object() ? ia->find("data") : nullptr;
+  if (!data || !data->is_string()) return bad("an input_audio part needs 'input_audio': {'data': base64, 'format': 'wav'}");
+  if (const json::Value* fmt = ia->find("format"); fmt && fmt->is_string() && fmt->as_string() != "wav") {
+    return bad("input_audio: only the wav format is supported (convert with: ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav)");
+  }
+  ENGINE_ASSIGN_OR_RETURN(std::string bytes, base64_decode(data->as_string()));
+  if (bytes.empty()) return bad("input_audio: empty audio");
+  audio.push_back(std::move(bytes));
+  return Status::Ok();
+}
+
+// Message content: a string, or an array of {"type": "text", "text": ...},
+// {"type": "image_url", ...} and {"type": "input_audio", ...} parts. Each
+// image becomes a kMediaMarker and each audio clip a kAudioMarker in the
+// text, in order.
+Status read_content(const json::Value& c, std::string& out, std::vector<std::string>* images = nullptr,
+                    std::vector<std::string>* audio = nullptr) {
   if (c.is_string()) {
     out = c.as_string();
     return Status::Ok();
@@ -140,9 +207,20 @@ Status read_content(const json::Value& c, std::string& out) {
   if (!c.is_array()) return bad("message 'content' must be a string or an array of parts");
   for (const json::Value& part : c.as_array()) {
     const json::Value* type = part.find("type");
+    if (type && type->is_string() && type->as_string() == "image_url" && images != nullptr) {
+      ENGINE_RETURN_IF_ERROR(read_image_url(part, *images));
+      out += kMediaMarker;
+      continue;
+    }
+    if (type && type->is_string() && type->as_string() == "input_audio" && audio != nullptr) {
+      ENGINE_RETURN_IF_ERROR(read_input_audio(part, *audio));
+      out += kAudioMarker;
+      continue;
+    }
     const json::Value* text = part.find("text");
     if (!type || !type->is_string() || type->as_string() != "text" || !text || !text->is_string()) {
-      return bad("only text content parts are supported");
+      return bad(images != nullptr ? "only text, image_url and input_audio content parts are supported"
+                                   : "only text content parts are supported");
     }
     out += text->as_string();
   }
@@ -192,7 +270,7 @@ Result<CompletionRequest> parse_chat_request(const json::Value& body, int32_t de
     }
     const json::Value* content = m.find("content");
     if (!content) return bad("each message needs 'content'");
-    ENGINE_RETURN_IF_ERROR(read_content(*content, cm.content));
+    ENGINE_RETURN_IF_ERROR(read_content(*content, cm.content, &cm.images, &cm.audio));
     r.messages.push_back(std::move(cm));
   }
   // llama.cpp's reasoning_format: "none" keeps the think block in the content.
@@ -371,6 +449,83 @@ std::string embedding_json(const std::string& model, const std::vector<std::vect
   o["data"] = std::move(data);
   o["model"] = model;
   o["usage"] = std::move(usage);
+  return json::dump(o);
+}
+
+Result<RerankRequest> parse_rerank_request(const json::Value& body) {
+  if (!body.is_object()) return bad("request body must be a JSON object");
+  RerankRequest r;
+  if (const json::Value* m = body.find("model"); m && !m->is_null()) {
+    if (!m->is_string()) return bad("'model' must be a string");
+    r.model = m->as_string();
+  }
+  // A query or document is a string, or {"text": string} (llama.cpp also takes images there).
+  auto text_of = [](const json::Value& v, std::string& out) -> bool {
+    if (v.is_string()) {
+      out = v.as_string();
+      return true;
+    }
+    if (v.is_object()) {
+      const json::Value* t = v.find("text");
+      if (t && t->is_string() && v.as_object().size() == 1) {
+        out = t->as_string();
+        return true;
+      }
+    }
+    return false;
+  };
+  const json::Value* q = body.find("query");
+  if (!q) return bad("missing required field 'query'");
+  if (!text_of(*q, r.query)) return bad("'query' must be a string or {\"text\": string}");
+  r.tei = body.find("texts") != nullptr;
+  const json::Value* docs = body.find("documents");
+  if (!docs) docs = body.find("texts");
+  if (!docs || !docs->is_array() || docs->as_array().empty()) {
+    return bad("'documents' must be a non-empty array of strings");
+  }
+  for (const json::Value& d : docs->as_array()) {
+    std::string s;
+    if (!text_of(d, s)) return bad("'documents' entries must be strings or {\"text\": string}");
+    r.documents.push_back(std::move(s));
+  }
+  if (const json::Value* n = body.find("top_n"); n && !n->is_null()) {
+    if (!n->is_number() || n->as_number() != std::floor(n->as_number()) || n->as_number() < 0 ||
+        n->as_number() > 1e7) {
+      return bad("'top_n' must be an integer >= 0");
+    }
+    r.top_n = static_cast<int32_t>(n->as_number());
+  }
+  if (const json::Value* rt = body.find("return_text"); rt && !rt->is_null()) {
+    if (!rt->is_bool()) return bad("'return_text' must be a boolean");
+    r.return_text = r.tei && rt->as_bool();
+  }
+  return r;
+}
+
+std::string rerank_json(const RerankRequest& req, const std::string& model, const std::vector<float>& scores,
+                        int32_t prompt_tokens) {
+  std::vector<size_t> order(scores.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+  if (req.top_n >= 0 && static_cast<size_t>(req.top_n) < order.size()) order.resize(static_cast<size_t>(req.top_n));
+  json::Array results;
+  results.reserve(order.size());
+  for (size_t i : order) {
+    json::Object item;
+    item["index"] = static_cast<int64_t>(i);
+    item[req.tei ? "score" : "relevance_score"] = static_cast<double>(scores[i]);
+    if (req.return_text) item["text"] = req.documents[i];
+    results.emplace_back(std::move(item));
+  }
+  if (req.tei) return json::dump(json::Value(std::move(results)));
+  json::Object usage;
+  usage["prompt_tokens"] = static_cast<int64_t>(prompt_tokens);
+  usage["total_tokens"] = static_cast<int64_t>(prompt_tokens);
+  json::Object o;
+  o["model"] = model;
+  o["object"] = "list";
+  o["usage"] = std::move(usage);
+  o["results"] = std::move(results);
   return json::dump(o);
 }
 

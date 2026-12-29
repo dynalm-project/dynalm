@@ -38,6 +38,8 @@
 #include "runtime/device_select.h"
 #include "runtime/speculative.h"
 #include "scheduler/scheduler.h"
+#include "audio/gemma4_audio.h"
+#include "vision/vision_model.h"
 #include "common/core.h"
 
 namespace dynalm {
@@ -86,6 +88,9 @@ struct EngineOptions {
   // qwen4exp: the PLE (engram) table file (--engram); empty = the model's own,
   // or the one engram file beside it.
   std::string engram_path;
+  // Image input: the model's vision encoder (an mmproj GGUF, --mmproj); empty = none.
+  std::string mmproj_path;
+  int vision_threads = 0;  // 0 = every core
   DType kv_dtype = DType::kF16;
   // Max tokens per forward pass; 0 = the device default: max(256, both step
   // budgets + 1, the solo-prefill chunk) (256 on the CPU with default budgets).
@@ -319,6 +324,32 @@ class Engine {
   // Applies the model's chat template.
   Result<std::shared_ptr<RequestStream>> generate_chat(std::span<const ChatMessage> messages,
                                                        const GenerateParams& params);
+  // Whether the engine takes images (EngineOptions::mmproj_path).
+  bool has_vision() const { return vision_ != nullptr; }
+  // Prompt tokens with each media marker (kMediaMarker) replaced by an image
+  // (encoded by the vision model) and the rows those tokens take; the first
+  // text piece starts with BOS as generate_text adds it.
+  Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> tokenize_with_images(
+      std::string_view prompt, std::span<const std::string> images);
+  // Prompt tokens the images take (<|vision_start|>, their rows, <|vision_end|>).
+  Result<int32_t> image_tokens(std::span<const std::string> images) const;
+  // Text and image prompt: generate_text, with images in place of the markers.
+  Result<std::shared_ptr<RequestStream>> generate_text_with_images(std::string_view prompt,
+                                                                   std::span<const std::string> images,
+                                                                   const GenerateParams& params);
+  // Whether the engine takes audio (an mmproj with an audio encoder: Gemma 4 E2B / E4B).
+  bool has_audio() const { return audio_ != nullptr; }
+  // As tokenize_with_images, with kAudioMarker markers replaced by audio clips
+  // (WAV files; <|audio> rows <audio|>) too. Either list may be empty.
+  Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> tokenize_with_media(
+      std::string_view prompt, std::span<const std::string> images, std::span<const std::string> audio);
+  // Prompt tokens the audio clips take (begin and end markers included).
+  Result<int32_t> audio_tokens(std::span<const std::string> audio) const;
+  // Text, image and audio prompt.
+  Result<std::shared_ptr<RequestStream>> generate_text_with_media(std::string_view prompt,
+                                                                  std::span<const std::string> images,
+                                                                  std::span<const std::string> audio,
+                                                                  const GenerateParams& params);
 
   struct EmbeddingResult {
     std::vector<std::vector<float>> embeddings;
@@ -326,6 +357,14 @@ class Engine {
   };
   // Computes L2-normalized embeddings for each input string (embedding models only).
   Result<EmbeddingResult> embed(std::span<const std::string> inputs);
+
+  struct RerankResult {
+    std::vector<float> scores;  // one per document, in input order
+    int32_t prompt_tokens = 0;
+  };
+  // Relevance of each document to `query` (reranker models only, PoolingType::kRank). The pair is
+  // built as llama.cpp's server does: the model's rerank template, else [BOS] query [EOS] [SEP] doc [EOS].
+  Result<RerankResult> rerank(std::string_view query, std::span<const std::string> documents);
 
   const LoadedModel& model() const { return *model_; }
   std::string backend_name() const { return std::string(compiled_ ? compiled_->name() : backend_->name()); }
@@ -368,7 +407,8 @@ class Engine {
   // One device, no selection (create() picks the devices and calls this).
   static Result<std::unique_ptr<Engine>> create_on(EngineOptions opts);
   Engine() = default;
-  Result<std::shared_ptr<RequestStream>> submit(std::vector<TokenId> tokens, const GenerateParams& params);
+  Result<std::shared_ptr<RequestStream>> submit(std::vector<TokenId> tokens, const GenerateParams& params,
+                                                std::shared_ptr<const MediaInput> media = nullptr);
   void loop();
 
   // Control block shared with streams so cancel() is safe after shutdown.
@@ -391,6 +431,8 @@ class Engine {
   std::unique_ptr<BatchDrafter> drafter_;
   std::unique_ptr<Eagle3Drafter> eagle_;  // EngineOptions::eagle_path
   std::unique_ptr<Scheduler> scheduler_;
+  std::unique_ptr<vision::VisionModel> vision_;  // EngineOptions::mmproj_path
+  std::unique_ptr<audio::Gemma4AudioEncoder> audio_;  // the mmproj's audio encoder, when it has one
   // The vocabulary's bytes for structured output, built on first use.
   std::mutex vocab_bytes_mu_;
   std::shared_ptr<const VocabBytes> vocab_bytes_;

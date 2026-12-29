@@ -187,10 +187,23 @@ dynalm models --available                                                       
 ```
 
 **Supported:**
-- **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–3, Phi-3 / 3.5 / 4-mini,
+- **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–4 (Gemma 4 dense, CPU), Phi-3 / 3.5 / 4-mini,
   Mistral, Mixtral, IBM Granite, DeepSeek-V2 / V3 and the R1 distills, Qwen3-Next (CPU),
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental), NemoChonk 95B-A7B (`nemochonk`, CPU, experimental).
-- **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, nomic-embed-text and EmbeddingGemma.
+- **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, all-MiniLM, bge-m3, nomic-embed-text,
+  EmbeddingGemma, EmbeddingGemma-2 and Qwen3-Embedding. Names: `all-minilm`, `bge-m3`,
+  `qwen3-embedding`.
+- **Rerankers** (`/v1/rerank`, llama.cpp-compatible, CPU): Qwen3-Reranker (`qwen3-reranker:0.6b`,
+  `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
+  ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
+- **Image input** (CPU): Qwen3-VL, Qwen4-35B-A3B and Gemma 4 with their mmproj files (`--mmproj`,
+  `--image`, `image_url` data URLs).
+- **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
+  large-v3-turbo, from whisper.cpp's `ggml-*.bin` files; NVIDIA Parakeet TDT (`parakeet-tdt-0.6b-v3`)
+  and Cohere Transcribe 2.0 from their Hugging Face folders.
+- **Text to speech** (`dynalm speak`, `/v1/audio/speech`, CPU): Kokoro-82M from its PyTorch
+  checkpoint and voice files, with English text through a port of misaki's lexicon rules.
+- **Audio input** (CPU): Gemma 4 E2B / E4B with their mmproj (`--audio`, `input_audio` parts).
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.
 - **Quantizations:** Q2_K to Q8_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS,
   MXFP4, F16, BF16 and F32.

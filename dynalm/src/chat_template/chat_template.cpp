@@ -111,6 +111,7 @@ std::string_view chat_format_name(ChatFormat f) {
     case ChatFormat::kGraniteCode: return "granite-code";
     case ChatFormat::kQwen4: return "qwen4";
     case ChatFormat::kMistralV15: return "mistral-v15";
+    case ChatFormat::kGemma4: return "gemma4";
   }
   return "?";
 }
@@ -118,7 +119,7 @@ std::string_view chat_format_name(ChatFormat f) {
 Result<ChatFormat> parse_chat_format(std::string_view name) {
   for (ChatFormat f : {ChatFormat::kChatMl, ChatFormat::kLlama3, ChatFormat::kLlama2, ChatFormat::kMistral,
                        ChatFormat::kGemma, ChatFormat::kPhi3, ChatFormat::kPhi4, ChatFormat::kDeepSeek2, ChatFormat::kGranite, ChatFormat::kDeepSeekCoder,
-                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode, ChatFormat::kQwen4,
+                       ChatFormat::kDeepSeekChat, ChatFormat::kGraniteCode, ChatFormat::kQwen4, ChatFormat::kGemma4,
                        ChatFormat::kMistralV15}) {
     if (chat_format_name(f) == name) return f;
   }
@@ -133,6 +134,7 @@ Result<ChatTemplate> ChatTemplate::from_jinja(std::string_view j) {
   if (contains(j, "<|start_header_id|>")) return ChatTemplate(ChatFormat::kLlama3);
   if (contains(j, "<|start_of_role|>")) return granite_template(j);
   if (contains(j, "<start_of_turn>")) return ChatTemplate(ChatFormat::kGemma);
+  if (contains(j, "<|turn>") && contains(j, "<turn|>")) return ChatTemplate(ChatFormat::kGemma4);
   if (contains(j, "<|user|>") && contains(j, "<|end|>")) return ChatTemplate(ChatFormat::kPhi3);
   // Phi-4-mini builds the tag from the role: '<|' + message['role'] + '|>'.
   if (contains(j, "'<|' + message['role'] + '|>'") && contains(j, "<|end|>") && contains(j, "<|assistant|>")) {
@@ -240,6 +242,22 @@ Result<std::string> ChatTemplate::apply(std::span<const ChatMessage> msgs, bool 
         out += m.content + "<end_of_turn>\n";
       }
       if (gen) out += "<start_of_turn>model\n";
+      break;
+    }
+
+    case ChatFormat::kGemma4: {
+      // The template's no-tools, no-thinking path: a system turn when the
+      // first message is one; content trimmed (as its Jinja `| trim`).
+      auto trim = [](const std::string& s) {
+        const size_t b = s.find_first_not_of(" \t\n\r"), e = s.find_last_not_of(" \t\n\r");
+        return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
+      };
+      for (size_t i = 0; i < msgs.size(); ++i) {
+        const ChatMessage& m = msgs[i];
+        const std::string role = m.role == "assistant" ? "model" : m.role;
+        out += "<|turn>" + role + "\n" + trim(m.content) + "<turn|>\n";
+      }
+      if (gen) out += "<|turn>model\n";
       break;
     }
 

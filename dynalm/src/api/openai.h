@@ -11,7 +11,7 @@
 // repetition_penalty, repeat_last_n and ignore_eos (DD-043). The default
 // temperature is the server's (1.0, as in the OpenAI API). Unsupported
 // features (tools, n > 1, logprobs,
-// non-text content parts) are rejected with a clear error instead of being
+// content parts other than text and data-URL image_url) are rejected with a clear error instead of being
 // silently ignored.
 
 #include <string>
@@ -79,5 +79,22 @@ struct EmbeddingRequest {
 Result<EmbeddingRequest> parse_embedding_request(const json::Value& body);
 std::string embedding_json(const std::string& model, const std::vector<std::vector<float>>& embeddings,
                            int32_t prompt_tokens);
+
+// POST /v1/rerank, as llama.cpp's server: the Jina / Cohere form {"query", "documents", "top_n"}, or
+// the TEI form {"query", "texts", "return_text"} (detected by "texts").
+struct RerankRequest {
+  std::string query;
+  std::vector<std::string> documents;
+  std::string model;
+  int32_t top_n = -1;  // -1 = all documents
+  bool tei = false;
+  bool return_text = false;
+};
+
+Result<RerankRequest> parse_rerank_request(const json::Value& body);
+// Results sorted by score, highest first, cut to top_n. Jina form: {"model", "object": "list",
+// "usage", "results": [{"index", "relevance_score"}]}; TEI form: [{"index", "score"[, "text"]}].
+std::string rerank_json(const RerankRequest& req, const std::string& model, const std::vector<float>& scores,
+                        int32_t prompt_tokens);
 
 }  // namespace dynalm::api

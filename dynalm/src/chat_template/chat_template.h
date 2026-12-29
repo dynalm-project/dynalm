@@ -21,9 +21,18 @@
 
 namespace dynalm {
 
+// Where an image goes in message content (llama.cpp's default media marker).
+inline constexpr std::string_view kMediaMarker = "<__media__>";
+// Where an audio clip goes in message content.
+inline constexpr std::string_view kAudioMarker = "<__audio__>";
+
 struct ChatMessage {
   std::string role;  // "system" | "user" | "assistant"
   std::string content;
+  // Encoded images (PNG, JPEG, ...), one per kMediaMarker in `content`, in order.
+  std::vector<std::string> images;
+  // WAV files, one per kAudioMarker in `content`, in order.
+  std::vector<std::string> audio;
 };
 
 enum class ChatFormat {
@@ -42,6 +51,7 @@ enum class ChatFormat {
   kQwen4,          // ChatML after a "Reasoning effort is set to high." system turn; <think> blocks (Qwen4)
   kMistralV15,     // [SYSTEM_PROMPT]...[/SYSTEM_PROMPT][MODEL_SETTINGS]...[INST]...[/INST]...</s>;
                    // [THINK] blocks (mistral_common tokenizer v15: NemoChonk)
+  kGemma4,         // <|turn>role\n...<turn|>\n, assistant as "model", trimmed content (Gemma 4, no thinking)
 };
 
 std::string_view chat_format_name(ChatFormat f);

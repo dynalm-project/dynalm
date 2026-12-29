@@ -76,6 +76,9 @@ Status read_qwen4exp(const GgufFile& f, const std::string& arch, ModelConfig& c)
       const bool text = (s % 3 == 0 && s < 3 * sec[0]) || (s % 3 == 1 && s < 3 * sec[1]) || (s % 3 == 2 && s < 3 * sec[2]);
       if (!text) return Unsupported("qwen4exp: rope.dimension_sections with a fourth (vision) section");
     }
+    // Image rows (vision input) take distinct (t, h, w) positions: interleaved M-RoPE.
+    for (size_t i = 0; total > 0 && i < 4; ++i) c.rope.mrope_sections[i] = static_cast<int32_t>(sec[i]);
+    c.rope.mrope_interleaved = total > 0;
   }
 
   ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> ple_layers, arch_ints_or_empty(f, arch, "ple.layers"));
@@ -232,10 +235,34 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t heads, arch_int(f, arch, "attention.head_count"));
   // NemoChonk keeps these per layer (read_nemochonk).
   const bool nemochonk = arch == "nemochonk";
-  int64_t kv_heads = 1, ffn = 0;
+  // head_count_kv: one value, or one per layer (EmbeddingGemma-2).
+  // feed_forward_length: one value, or one per layer (Gemma 4 E2B / E4B).
+  int64_t kv_heads = nemochonk ? 1 : heads;
+  int64_t ffn = 0;
+  std::vector<int64_t> layer_kv;
+  std::vector<int64_t> layer_ffn;
   if (!nemochonk) {
-    ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
-    ENGINE_ASSIGN_OR_RETURN(ffn, arch_int_or(f, arch, "feed_forward_length", 0));
+    if (const Value* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
+      ENGINE_ASSIGN_OR_RETURN(layer_kv, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
+      if (static_cast<int64_t>(layer_kv.size()) != layers) return Corrupt("head_count_kv: one value per layer expected");
+      kv_heads = 0;
+      for (int64_t x : layer_kv) {
+        if (x <= 0 || heads % x != 0) return Corrupt("head_count_kv: values must divide head_count");
+        kv_heads = std::max(kv_heads, x);
+      }
+    } else {
+      ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
+    }
+    if (const Value* v = f.find(arch + ".feed_forward_length"); v != nullptr && v->type == ValueType::kArray) {
+      ENGINE_ASSIGN_OR_RETURN(layer_ffn, arch_ints_or_empty(f, arch, "feed_forward_length"));
+      if (static_cast<int64_t>(layer_ffn.size()) != layers) return Corrupt("feed_forward_length: one value per layer expected");
+      for (int64_t x : layer_ffn) {
+        if (x <= 0) return Corrupt("feed_forward_length: values must be > 0");
+        ffn = std::max(ffn, x);
+      }
+    } else {
+      ENGINE_ASSIGN_OR_RETURN(ffn, arch_int_or(f, arch, "feed_forward_length", 0));
+    }
   }
   ENGINE_ASSIGN_OR_RETURN(int64_t ctx, arch_int_or(f, arch, "context_length", 2048));
   if (heads <= 0) return Corrupt("attention.head_count must be > 0");
@@ -256,6 +283,8 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   c.num_heads = static_cast<int32_t>(heads);
   c.num_kv_heads = static_cast<int32_t>(kv_heads);
   c.intermediate_size = ffn;
+  c.layer_ffn = std::move(layer_ffn);
+  c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
   c.context_length = ctx;
   c.head_dim = static_cast<int32_t>(head_dim);
   c.head_dim_v = static_cast<int32_t>(head_dim_v);
@@ -358,6 +387,53 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   if (qwen4exp) ENGINE_RETURN_IF_ERROR(read_qwen4exp(f, arch, c));
   if (nemochonk) ENGINE_RETURN_IF_ERROR(read_nemochonk(f, arch, c));
 
+  // Gemma 4: sliding-window layers with their own head size, RoPE dims and
+  // base; KV shared by the last layers; per-layer token embeddings.
+  if (arch == "gemma4" || arch == "gemma-embedding2") {
+    ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> pat, arch_ints_or_empty(f, arch, "attention.sliding_window_pattern"));
+    if (static_cast<int64_t>(pat.size()) != c.num_layers) return Corrupt("gemma4: sliding_window_pattern needs one value per layer");
+    c.sliding_layers.assign(pat.begin(), pat.end());
+    ENGINE_ASSIGN_OR_RETURN(int64_t hd_swa, arch_int_or(f, arch, "attention.key_length_swa", c.head_dim));
+    ENGINE_ASSIGN_OR_RETURN(int64_t hdv_swa, arch_int_or(f, arch, "attention.value_length_swa", hd_swa));
+    if (hd_swa <= 0 || hd_swa > 4096 || hdv_swa != hd_swa || c.head_dim != c.head_dim_v) {
+      return Unsupported("gemma4: K and V head sizes must match");
+    }
+    c.head_dim_local = static_cast<int32_t>(hd_swa);
+    ENGINE_ASSIGN_OR_RETURN(int64_t rot_swa, arch_int_or(f, arch, "rope.dimension_count_swa", hd_swa));
+    ENGINE_ASSIGN_OR_RETURN(double base_swa, arch_float_or(f, arch, "rope.freq_base_swa", 10000.0));
+    c.has_rope_local = true;
+    c.rope_local = c.rope;
+    c.rope_local.dim = static_cast<int32_t>(std::min(rot_swa, hd_swa));
+    c.rope_local.freq_base = static_cast<float>(base_swa);
+    ENGINE_ASSIGN_OR_RETURN(int64_t shared, arch_int_or(f, arch, "attention.shared_kv_layers", 0));
+    if (shared < 0 || shared > c.num_layers - 2) return Corrupt("gemma4: invalid shared_kv_layers");
+    c.kv_shared_from = shared > 0 ? static_cast<int32_t>(c.num_layers - shared) : 0;
+    ENGINE_ASSIGN_OR_RETURN(int64_t ple, arch_int_or(f, arch, "embedding_length_per_layer_input", 0));
+    if (ple < 0 || ple > 65536) return Corrupt("gemma4: invalid embedding_length_per_layer_input");
+    c.per_layer_input_dim = static_cast<int32_t>(ple);
+    if (auto ne = arch_int_or(f, arch, "expert_count", 0); ne.ok() && *ne > 0) {
+      return Unsupported("gemma4 mixture-of-experts models (26B-A4B) are not supported yet");
+    }
+  }
+
+  // Qwen3-VL: interleaved M-RoPE over (t, h, w, e) sections, and image rows
+  // that carry the deepstack features of n_deepstack_layers vision layers.
+  if (arch == "qwen3vl" || arch == "qwen3vlmoe") {
+    ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> sec, arch_ints_or_empty(f, arch, "rope.dimension_sections"));
+    if (sec.empty() || sec.size() > 4) return Corrupt(arch + ": rope.dimension_sections needs 1 to 4 values");
+    int64_t total = 0;
+    for (size_t i = 0; i < sec.size(); ++i) {
+      if (sec[i] < 0 || sec[i] > c.rope.dim) return Corrupt(arch + ": invalid rope.dimension_sections");
+      c.rope.mrope_sections[i] = static_cast<int32_t>(sec[i]);
+      total += sec[i];
+    }
+    if (total <= 0) return Corrupt(arch + ": rope.dimension_sections are all zero");
+    c.rope.mrope_interleaved = true;
+    ENGINE_ASSIGN_OR_RETURN(int64_t ds, arch_int_or(f, arch, "n_deepstack_layers", 0));
+    if (ds < 0 || ds >= c.num_layers) return Corrupt(arch + ": invalid n_deepstack_layers");
+    c.deepstack_layers = static_cast<int32_t>(ds);
+  }
+
   // Gated DeltaNet (Qwen3-Next, qwen4exp): recurrent layers, every
   // full_attention_interval-th layer is full attention (llama.cpp's default
   // interval: 4), or (qwen4exp) the explicit attention.recurrent_layers list.
@@ -420,10 +496,27 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     c.causal_attention = *causal;
   }
   ENGINE_ASSIGN_OR_RETURN(int64_t pool, arch_int_or(f, arch, "pooling_type", 0));
-  if (pool < 0 || pool > 3) {
+  if (pool < 0 || pool > 4) {
     return Unsupported("pooling_type " + std::to_string(pool) + " is not supported");
   }
+  // A cross-encoder converted without pooling_type (e.g. ms-marco-MiniLM) is still a reranker:
+  // llama.cpp runs it with --pooling rank; here its classifier head decides.
+  if (pool == 0 && f.find_tensor("cls.output.weight") != nullptr) pool = 4;
   c.pooling = static_cast<PoolingType>(pool);
+  if (c.is_rerank()) {
+    if (auto labels = f.get_array(arch + ".classifier.output_labels"); labels.ok() && labels->count > 0) {
+      c.cls_out_count = static_cast<int32_t>(labels->count);
+    }
+    if (auto act = f.get_string(arch + ".classifier.activation"); act.ok() && *act != "tanh") {
+      return Unsupported("classifier activation '" + std::string(*act) + "' is not supported");
+    }
+    ENGINE_ASSIGN_OR_RETURN(int64_t cls_pool, arch_int_or(f, arch, "classifier.pooling_type", -1));
+    if (cls_pool != -1 && cls_pool != 2) {
+      return Unsupported("classifier pooling_type " + std::to_string(cls_pool) + " is not supported");
+    }
+    if (f.find_tensor("cls.norm.weight") != nullptr) return Unsupported("classifier head norm (cls.norm) is not supported");
+    c.cls_softmax = arch == "qwen3";
+  }
   return c;
 }
 
@@ -448,6 +541,11 @@ constexpr NameRole kGlobal[] = {
     // EmbeddingGemma dense projection heads (Sentence-Transformers modules).
     {"dense_2.weight", TensorRole::kDense2Out},
     {"dense_3.weight", TensorRole::kDense3Out},
+    // Reranker classification head: optional pooler dense (+ tanh), then the output projection.
+    {"cls.weight", TensorRole::kClsDense},
+    {"cls.bias", TensorRole::kClsDenseBias},
+    {"cls.output.weight", TensorRole::kClsOut},
+    {"cls.output.bias", TensorRole::kClsOutBias},
     // BERT / Nomic-BERT embedding additions and norm.
     {"token_types.weight", TensorRole::kTokenTypes},
     {"position_embd.weight", TensorRole::kPositionEmbedding},
@@ -460,6 +558,9 @@ constexpr NameRole kGlobal[] = {
     {"per_layer_token_embd.weight", TensorRole::kPerLayerTokenEmbd},
     // NemoChonk: the stream weights of the output read.
     {"hc_head_read.weight", TensorRole::kHcHeadRead},
+    // Gemma 4 per-layer inputs.
+    {"per_layer_model_proj.weight", TensorRole::kPerLayerModelProj},
+    {"per_layer_proj_norm.weight", TensorRole::kPerLayerProjNorm},
 };
 
 constexpr NameRole kLayer[] = {
@@ -559,6 +660,11 @@ constexpr NameRole kLayer[] = {
     {"indexer.proj.weight", TensorRole::kIdxProj},
     {"indexer.q_norm.bias", TensorRole::kIdxQNormBias},
     {"indexer.k_norm.bias", TensorRole::kIdxKNormBias},
+    // Gemma 4.
+    {"inp_gate.weight", TensorRole::kPerLayerInpGate},
+    {"proj.weight", TensorRole::kPerLayerProj},
+    {"post_norm.weight", TensorRole::kPerLayerPostNorm},
+    {"layer_output_scale.weight", TensorRole::kLayerOutScale},
 };
 
 }  // namespace

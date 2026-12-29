@@ -80,8 +80,12 @@ class Transformer {
   // model's attention causality (bidirectional for gemma-embedding), applies
   // output norm, pooling, optional dense projection heads, and L2
   // normalization. `out` must have length config().embedding_dim().
+  // `token_types`: BERT segment ids per token (empty: all 0), for cross-encoder rerankers.
   Status forward_embed(std::span<const TokenId> tokens, KvBlockPool& cache,
-                       std::span<const int32_t> block_table, std::span<float> out);
+                       std::span<const int32_t> block_table, std::span<float> out,
+                       std::span<const int32_t> token_types = {});
+  // Rows in the model's token-type (segment) table; 0 when it has none.
+  int64_t token_type_count() const { return token_types_.data() != nullptr ? token_types_.dim(0) : 0; }
 
   // Plans batches for this model on this backend (DD-051).
   const BatchPlanner& planner() const { return *planner_; }
@@ -150,6 +154,7 @@ class Transformer {
   void reset_profile() { profile_ = ForwardProfile{}; }
 
  private:
+  Status load_cls_head(const TensorRegistry& w);  // reranker classifier head (PoolingType::kRank)
   // A hyper-connection mixer: per-stream RMSNorm gammas (host), the low-rank
   // down / up projections and the per-stream inject projection, or one merged
   // down|inject weight. No inject for the output head.
@@ -207,6 +212,12 @@ class Transformer {
     std::vector<float> nc_attn_read, nc_attn_write, nc_attn_mix, nc_ffn_read, nc_ffn_write, nc_ffn_mix, nc_moe_read;
     TensorView pre_exp_norm, latent_down, latent_up, routed_norm;
     TensorView idx_proj, idx_q_norm_b, idx_k_norm_b;
+    // Gemma 4 per-layer input: gate [dim, hidden], projection [hidden, dim],
+    // its norm; the layer's output scale; whether it has a KV of its own
+    // (false: it reads an earlier layer's, kv_index is that layer's).
+    TensorView pl_gate, pl_proj, pl_post_norm;
+    float out_scale = 1.0f;
+    bool kv_owner = true;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -281,8 +292,19 @@ class Transformer {
 
   TensorView tok_embd_, output_norm_, output_norm_b_, lm_head_;
   TensorView dense2_out_, dense3_out_;  // optional EmbeddingGemma dense projection heads
+  // Reranker classification head (PoolingType::kRank), dequantized to f32 rows on the host:
+  // optional pooler [cls_hidden_, hidden] + bias + tanh, then [cls_out_count, cls_hidden_] + bias.
+  std::vector<float> cls_w_, cls_b_, cls_out_w_, cls_out_b_;
+  int64_t cls_hidden_ = 0;
   TensorView token_types_, pos_embd_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
   std::vector<int32_t> token_type_zeros_;
+  // Gemma 4 per-layer inputs: the token table, the embedding's projection and
+  // its norm (times 1/sqrt(2)); scratch [rows, layers * dim] for the inputs
+  // and the projection, [rows, dim] for a layer's gate; a vector of ones (V norm).
+  TensorView pl_tok_, pl_model_proj_, pl_proj_norm_, ones_;
+  Tensor pl_in_, pl_tmp_, pl_gate_;
+  std::vector<TokenId> pl_tokens_;
+  std::span<const int32_t> embed_token_types_;  // set for one forward_embed call
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
   std::vector<Layer> layers_;
@@ -315,6 +337,7 @@ class Transformer {
   // the new block keys [rows, head_dim] and their positions; the keep mask.
   Tensor idx_q_, idx_k_, idx_pool_;
   std::vector<int32_t> idx_pool_pos_;
+  std::vector<const MediaInput*> idx_pool_media_;  // M-RoPE: each new block's sequence media
   std::vector<uint8_t> qsa_keep_;
   int64_t qsa_stride_ = 0;
   int32_t num_qsa_ = 0;
@@ -393,6 +416,10 @@ class Transformer {
   // Per-call batch metadata (reused, capacity max_batch).
   std::vector<TokenId> batch_tokens_;
   std::vector<int32_t> batch_pos_, batch_seq_, batch_seq_len_, logit_rows_;
+  // M-RoPE models: 4 RoPE positions per row, section-major (RopeConfig::mrope_sections).
+  std::vector<int32_t> batch_rope_pos_;
+  // Rows of the batch that take an image row (SeqBatch::media), and its values.
+  std::vector<std::pair<int64_t, const float*>> media_rows_;
   std::vector<KvLayerView> kv_views_;
 
   void mark(ForwardOp op);

@@ -31,6 +31,10 @@ enum class TensorRole : uint8_t {
   kRopeFreqsLong,  // LongRoPE factors for contexts beyond rope.original_context (Phi-3)
   kDense2Out,      // Sentence-Transformers 2_Dense projection (EmbeddingGemma)
   kDense3Out,      // Sentence-Transformers 3_Dense projection (EmbeddingGemma)
+  kClsDense,       // reranker pooler dense [hidden, hidden] (cls.weight), tanh after it
+  kClsDenseBias,
+  kClsOut,         // reranker classifier [labels, hidden] (cls.output.weight)
+  kClsOutBias,
   kTokenTypes,     // token type (segment) embeddings (BERT / Nomic-BERT)
   kPositionEmbedding,  // learned position embeddings (BERT / BGE)
   kTokenEmbdNorm,      // LayerNorm after token (+ type) embedding (BERT / Nomic-BERT)
@@ -39,8 +43,10 @@ enum class TensorRole : uint8_t {
   kHcHeadNorm,         // [hc * hidden]: per-stream RMSNorm gammas, already (1 + w)
   kHcHeadDown,         // [low_rank, hc * hidden]
   kHcHeadUp,           // [hc * hidden, low_rank]
-  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp, unused yet)
+  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp); Gemma 4 per-layer token embeddings
   kHcHeadRead,         // [streams]: NemoChonk's stream weights of the output read
+  kPerLayerModelProj,  // [layers * dim, hidden]: Gemma 4, the embedding's projection to every layer's input
+  kPerLayerProjNorm,   // [dim]: its norm
 
   // Per layer: attention
   kAttnNorm,
@@ -151,6 +157,12 @@ enum class TensorRole : uint8_t {
   kIdxProj,         // [indexer heads, hidden]: per-head score weights
   kIdxQNormBias,    // [hidden]: LayerNorm bias (the indexer's q norm is on the block input)
   kIdxKNormBias,    // [indexer head_dim]
+  // Gemma 4 per-layer token embeddings (ModelConfig::per_layer_input_dim),
+  // per layer: the gate, projection and norm.
+  kPerLayerInpGate,    // [dim, hidden]
+  kPerLayerProj,       // [hidden, dim]
+  kPerLayerPostNorm,   // [hidden]
+  kLayerOutScale,      // [1]: the layer's output is multiplied by it (Gemma 4)
 
   kCount,
 };

@@ -8,9 +8,10 @@ namespace dynalm {
 std::string_view tensor_role_name(TensorRole r) {
   static constexpr std::string_view kNames[] = {
       "token_embedding", "output_norm", "output_norm_bias", "output", "rope_freqs", "rope_freqs_long",
-      "dense_2_out", "dense_3_out",
+      "dense_2_out", "dense_3_out", "cls_dense", "cls_dense_bias", "cls_out", "cls_out_bias",
       "token_types", "position_embedding", "token_embd_norm", "token_embd_norm_bias",
       "hc_head_norm", "hc_head_down", "hc_head_up", "per_layer_token_embd", "hc_head_read",
+      "per_layer_model_proj", "per_layer_proj_norm",
       "attn_norm", "attn_norm_bias", "attn_q", "attn_k", "attn_v", "attn_qkv",
       "attn_q_bias", "attn_k_bias", "attn_v_bias", "attn_qkv_bias", "attn_output",
       "attn_output_bias", "attn_q_norm", "attn_k_norm", "post_attn_norm",
@@ -30,6 +31,8 @@ std::string_view tensor_role_name(TensorRole r) {
       "hc_attn_read", "hc_attn_write", "hc_attn_mix", "hc_ffn_read", "hc_ffn_write", "hc_ffn_mix", "hc_moe_read",
       "ffn_pre_exp_norm", "ffn_latent_down", "ffn_latent_up", "ffn_routed_norm",
       "indexer_proj", "indexer_q_norm_bias", "indexer_k_norm_bias",
+      "per_layer_inp_gate", "per_layer_proj", "per_layer_post_norm",
+      "layer_out_scale",
   };
   static_assert(std::size(kNames) == static_cast<size_t>(TensorRole::kCount));
   return kNames[static_cast<size_t>(r)];
