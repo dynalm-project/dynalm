@@ -567,7 +567,7 @@ inline std::vector<uint8_t> tiny_nomic_bert_gguf(uint32_t seed = 17) {
   const std::string P = "\xE2\x96\x81";
   std::vector<std::string> toks = {"[PAD]", "[UNK]", "[CLS]", "[SEP]",
                                    P + "hello", P + "world", P + "bak", "e", P + "?", P + "!",
-                                   P + "\xC3\xA9" "cole"};  // "▁école"
+                                   P + "\xCF\x89" "cole"};  // "▁ωcole"
   std::vector<int32_t> types = {3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1};
   const auto vocab = static_cast<uint64_t>(toks.size());
   w.kv_str("tokenizer.ggml.model", "bert");
@@ -614,7 +614,10 @@ inline std::vector<uint8_t> tiny_nomic_bert_gguf(uint32_t seed = 17) {
 // of 32, FFN 256, learned position embeddings, no RoPE, separate Q/K/V with
 // biases, plain GELU MLP with biases, post-LayerNorm, CLS pooling, and no
 // explicit bos/eos keys (relies on [CLS] and `seperator_token_id` fallback).
-inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23) {
+// `cross_encoder`: a BERT reranker as ms-marco-MiniLM converts: no pooling_type, a pooler
+// (cls.weight / cls.bias, tanh) and a one-label classifier stored as [hidden], EOS between
+// and after the pair, and token types used for the document.
+inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_encoder = false) {
   GgufWriter w;
   const std::string a = "bert";
   constexpr int32_t kLayers = 2, kHidden = 128, kHeads = 4, kFfn = 256, kCtx = 128;
@@ -627,7 +630,13 @@ inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23) {
   w.kv_u32(a + ".attention.head_count", kHeads);
   w.kv_f32(a + ".attention.layer_norm_epsilon", 1e-12f);
   w.kv_bool(a + ".attention.causal", false);
-  w.kv_u32(a + ".pooling_type", 2);  // CLS pooling
+  if (cross_encoder) {
+    w.kv_strs(a + ".classifier.output_labels", {"LABEL_0"});
+    w.kv_bool("tokenizer.ggml.add_eos_token", true);
+    w.kv_bool("tokenizer.ggml.add_sep_token", false);
+  } else {
+    w.kv_u32(a + ".pooling_type", 2);  // CLS pooling
+  }
 
   const std::string P = "\xE2\x96\x81";
   std::vector<std::string> toks = {"[PAD]", "[UNK]", "[CLS]", "[SEP]",
@@ -677,6 +686,12 @@ inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23) {
     w.tensor(p + "ffn_down.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
     w.tensor(p + "layer_output_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
     w.tensor(p + "layer_output_norm.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
+  }
+  if (cross_encoder) {
+    w.tensor("cls.weight", 0, {kHidden, kHidden}, f32_bytes(rnd(kHidden * kHidden, 0.2f)));
+    w.tensor("cls.bias", 0, {kHidden}, f32_bytes(rnd(kHidden, 0.1f)));
+    w.tensor("cls.output.weight", 0, {kHidden}, f32_bytes(rnd(kHidden, 0.5f)));
+    w.tensor("cls.output.bias", 0, {1}, f32_bytes({0.25f}));
   }
   return w.bytes();
 }

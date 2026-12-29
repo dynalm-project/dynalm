@@ -7,6 +7,7 @@ namespace dynalm::unicode {
 namespace {
 
 #include "tokenizer/unicode_tables.inc"
+#include "tokenizer/unicode_wpm_tables.inc"
 #include "common/core.h"
 
 template <size_t N>
@@ -100,6 +101,20 @@ bool is_symbol(uint32_t cp) {
 }
 
 bool is_mark(uint32_t cp) { return cp >= 0x80 && in_ranges(kMarkRanges, cp); }
+
+bool is_control(uint32_t cp) {
+  if (cp < 0x80) return cp < 0x20 || cp == 0x7F;
+  return in_ranges(kControlRanges, cp);
+}
+
+uint32_t nfd_base(uint32_t cp) {
+  if (cp < 0xC0) return cp;
+  auto it = std::upper_bound(std::begin(kNfdBaseRanges), std::end(kNfdBaseRanges), cp,
+                             [](uint32_t v, const NfdRange& r) { return v < r.first; });
+  if (it == std::begin(kNfdBaseRanges)) return cp;
+  const NfdRange& r = *std::prev(it);
+  return cp <= r.last ? r.base : cp;
+}
 
 bool is_upper_class(uint32_t cp) {
   if (cp < 0x80) return cp >= 'A' && cp <= 'Z';

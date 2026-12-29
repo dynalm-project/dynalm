@@ -2337,6 +2337,63 @@ void test_deepseek_pretokenizers() {
   }
 }
 
+// BERT WordPiece normalizer, as llama.cpp's llm_tokenizer_wpm_session::preprocess: strip
+// accents (a code point's first NFD code point, then marks dropped), skip control
+// characters, and split on punctuation and ASCII symbols only ('€' stays in the word).
+void test_wpm_normalizer() {
+  const std::string P = "\xE2\x96\x81";
+  auto make = [&](bool lowercase) {
+    TokenizerData d;
+    d.model = TokenizerData::Model::kWpm;
+    d.tokens = {"[PAD]", "[UNK]", "[CLS]", "[SEP]", P + "uber", P + "cafe", P + "a\xE2\x82\xAC" "b", P + "!",
+                P + "\xE3\x81\xA6", "\xE3\x81\x99"};
+    d.types = {TokenType::kControl, TokenType::kControl, TokenType::kControl, TokenType::kControl,
+               TokenType::kNormal, TokenType::kNormal, TokenType::kNormal, TokenType::kNormal,
+               TokenType::kNormal, TokenType::kNormal};
+    d.unk = 1;
+    d.lowercase = lowercase;
+    d.strip_accents = lowercase;
+    auto tk = Tokenizer::create(std::move(d));
+    CHECK(tk.ok());
+    return std::move(*tk);
+  };
+  auto tk = make(true);
+  using V = std::vector<TokenId>;
+  CHECK(tk->encode("\xC3\x9C" "ber", false, false) == V({4}));             // Über
+  CHECK(tk->encode("CAF\xC3\x89!", false, false) == V({5, 7}));            // CAFÉ!
+  CHECK(tk->encode("ca\x07" "fe", false, false) == V({5}));                // BEL is dropped
+  CHECK(tk->encode("a\xE2\x82\xAC" "b", false, false) == V({6}));          // a€b is one word
+  CHECK(tk->encode("\xE3\x81\xA7\xE3\x81\x99", false, false) == V({8, 9}));  // です: で -> て
+  auto cased = make(false);
+  CHECK(cased->encode("\xC3\xBC" "ber", false, false) == V({1}));          // über, accents kept: [UNK]
+}
+
+// SentencePiece unigram (llama.cpp UGM): the best-scoring segmentation, a space prefix,
+// merged extra whitespace, one [UNK] per unknown run, user-defined tokens whole.
+void test_ugm_tokenizer() {
+  const std::string P = "\xE2\x96\x81";
+  TokenizerData d;
+  d.model = TokenizerData::Model::kUgm;
+  d.tokens = {"<pad>", "</s>", "<unk>", P, P + "ab", "a", "b", P + "a", "c", "<sep2>"};
+  d.scores = {0, 0, 0, -2, -1, -3, -3, -1.5f, -2, 0};
+  d.types = {TokenType::kControl, TokenType::kControl, TokenType::kUnknown, TokenType::kNormal,
+             TokenType::kNormal, TokenType::kNormal, TokenType::kNormal, TokenType::kNormal,
+             TokenType::kNormal, TokenType::kUserDefined};
+  d.unk = 2;
+  d.eos = 1;
+  d.add_eos = true;
+  d.add_space_prefix = true;
+  d.remove_extra_whitespaces = true;
+  auto tk = Tokenizer::create(std::move(d));
+  CHECK(tk.ok());
+  using V = std::vector<TokenId>;
+  CHECK((*tk)->encode("ab", false, false) == V({4}));           // ▁ab (-1) beats ▁a b (-4.5)
+  CHECK((*tk)->encode("  ab   c ", false, false) == V({4, 3, 8}));
+  CHECK((*tk)->encode("abxx", false, false) == V({4, 2}));      // one [UNK] for "xx"
+  CHECK((*tk)->encode("ab<sep2>c", true, false) == V({4, 9, 3, 8, 1}));
+  CHECK((*tk)->decode(V({4, 3, 8})) == " ab c");
+}
+
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
 // pre-tokenizers add it (many Llama 3 files omit the key); Qwen2 does not.
 void test_bos_default(const std::filesystem::path& dir) {
@@ -3387,6 +3444,8 @@ int main() {
               "Qwen4 think control tokens and reply prefix\n");
   test_gpt4o_pretokenizer();
   test_deepseek_pretokenizers();
+  test_wpm_normalizer();
+  test_ugm_tokenizer();
   test_bos_default(dir);
   test_doctor(dir);
   test_tokenizer_support(dir);
