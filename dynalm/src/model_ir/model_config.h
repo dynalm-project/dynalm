@@ -216,6 +216,35 @@ struct ModelConfig {
   HyperConnConfig hyper;
   PleConfig ple;
   QsaConfig qsa;
+  // Gemma 4. head_dim_local: the per-head Q/K/V size of the sliding-window
+  // layers (0 = head_dim). layer_ffn: the FFN width of each layer (empty =
+  // intermediate_size, which is then their maximum). Layers from
+  // kv_shared_from on keep no KV of their own and read that of the last
+  // earlier layer of the same kind (sliding or global; 0 = none). v_norm: V
+  // is RMS-normalized without a weight. rope_freqs_global_only: the
+  // rope_freqs factors (proportional RoPE) apply to the global layers only.
+  // per_layer_input_dim: per-layer token embeddings of that width (0 = none).
+  int32_t head_dim_local = 0;
+  std::vector<int64_t> layer_ffn;
+  int32_t kv_shared_from = 0;
+  bool v_norm = false;
+  bool rope_freqs_global_only = false;
+  int32_t per_layer_input_dim = 0;
+  int32_t layer_head_dim(int layer) const {
+    return head_dim_local > 0 && layer_uses_sliding_window(layer) ? head_dim_local : head_dim;
+  }
+  int64_t layer_intermediate(int layer) const {
+    return layer_ffn.empty() ? intermediate_size : layer_ffn[static_cast<size_t>(layer)];
+  }
+  // The layer whose KV layer `layer` reads: itself, or (KV sharing) the last
+  // layer before kv_shared_from with the same attention kind.
+  int32_t kv_source(int layer) const {
+    if (kv_shared_from <= 0 || layer < kv_shared_from) return layer;
+    for (int s = kv_shared_from - 1; s >= 0; --s) {
+      if (layer_uses_sliding_window(s) == layer_uses_sliding_window(layer)) return s;
+    }
+    return layer;
+  }
   // Qwen3-VL deepstack: an image row is (1 + deepstack_layers) * hidden_size
   // values; slice i + 1 is added to the residual after layer i (i <
   // deepstack_layers). Text rows have zeros there. 0 = none.

@@ -468,7 +468,9 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     // Memory admission: refuse a KV cache that cannot fit instead of failing
     // (or swapping) mid-run. Within physical RAM but above what is available
     // now (other apps, file cache): a warning; macOS frees file cache on demand.
-    const int64_t kv_need = static_cast<int64_t>(kv_geom.total_bytes());
+    const int64_t kv_need = kv_layer_head_dims(c).empty()
+                                ? static_cast<int64_t>(kv_geom.total_bytes())
+                                : c.kv_bytes_per_token(opts.kv_dtype) * kv_geom.num_blocks * kv_geom.block_size;
     const int64_t dev_free = device->memory_stats().free_bytes;
     ENGINE_RETURN_IF_ERROR(check_memory_fit(resident_bytes, kv_need, c.kv_bytes_per_token(opts.kv_dtype),
                                             memory_info().total_bytes, dev_free, kv_budget));
@@ -477,7 +479,7 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
                (resident_bytes + kv_need) >> 20, avail >> 20);
     }
   }
-  ENGINE_ASSIGN_OR_RETURN(e->kv_, KvBlockPool::create(kv_geom, *device));
+  ENGINE_ASSIGN_OR_RETURN(e->kv_, KvBlockPool::create(kv_geom, *device, kv_layer_head_dims(c)));
   ENGINE_ASSIGN_OR_RETURN(e->transformer_, Transformer::create(c, e->model_->weights, *device, opts.max_batch_tokens,
                                                                   std::min<int64_t>(kv_tokens, c.context_length)));
   ENGINE_RETURN_IF_ERROR(device->take_error());

@@ -186,10 +186,22 @@ class BpeTokenizer final : public Tokenizer {
 
   Status init() {
     ENGINE_RETURN_IF_ERROR(init_common());
-    ENGINE_ASSIGN_OR_RETURN(pre_, pretokenizer_from_name(data_.pre));
+    // Gemma 4: SentencePiece-style BPE. Spaces become U+2581, merges run on
+    // UTF-8 characters (no byte mapping) over runs of newlines / other text,
+    // and characters outside the vocabulary fall back to <0xXX> byte tokens.
+    raw_ = data_.pre == "gemma4";
+    if (raw_) {
+      for (int b = 0; b < 256; ++b) {
+        char name[8];
+        std::snprintf(name, sizeof(name), "<0x%02X>", b);
+        byte_token_[b] = find_token(name);
+      }
+    } else {
+      ENGINE_ASSIGN_OR_RETURN(pre_, pretokenizer_from_name(data_.pre));
+    }
     ignore_merges_ = data_.pre == "qwen4";  // llama.cpp: pre "qwen4" sets ignore_merges
     const ByteMap& bm = byte_map();
-    for (int b = 0; b < 256; ++b) {
+    for (int b = 0; b < 256 && !raw_; ++b) {
       std::string s;
       unicode::append_utf8(bm.byte_to_cp[b], s);
       byte_token_[b] = find_token(s);
@@ -211,6 +223,23 @@ class BpeTokenizer final : public Tokenizer {
 
  protected:
   void encode_fragment(std::string_view text, bool /*at_start*/, std::vector<TokenId>& out) const override {
+    if (raw_) {
+      thread_local std::string esc;
+      esc.clear();
+      for (const char ch : text) {
+        if (ch == ' ') esc += "\xE2\x96\x81";
+        else esc += ch;
+      }
+      // Runs of newlines and runs of other characters (llama.cpp's "newlines" split).
+      for (size_t i = 0; i < esc.size();) {
+        const bool nl = esc[i] == '\n';
+        size_t j = i;
+        while (j < esc.size() && (esc[j] == '\n') == nl) ++j;
+        encode_raw_word(std::string_view(esc).substr(i, j - i), nl, out);
+        i = j;
+      }
+      return;
+    }
     thread_local std::vector<std::string_view> words;
     words.clear();
     pretokenize(pre_, text, words);
@@ -219,6 +248,21 @@ class BpeTokenizer final : public Tokenizer {
 
   void decode_normal(TokenId id, std::string& out) const override {
     const std::string& t = data_.tokens[static_cast<size_t>(id)];
+    if (raw_) {
+      if (token_type(id) == TokenType::kByte && t.size() == 6 && t.starts_with("<0x")) {
+        out += static_cast<char>(std::stoi(t.substr(3, 2), nullptr, 16));
+        return;
+      }
+      for (size_t i = 0; i < t.size(); ++i) {
+        if (t.compare(i, 3, "\xE2\x96\x81") == 0) {
+          out += ' ';
+          i += 2;
+        } else {
+          out += t[i];
+        }
+      }
+      return;
+    }
     const ByteMap& bm = byte_map();
     for (size_t i = 0; i < t.size();) {
       const uint32_t cp = unicode::decode_utf8(t, i);
@@ -304,7 +348,84 @@ class BpeTokenizer final : public Tokenizer {
     }
   }
 
+  // Gemma 4 (raw_): BPE over the UTF-8 characters of one run. A run of
+  // newlines that is a token whole is that token (llama.cpp PR 21343).
+  void encode_raw_word(std::string_view word, bool newlines, std::vector<TokenId>& out) const {
+    if (newlines) {
+      if (const TokenId id = find_token(word); id != kNoToken) {
+        out.push_back(id);
+        return;
+      }
+    }
+    thread_local std::vector<TokenId> ids;
+    thread_local std::vector<std::string_view> text;
+    ids.clear();
+    text.clear();
+    for (size_t i = 0; i < word.size();) {
+      const size_t start = i;
+      (void)unicode::decode_utf8(word, i);
+      text.push_back(word.substr(start, i - start));
+      ids.push_back(find_token(text.back()));
+    }
+    merge(ids);
+    // Characters outside the vocabulary never merge: one <0xXX> token per byte.
+    for (size_t k = 0; k < ids.size(); ++k) {
+      if (ids[k] == kMerged) continue;
+      if (ids[k] != kNoToken) {
+        out.push_back(ids[k]);
+        continue;
+      }
+      for (const unsigned char b : text[k]) {
+        if (byte_token_[b] != kNoToken) out.push_back(byte_token_[b]);
+      }
+    }
+  }
+  static constexpr TokenId kMerged = -2;  // a symbol merged into the one before it
+
+  // Lowest-rank merges until none applies, in place: merged symbols become
+  // kMerged, the survivor (the leftmost) holds the merged id.
+  void merge(std::vector<TokenId>& ids) const {
+    const int n = static_cast<int>(ids.size());
+    thread_local std::vector<int> next, prev;
+    next.resize(static_cast<size_t>(n));
+    prev.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      next[static_cast<size_t>(i)] = i + 1 < n ? i + 1 : -1;
+      prev[static_cast<size_t>(i)] = i - 1;
+    }
+    struct Cand {
+      int32_t rank;
+      int left;
+      TokenId l, r;
+      bool operator>(const Cand& o) const { return rank != o.rank ? rank > o.rank : left > o.left; }
+    };
+    std::priority_queue<Cand, std::vector<Cand>, std::greater<>> heap;
+    auto push = [&](int left) {
+      if (left < 0) return;
+      const int right = next[static_cast<size_t>(left)];
+      if (right < 0) return;
+      const TokenId l = ids[static_cast<size_t>(left)], r = ids[static_cast<size_t>(right)];
+      if (l < 0 || r < 0) return;
+      auto it = merges_.find(key(l, r));
+      if (it != merges_.end()) heap.push({it->second.rank, left, l, r});
+    };
+    for (int i = 0; i + 1 < n; ++i) push(i);
+    while (!heap.empty()) {
+      const Cand c = heap.top();
+      heap.pop();
+      const int right = next[static_cast<size_t>(c.left)];
+      if (ids[static_cast<size_t>(c.left)] != c.l || right < 0 || ids[static_cast<size_t>(right)] != c.r) continue;
+      ids[static_cast<size_t>(c.left)] = merges_.at(key(c.l, c.r)).merged;
+      ids[static_cast<size_t>(right)] = kMerged;
+      next[static_cast<size_t>(c.left)] = next[static_cast<size_t>(right)];
+      if (next[static_cast<size_t>(c.left)] >= 0) prev[static_cast<size_t>(next[static_cast<size_t>(c.left)])] = c.left;
+      push(prev[static_cast<size_t>(c.left)]);
+      push(c.left);
+    }
+  }
+
   PreTokenizer pre_ = PreTokenizer::kGpt2;
+  bool raw_ = false;
   bool ignore_merges_ = false;
   TokenId byte_token_[256];
   std::unordered_map<uint64_t, Merge> merges_;

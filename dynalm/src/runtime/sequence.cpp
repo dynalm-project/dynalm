@@ -92,6 +92,15 @@ KvGeometry kv_geometry_for(const ModelConfig& c, DType dtype, int32_t block_size
   return g;
 }
 
+std::vector<int32_t> kv_layer_head_dims(const ModelConfig& c) {
+  std::vector<int32_t> dims;
+  if (c.head_dim_local <= 0) return dims;
+  for (int l = 0; l < c.num_layers; ++l) {
+    if (!c.delta_net.is_recurrent(l) && c.kv_source(l) == l) dims.push_back(c.layer_head_dim(l));
+  }
+  return dims;
+}
+
 int64_t kv_tokens_for_budget(const ModelConfig& c, DType dtype, int64_t budget_bytes) {
   const int64_t per_token = c.kv_bytes_per_token(dtype);
   return per_token > 0 ? budget_bytes / per_token : 0;

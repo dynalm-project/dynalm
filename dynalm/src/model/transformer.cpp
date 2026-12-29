@@ -238,7 +238,22 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   int32_t kv_layers = 0;
   for (int l = 0; l < c.num_layers; ++l) {
     Layer& L = layers_[static_cast<size_t>(l)];
-    if (!c.delta_net.is_recurrent(l)) L.kv_index = kv_layers++;
+    if (c.kv_source(l) != l) {  // KV sharing: the source layer's KV
+      L.kv_owner = false;
+      L.kv_index = layers_[static_cast<size_t>(c.kv_source(l))].kv_index;
+    } else if (!c.delta_net.is_recurrent(l)) {
+      L.kv_index = kv_layers++;
+    }
+    if (c.per_layer_input_dim > 0) {
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPerLayerInpGate, l, L.pl_gate));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPerLayerProj, l, L.pl_proj));
+      ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPerLayerPostNorm, l, L.pl_post_norm));
+    }
+    if (const Tensor* s = w.find(TensorRole::kLayerOutScale, l)) {
+      if (s->numel() != 1 || !dequantize_row(s->dtype(), s->data(), &L.out_scale, 1)) {
+        return InvalidArgument("layer " + std::to_string(l) + ": bad layer_out_scale");
+      }
+    }
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNorm, l, L.attn_norm));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNormBias, l, L.attn_norm_b));
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQ, l, L.wq));
@@ -395,6 +410,31 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
         }
       }
     }
+  }
+
+  // Gemma 4 per-layer inputs and the V norm's unit weights.
+  if (c.per_layer_input_dim > 0) {
+    const int64_t pd = c.per_layer_input_dim, all = pd * c.num_layers;
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPerLayerTokenEmbd, -1, pl_tok_));
+    ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPerLayerModelProj, -1, pl_model_proj_));
+    const Tensor* pn = w.find(TensorRole::kPerLayerProjNorm);
+    if (!present(pl_tok_) || !present(pl_model_proj_) || pn == nullptr || pn->numel() != pd) {
+      return InvalidArgument("per-layer inputs: missing or malformed tensors");
+    }
+    ENGINE_ASSIGN_OR_RETURN(Tensor norm_w, Tensor::empty(DType::kF32, TensorShape{pd}));
+    if (!dequantize_row(pn->dtype(), pn->data(), norm_w.data_as<float>(), pd)) {
+      return InvalidArgument("per-layer inputs: bad per_layer_proj_norm");
+    }
+    for (int64_t i = 0; i < pd; ++i) norm_w.data_as<float>()[i] *= 1.0f / std::sqrt(2.0f);  // per_layer_input_scale
+    ENGINE_ASSIGN_OR_RETURN(pl_proj_norm_, f32_vector(norm_w));
+    ENGINE_ASSIGN_OR_RETURN(pl_in_, device_scratch(max_batch, all));
+    ENGINE_ASSIGN_OR_RETURN(pl_tmp_, device_scratch(max_batch, all));
+    ENGINE_ASSIGN_OR_RETURN(pl_gate_, device_scratch(max_batch, pd));
+  }
+  if (c.v_norm) {
+    ENGINE_ASSIGN_OR_RETURN(Tensor one, Tensor::empty(DType::kF32, TensorShape{c.head_dim}));
+    std::fill_n(one.data_as<float>(), c.head_dim, 1.0f);
+    ENGINE_ASSIGN_OR_RETURN(ones_, f32_vector(one));
   }
 
   // Scratch. qkv holds Q|K|V side by side; ff_a/ff_b hold gate/up (or a
@@ -1624,17 +1664,20 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   const int64_t q_dim = static_cast<int64_t>(c.num_heads) * c.head_dim;
   const int64_t k_dim = static_cast<int64_t>(c.num_kv_heads) * c.head_dim;
   const int64_t v_dim = static_cast<int64_t>(c.num_kv_heads) * c.head_dim_v;
-  const int64_t ff = c.intermediate_size;
   const float attn_scale = c.attn_scale > 0 ? c.attn_scale : 1.0f / std::sqrt(static_cast<float>(c.head_dim));
   const float* freq_factors = rope_freq_factors_.empty() ? nullptr : rope_freq_factors_.data();
 
   const TensorView x = rows_of(x_, m), xn = rows_of(xn_, m), qkv = rows_of(qkv_, m);
-  const TensorView attn = rows_of(attn_, m), o = rows_of(o_, m);
-  const TensorView ff_a = rows_of(ff_a_, m), ff_b = rows_of(ff_b_, m);
+  const TensorView attn_full = rows_of(attn_, m), o = rows_of(o_, m);
+  const TensorView ff_a_full = rows_of(ff_a_, m), ff_b_full = rows_of(ff_b_, m);
+  TensorView attn = attn_full, ff_a = ff_a_full, ff_b = ff_b_full;
   const bool qk_sep = q_sep_.data() != nullptr;
-  const TensorView q = qk_sep ? rows_of(q_sep_, m) : cols_of(qkv, 0, q_dim);
-  const TensorView k = qk_sep ? rows_of(k_sep_, m) : cols_of(qkv, q_dim, k_dim);
-  const TensorView v = cols_of(qkv, q_dim + k_dim, v_dim);
+  const TensorView q_full = qk_sep ? rows_of(q_sep_, m) : cols_of(qkv, 0, q_dim);
+  const TensorView k_full = qk_sep ? rows_of(k_sep_, m) : cols_of(qkv, q_dim, k_dim);
+  const TensorView v_full = cols_of(qkv, q_dim + k_dim, v_dim);
+  TensorView q = q_full, k = k_full, v = v_full;
+  int64_t ff = c.intermediate_size;
+  int32_t hd = c.head_dim;
 
   if (profiling_) {
     mark_ns_ = now_ns();
@@ -1657,6 +1700,19 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (!media_rows_.empty()) backend_.synchronize();
   for (const auto& [r, row] : media_rows_) {
     std::copy_n(row, c.hidden_size, reinterpret_cast<float*>(static_cast<std::byte*>(x.data()) + r * x.stride(0)));
+  }
+  // Gemma 4 per-layer inputs: table rows * sqrt(dim / 2) plus the embedding's
+  // projection, RMS-normed per layer (the 1 / sqrt(hidden) projection scale
+  // folded into the epsilon, as llama.cpp) times norm_w / sqrt(2).
+  if (c.per_layer_input_dim > 0) {
+    const int64_t pd = c.per_layer_input_dim, nl = c.num_layers;
+    const TensorView pin = rows_of(pl_in_, m), pp = rows_of(pl_tmp_, m);
+    backend_.embedding(pl_tok_, tokens, pin);
+    backend_.scale(pin, std::sqrt(static_cast<float>(pd)) / std::sqrt(2.0f));
+    backend_.matmul(x, pl_model_proj_, nullptr, pp);
+    const TensorView ppl = view2d(pp.data(), m * nl, pd, pd * 4);
+    backend_.rms_norm(ppl, pl_proj_norm_, c.norm_eps * static_cast<float>(c.hidden_size), ppl);
+    backend_.add(pin, pp, pin);
   }
   // Hyper-connections: every residual stream starts as the embedding; the
   // blocks then read and write the streams (hc_mix / hc_combine), not x.
@@ -1683,6 +1739,22 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (n_cap > 0) captured_.assign(static_cast<size_t>(m * n_cap * c.hidden_size), 0.0f);
   for (int l = 0; l < c.num_layers; ++l) {
     const Layer& L = layers_[static_cast<size_t>(l)];
+
+    // Per-layer sizes (Gemma 4): narrower heads on the sliding-window layers,
+    // per-layer FFN widths. The views pack the narrower rows contiguously.
+    hd = c.layer_head_dim(l);
+    ff = c.layer_intermediate(l);
+    if (hd != c.head_dim) {
+      const int64_t qn = static_cast<int64_t>(c.num_heads) * hd, kn = static_cast<int64_t>(c.num_kv_heads) * hd;
+      q = view2d(q_sep_.data(), m, qn, qn * 4);
+      k = view2d(k_sep_.data(), m, kn, kn * 4);
+      v = cols_of(qkv, q_dim + k_dim, kn);
+      attn = view2d(attn_.data(), m, qn, qn * 4);
+    } else {
+      q = q_full, k = k_full, v = v_full, attn = attn_full;
+    }
+    ff_a = cols_of(ff_a_full, 0, std::min<int64_t>(ff_a_full.dim(1), L.fused_gate_up ? 2 * ff : ff));
+    ff_b = cols_of(ff_b_full, 0, ff);
 
     // Deepstack (Qwen3-VL): slice l of an image row is added to the output of
     // layer l - 1 (text rows add zeros, so they are skipped).
@@ -1747,17 +1819,20 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
         backend_.matmul(attn_in, L.wqkv, present(L.bqkv) ? &L.bqkv : nullptr, qkv);
       } else {
         backend_.matmul(attn_in, L.wq, present(L.bq) ? &L.bq : nullptr, q);
-        backend_.matmul(attn_in, L.wk, present(L.bk) ? &L.bk : nullptr, k);
-        backend_.matmul(attn_in, L.wv, present(L.bv) ? &L.bv : nullptr, v);
+        if (L.kv_owner) {  // KV-sharing layers read an earlier layer's K / V
+          backend_.matmul(attn_in, L.wk, present(L.bk) ? &L.bk : nullptr, k);
+          // Without V weights (Gemma 4), V is the K projection (before K's norm).
+          backend_.matmul(attn_in, present(L.wv) ? L.wv : L.wk, present(L.bv) ? &L.bv : nullptr, v);
+        }
       }
       mark(ForwardOp::kQkv);
       if (c.attn_qk_norm && qk_sep) {
         // Per-head RMSNorm over contiguous rows: one call on [rows x heads, head_dim]
         // (row-wise, so identical to the per-row form; one graph node on a GPU).
-        const TensorView qh = view2d(q.data(), m * c.num_heads, c.head_dim, c.head_dim * 4);
-        const TensorView kh = view2d(k.data(), m * c.num_kv_heads, c.head_dim, c.head_dim * 4);
+        const TensorView qh = view2d(q.data(), m * c.num_heads, hd, hd * 4);
+        const TensorView kh = view2d(k.data(), m * c.num_kv_heads, hd, hd * 4);
         backend_.rms_norm(qh, L.q_norm, c.norm_eps, qh);
-        backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
+        if (L.kv_owner) backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
       } else if (c.attn_qk_norm) {
         // Per-head RMSNorm: view each row's heads as [heads, head_dim].
         for (int64_t r = 0; r < m; ++r) {
@@ -1769,17 +1844,25 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
           backend_.rms_norm(kh, L.k_norm, c.norm_eps, kh);
         }
       }
+      // Gemma 4: V is RMS-normalized per head, without a weight.
+      if (c.v_norm && L.kv_owner) {
+        for (int32_t h = 0; h < c.num_kv_heads; ++h) {
+          const TensorView vh = view2d(static_cast<float*>(v.data()) + static_cast<int64_t>(h) * hd, m, hd, v.stride(0));
+          backend_.rms_norm(vh, cols_of(ones_, 0, hd), c.norm_eps, vh);
+        }
+      }
       const RopeConfig& rope = c.layer_rope(l);
       if (rope.style != RopeStyle::kNone) {
         const std::span<const int32_t> rope_pos = rope.mrope() ? std::span<const int32_t>(batch_rope_pos_) : positions;
-        backend_.rope(q, c.num_heads, c.head_dim, rope_pos, rope, freq_factors);
-        backend_.rope(k, c.num_kv_heads, c.head_dim, rope_pos, rope, freq_factors);
+        const float* ff_l = c.rope_freqs_global_only && c.layer_uses_sliding_window(l) ? nullptr : freq_factors;
+        backend_.rope(q, c.num_heads, hd, rope_pos, rope, ff_l);
+        if (L.kv_owner) backend_.rope(k, c.num_kv_heads, hd, rope_pos, rope, ff_l);
       }
       mark(ForwardOp::kRope);
 
       kv_views_.clear();
       for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(L.kv_index, sb.block_table));
-      backend_.kv_store(k, v, positions, row_seq, kv_views_);
+      if (L.kv_owner) backend_.kv_store(k, v, positions, row_seq, kv_views_);
       mark(ForwardOp::kKvStore);
       const bool sparse = L.qsa_index >= 0 && qsa_select(l, L, attn_in, seqs, positions, m);
 
@@ -1874,6 +1957,17 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
     residual_add(o);
     if (c.post_norm && present(L.layer_output_norm)) norm(x, L.layer_output_norm, L.layer_output_norm_b, x);
+    // Gemma 4 per-layer input: x += norm(proj(gelu(gate(x)) * input_l)); then the layer scale.
+    if (c.per_layer_input_dim > 0) {
+      const int64_t pd = c.per_layer_input_dim;
+      const TensorView g = rows_of(pl_gate_, m);
+      backend_.matmul(x, L.pl_gate, nullptr, g);
+      backend_.act_mul(Activation::kGeluTanh, g, cols_of(rows_of(pl_in_, m), static_cast<int64_t>(l) * pd, pd), g);
+      backend_.matmul(g, L.pl_proj, nullptr, o);
+      backend_.rms_norm(o, L.pl_post_norm, c.norm_eps, o);
+      backend_.add(x, o, x);
+    }
+    if (L.out_scale != 1.0f) backend_.scale(x, L.out_scale);
     mark(ForwardOp::kMlpDown);
   }
 

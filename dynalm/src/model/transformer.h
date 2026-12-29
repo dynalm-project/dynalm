@@ -200,6 +200,12 @@ class Transformer {
     // gammas. qsa_index: among the sparse attention layers, -1 = none.
     TensorView idx_q, idx_k, idx_q_norm, idx_k_norm;
     int32_t qsa_index = -1;
+    // Gemma 4 per-layer input: gate [dim, hidden], projection [hidden, dim],
+    // its norm; the layer's output scale; whether it has a KV of its own
+    // (false: it reads an earlier layer's, kv_index is that layer's).
+    TensorView pl_gate, pl_proj, pl_post_norm;
+    float out_scale = 1.0f;
+    bool kv_owner = true;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -255,6 +261,11 @@ class Transformer {
   TensorView dense2_out_, dense3_out_;  // optional EmbeddingGemma dense projection heads
   TensorView token_types_, pos_embd_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
   std::vector<int32_t> token_type_zeros_;
+  // Gemma 4 per-layer inputs: the token table, the embedding's projection and
+  // its norm (times 1/sqrt(2)); scratch [rows, layers * dim] for the inputs
+  // and the projection, [rows, dim] for a layer's gate; a vector of ones (V norm).
+  TensorView pl_tok_, pl_model_proj_, pl_proj_norm_, ones_;
+  Tensor pl_in_, pl_tmp_, pl_gate_;
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
   std::vector<Layer> layers_;

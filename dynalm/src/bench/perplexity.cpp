@@ -18,6 +18,7 @@
 #include "loader/model_loader.h"
 #include "model/transformer.h"
 #include "runtime/engine.h"
+#include "runtime/sequence.h"
 
 namespace dynalm {
 
@@ -141,7 +142,7 @@ Result<PerplexityResult> run_perplexity(const PerplexityOptions& o) {
 
     KvGeometry geo = kv_geometry_for(c, DType::kF16, 16, ctx);
     geo.layout = dev->preferred_kv_layout();
-    auto kv = KvBlockPool::create(geo, *dev);
+    auto kv = KvBlockPool::create(geo, *dev, kv_layer_head_dims(c));
     if (!kv.ok()) throw std::runtime_error("KV: " + kv.status().to_string());
     std::vector<float> logits(static_cast<size_t>(ctx) * static_cast<size_t>(vocab));
     // kld_base: header, the evaluated tokens, then per chunk one row per
@@ -246,7 +247,7 @@ Result<PerplexityResult> run_perplexity(const PerplexityOptions& o) {
     if (log) std::fprintf(log, "scoring: ubatch %d, KV %s\n", ub, o.fresh_kv ? "fresh pool per chunk" : "one pool reused across chunks");
     for (int i = 0; i < n_chunk; ++i) {
       if (o.fresh_kv && i > 0) {
-        kv = KvBlockPool::create(geo, *dev);
+        kv = KvBlockPool::create(geo, *dev, kv_layer_head_dims(c));
         if (!kv.ok()) throw std::runtime_error("KV: " + kv.status().to_string());
       }
       std::vector<TokenId> chunk(tokens.begin() + static_cast<ptrdiff_t>(i) * ctx,

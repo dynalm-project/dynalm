@@ -134,6 +134,15 @@ enum class TensorRole : uint8_t {
   kIdxKProj,  // [indexer head_dim, hidden]
   kIdxQNorm,  // [indexer head_dim]
   kIdxKNorm,  // [indexer head_dim]
+  // Gemma 4 per-layer token embeddings (ModelConfig::per_layer_input_dim):
+  // the projection of the embedding to every layer's input and its norm
+  // (global), and per layer the gate, projection and norm.
+  kPerLayerModelProj,  // [layers * dim, hidden]
+  kPerLayerProjNorm,   // [dim]
+  kPerLayerInpGate,    // [dim, hidden]
+  kPerLayerProj,       // [hidden, dim]
+  kPerLayerPostNorm,   // [hidden]
+  kLayerOutScale,      // [1]: the layer's output is multiplied by it (Gemma 4)
 
   kCount,
 };

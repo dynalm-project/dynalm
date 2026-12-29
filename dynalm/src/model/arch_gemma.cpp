@@ -1,4 +1,4 @@
-// Gemma family: Gemma 1, Gemma 2, Gemma 3 (text).
+// Gemma family: Gemma 1, Gemma 2, Gemma 3 and Gemma 4 (text).
 //
 // GGUF conversion already folds Gemma's (1 + weight) RMSNorm scaling into the
 // stored norm weights, so the standard RMSNorm applies.
@@ -26,7 +26,8 @@ class GemmaArchitecture final : public ModelArchitecture {
   std::string_view name() const override { return "Gemma"; }
 
   std::span<const std::string_view> ids() const override {
-    static constexpr std::array<std::string_view, 4> kIds = {"gemma", "gemma2", "gemma3", "gemma-embedding"};
+    static constexpr std::array<std::string_view, 5> kIds = {"gemma", "gemma2", "gemma3", "gemma4",
+                                                             "gemma-embedding"};
     return kIds;
   }
 
@@ -92,6 +93,24 @@ class GemmaArchitecture final : public ModelArchitecture {
                                    ", expected [out, " + std::to_string(d2->shape()[0]) + "]");
           }
           c.embedding_out_dim = d3->shape()[0];
+        }
+      }
+    }
+    if (c.architecture == "gemma4") {
+      // The loader set the sliding layers, the local RoPE, KV sharing and the
+      // per-layer inputs. Attention scale 1 (no query pre-scaling), V
+      // RMS-normed without a weight, rope_freqs (proportional RoPE) on the
+      // global layers only; logit soft-cap from metadata.
+      c.post_attn_norm = c.post_ffn_norm = true;
+      c.attn_qk_norm = true;
+      c.attn_scale = 1.0f;
+      c.attn_prescale_q = false;
+      c.v_norm = true;
+      c.rope_freqs_global_only = true;
+      c.attn_logit_softcap = 0.0f;
+      if (c.per_layer_input_dim > 0) {
+        for (TensorRole r : {TensorRole::kPerLayerTokenEmbd, TensorRole::kPerLayerModelProj, TensorRole::kPerLayerProjNorm}) {
+          if (!w.has(r, -1)) return InvalidArgument("gemma4: missing " + std::string(tensor_role_name(r)));
         }
       }
     }
