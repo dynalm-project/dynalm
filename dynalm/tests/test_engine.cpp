@@ -1627,7 +1627,7 @@ void test_vision_engine(const std::filesystem::path& dir) {
   for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 37) % 251);
   const std::vector<uint8_t> bmp = test::bmp_bytes(64, 48, rgb);
   const std::string image(bmp.begin(), bmp.end());
-  ChatMessage m{"user", std::string(kMediaMarker) + "what is this?", {image}};
+  ChatMessage m{"user", std::string(kMediaMarker) + "what is this?", {image}, {}};
   auto n = (*e)->image_tokens(std::span(&image, 1));
   CHECK(n.ok() && *n == 8 * 6 + 2);  // 64 x 48 at 8-pixel alignment: 8 x 6 rows
   const Out a = drain(*(*e)->generate_chat({&m, 1}, greedy(6)));
@@ -1649,10 +1649,10 @@ void test_vision_engine(const std::filesystem::path& dir) {
     CHECK(c.error.ok() && c.finish == StreamFinish::kLength);
   }
   // Marker and image counts must agree; text-only engines refuse images.
-  ChatMessage two{"user", std::string(kMediaMarker) + std::string(kMediaMarker) + "x", {image}};
+  ChatMessage two{"user", std::string(kMediaMarker) + std::string(kMediaMarker) + "x", {image}, {}};
   auto mismatch = (*e)->generate_chat({&two, 1}, greedy(4));
   CHECK(!mismatch.ok() && mismatch.status().code() == StatusCode::kInvalidArgument);
-  ChatMessage junk{"user", std::string(kMediaMarker) + "x", {std::string("not an image")}};
+  ChatMessage junk{"user", std::string(kMediaMarker) + "x", {std::string("not an image")}, {}};
   auto undecodable = (*e)->generate_chat({&junk, 1}, greedy(4));
   CHECK(!undecodable.ok() && undecodable.status().code() == StatusCode::kInvalidArgument);
   EngineOptions plain;
@@ -1812,7 +1812,7 @@ void test_gemma4_vision(const std::filesystem::path& dir) {
   for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 29) % 253);
   const std::vector<uint8_t> bmp = test::bmp_bytes(48, 48, rgb);
   const std::string image(bmp.begin(), bmp.end());
-  ChatMessage msg{"user", std::string(kMediaMarker) + "ab c", {image}};
+  ChatMessage msg{"user", std::string(kMediaMarker) + "ab c", {image}, {}};
   auto n = (*e)->image_tokens(std::span(&image, 1));
   CHECK(n.ok() && *n == 9 * 9 + 2);  // 48 x 48 raised to the 70-token minimum: 108 x 108, 9 x 9 pooled rows
   auto sa = (*e)->generate_chat({&msg, 1}, greedy(6));
