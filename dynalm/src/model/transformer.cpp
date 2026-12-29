@@ -931,13 +931,17 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
   const DeltaNetConfig& d = config_.delta_net;
   batch_rec_.clear();
   batch_rec_end_.clear();
+  batch_snap_.clear();
+  batch_snap_t_.clear();
+  batch_snap_pos_.clear();
   const int64_t K = d.conv_kernel;
   const auto conv_n = static_cast<size_t>(num_recurrent_ * (K - 1) * d.conv_channels());
   const auto ssm_n = static_cast<size_t>(num_recurrent_) * static_cast<size_t>(d.v_heads) *
                      static_cast<size_t>(d.head_dim) * static_cast<size_t>(d.head_dim);
   ++rec_clock_;
   for (const SeqBatch& sb : seqs) {
-    const int32_t key = sb.block_table[0];
+    const uint64_t key = sb.seq_id != 0 ? sb.seq_id
+                                        : (uint64_t{1} << 63) | static_cast<uint32_t>(sb.block_table[0]);
     auto it = rec_states_.find(key);
     if (sb.start_pos == 0) {
       if (it == rec_states_.end()) it = rec_states_.emplace(key, RecurrentState{}).first;
@@ -966,6 +970,18 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
     st.last_use = rec_clock_;
     batch_rec_.push_back(&st);
     batch_rec_end_.push_back(sb.start_pos + static_cast<int32_t>(sb.tokens.size()));
+    RecurrentState* snap = nullptr;
+    if (rec_ckpt_max_ > 0 && sb.snapshot_at > sb.start_pos && sb.snapshot_at <= batch_rec_end_.back()) {
+      snap = &rec_snap_[key];
+      snap->next_pos = -1;  // valid once this pass completes
+      snap->conv.resize(st.conv.size());
+      snap->ssm.resize(st.ssm.size());
+      snap->ple_prev.resize(st.ple_prev.size());
+      snap->ple_conv.resize(st.ple_conv.size());
+    }
+    batch_snap_.push_back(snap);
+    batch_snap_t_.push_back(snap != nullptr ? sb.snapshot_at - sb.start_pos - 1 : -1);
+    batch_snap_pos_.push_back(snap != nullptr ? sb.snapshot_at : 0);
   }
   // Keep at most rec_slots_ states (never one of this batch): least recently used first.
   while (rec_states_.size() > static_cast<size_t>(std::max<int32_t>(rec_slots_, static_cast<int32_t>(seqs.size())))) {
@@ -979,6 +995,101 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
     rec_states_.erase(victim);
   }
   return Status::Ok();
+}
+
+void Transformer::set_recurrent_checkpoints(int32_t n) {
+  rec_ckpt_max_ = std::max(0, n);
+  while (static_cast<int32_t>(rec_ckpts_.size()) > rec_ckpt_max_) rec_ckpts_.erase(rec_ckpts_.begin());
+  rec_ckpt_stats_.kept = static_cast<int32_t>(rec_ckpts_.size());
+}
+
+namespace {
+bool starts_with(std::span<const TokenId> s, std::span<const TokenId> prefix) {
+  return prefix.size() <= s.size() && std::equal(prefix.begin(), prefix.end(), s.begin());
+}
+}  // namespace
+
+void Transformer::save_recurrent_checkpoint(uint64_t seq_id, std::span<const TokenId> prefix) {
+  const auto n = static_cast<int32_t>(prefix.size());
+  if (const auto s = rec_snap_.find(seq_id); s != rec_snap_.end() && s->second.next_pos == n) {
+    keep_checkpoint(s->second, prefix);
+    rec_snap_.erase(s);
+    return;
+  }
+  const auto it = rec_states_.find(seq_id);
+  if (it != rec_states_.end() && it->second.next_pos == n) keep_checkpoint(it->second, prefix);
+}
+
+void Transformer::keep_checkpoint(const RecurrentState& st, std::span<const TokenId> prefix) {
+  if (rec_ckpt_max_ == 0 || prefix.empty()) return;
+  for (RecurrentCheckpoint& c : rec_ckpts_) {
+    if (c.tokens.size() == prefix.size() && std::equal(prefix.begin(), prefix.end(), c.tokens.begin())) {
+      c.last_use = ++rec_ckpt_clock_;  // already kept
+      return;
+    }
+  }
+  if (static_cast<int32_t>(rec_ckpts_.size()) >= rec_ckpt_max_) {
+    rec_ckpts_.erase(std::min_element(rec_ckpts_.begin(), rec_ckpts_.end(),
+                                      [](const RecurrentCheckpoint& x, const RecurrentCheckpoint& y) {
+                                        return x.last_use < y.last_use;
+                                      }));
+  }
+  RecurrentCheckpoint& c = rec_ckpts_.emplace_back();
+  c.tokens.assign(prefix.begin(), prefix.end());
+  c.state = st;
+  c.last_use = ++rec_ckpt_clock_;
+  ++rec_ckpt_stats_.saved;
+  rec_ckpt_stats_.kept = static_cast<int32_t>(rec_ckpts_.size());
+}
+
+void Transformer::stage_recurrent(uint64_t seq_id) {
+  if (rec_ckpt_max_ == 0) return;
+  const auto it = rec_states_.find(seq_id);
+  if (it == rec_states_.end() || it->second.next_pos <= 0) return;
+  rec_staged_[seq_id] = it->second;  // vector assignment reuses the copy's buffers
+}
+
+void Transformer::commit_recurrent_stage(uint64_t seq_id, std::span<const TokenId> tokens) {
+  const auto st = rec_staged_.find(seq_id);
+  if (st == rec_staged_.end()) return;
+  const int32_t p = st->second.next_pos;
+  if (p > 0 && p <= static_cast<int32_t>(tokens.size())) keep_checkpoint(st->second, tokens.first(static_cast<size_t>(p)));
+  rec_staged_.erase(st);
+}
+
+int32_t Transformer::find_recurrent_checkpoint(std::span<const TokenId> tokens, int32_t max_tokens) const {
+  int32_t best = 0;
+  for (const RecurrentCheckpoint& c : rec_ckpts_) {
+    const auto n = static_cast<int32_t>(c.tokens.size());
+    if (n > best && n <= max_tokens && starts_with(tokens, c.tokens)) best = n;
+  }
+  return best;
+}
+
+int32_t Transformer::restore_recurrent_checkpoint(uint64_t seq_id, std::span<const TokenId> tokens, int32_t max_tokens) {
+  RecurrentCheckpoint* best = nullptr;
+  for (RecurrentCheckpoint& c : rec_ckpts_) {
+    const auto n = static_cast<int32_t>(c.tokens.size());
+    if (n <= max_tokens && (best == nullptr || n > static_cast<int32_t>(best->tokens.size())) &&
+        starts_with(tokens, c.tokens)) {
+      best = &c;
+    }
+  }
+  if (best == nullptr) return 0;
+  best->last_use = ++rec_ckpt_clock_;
+  RecurrentState& st = rec_states_[seq_id];
+  st = best->state;
+  st.next_pos = static_cast<int32_t>(best->tokens.size());
+  st.last_use = rec_clock_;
+  ++rec_ckpt_stats_.restored;
+  rec_ckpt_stats_.restored_tokens += best->tokens.size();
+  return st.next_pos;
+}
+
+void Transformer::release_recurrent(uint64_t seq_id) {
+  rec_states_.erase(seq_id);
+  rec_staged_.erase(seq_id);
+  rec_snap_.erase(seq_id);
 }
 
 // Gated DeltaNet, as llama.cpp's qwen3next graph with its recurrent
@@ -1058,6 +1169,8 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
     float* cs = st.conv.data() + ri * (K - 1) * C;
     float* S = st.ssm.data() + ri * nv * hd * hd;
     const auto n = static_cast<int64_t>(seqs[si].tokens.size());
+    RecurrentState* snap = batch_snap_[si];
+    const int64_t snap_t = batch_snap_t_[si];
     // 1. In token order: the convolution (its window moves token by token),
     //    Q/K normalization, and each head's beta and decay.
     for (int64_t t = 0; t < n; ++t) {
@@ -1074,6 +1187,7 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
       if (K > 1) {
         std::copy(cs + C, cs + (K - 1) * C, cs);
         std::copy_n(xr, C, cs + (K - 2) * C);
+        if (snap != nullptr && t == snap_t) std::copy_n(cs, (K - 1) * C, snap->conv.data() + ri * (K - 1) * C);
       }
       for (int64_t g = 0; g < nk; ++g) {
         l2_normalize(y + g * hd, q_scale);
@@ -1124,6 +1238,7 @@ void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<cons
           for (int64_t i = 0; i < hd; ++i) {
             oh[i] = oh[i] * inv * L.ssm_norm[static_cast<size_t>(i)] * (d.gate_sigmoid ? sigmoid(zh[i]) : silu(zh[i]));
           }
+          if (snap != nullptr && t == snap_t) std::copy_n(Sh, hd * hd, snap->ssm.data() + (ri * nv + h) * hd * hd);
         }
       }
     });
@@ -1248,6 +1363,10 @@ void Transformer::ple_hash(std::span<const SeqBatch> seqs) {
         }
       }
     }
+    if (RecurrentState* snap = batch_snap_[si]) {
+      const int64_t end = batch_snap_t_[si] + 1;
+      for (int64_t k = 0; k < n_prev; ++k) snap->ple_prev[static_cast<size_t>(k)] = static_cast<int32_t>(token_at(end - n_prev + k));
+    }
     for (int64_t k = 0; k < n_prev; ++k) tail[static_cast<size_t>(k)] = static_cast<int32_t>(token_at(n - n_prev + k));
     std::copy_n(tail.begin(), n_prev, st.ple_prev.begin());
   }
@@ -1318,6 +1437,8 @@ void Transformer::ple_block(const Layer& L, std::span<const SeqBatch> seqs, int6
   for (size_t si = 0; si < seqs.size(); ++si) {
     float* hs = batch_rec_[si]->ple_conv.data() + L.ple_index * hist * D;
     const auto n = static_cast<int64_t>(seqs[si].tokens.size());
+    float* snap_hs = batch_snap_[si] != nullptr ? batch_snap_[si]->ple_conv.data() + L.ple_index * hist * D : nullptr;
+    const int64_t snap_end = batch_snap_t_[si] + 1;
     backend_.host_parallel_for(static_cast<size_t>(D), [&](size_t c0, size_t c1) {
       for (auto ch = static_cast<int64_t>(c0); ch < static_cast<int64_t>(c1); ++ch) {
         const float* wc = L.ple_conv_w.data() + ch * K;
@@ -1327,6 +1448,9 @@ void Transformer::ple_block(const Layer& L, std::span<const SeqBatch> seqs, int6
           for (int64_t k = 1; k < K; ++k) acc += x_at(t - (K - 1 - k) * dil) * wc[k];
           const float conv = acc / (1.0f + std::exp(-acc));
           row(res, r0 + t)[ch] += ple_g_[static_cast<size_t>((r0 + t) * D + ch)] + conv;
+        }
+        if (snap_hs != nullptr) {
+          for (int64_t e = 0; e < hist; ++e) snap_hs[e * D + ch] = x_at(snap_end - hist + e);
         }
         // Keep the last `hist` normalized inputs (reads run ahead of writes).
         for (int64_t e = 0; e < hist; ++e) hs[e * D + ch] = x_at(n - hist + e);
@@ -1822,6 +1946,24 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (moe_error_.ok() && dev_error.ok()) {
     // The recurrent states now hold every token of this batch.
     for (size_t i = 0; i < batch_rec_.size(); ++i) batch_rec_[i]->next_pos = batch_rec_end_[i];
+    // Snapshots: the sparse-attention keys are per token and per complete
+    // block, so the ones before the snapshot position are its share.
+    for (size_t i = 0; i < batch_snap_.size(); ++i) {
+      RecurrentState* snap = batch_snap_[i];
+      if (snap == nullptr) continue;
+      const RecurrentState& st = *batch_rec_[i];
+      const int64_t p = batch_snap_pos_[i], hd = config_.qsa.head_dim, kp = std::max<int64_t>(1, config_.qsa.kpool);
+      snap->idx_raw.resize(st.idx_raw.size());
+      snap->idx_pool.resize(st.idx_pool.size());
+      for (size_t q = 0; q < st.idx_raw.size(); ++q) {
+        const auto& raw = st.idx_raw[q];
+        const auto& pool = st.idx_pool[q];
+        snap->idx_raw[q].assign(raw.begin(), raw.begin() + std::min<int64_t>(static_cast<int64_t>(raw.size()), p * hd));
+        snap->idx_pool[q].assign(pool.begin(),
+                                 pool.begin() + std::min<int64_t>(static_cast<int64_t>(pool.size()), p / kp * hd));
+      }
+      snap->next_pos = static_cast<int32_t>(p);
+    }
   }
   batch_rec_.clear();
   if (!moe_error_.ok()) {
