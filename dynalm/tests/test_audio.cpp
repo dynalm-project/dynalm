@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "audio/mel.h"
+#include "audio/nemo_features.h"
 #include "audio/parakeet.h"
 #include "audio/speech_model.h"
 #include "audio/wav.h"
@@ -571,12 +572,35 @@ void test_tiny_parakeet() {
   check(!(*loaded)->transcribe(std::vector<float>(100, 0.0f), {}).ok(), "too-short audio is an error");
   std::filesystem::remove_all(dir);
 }
+
+// Values from PyTorch 2.16: torch.randn(n, generator=torch.Generator().manual_seed(n)).
+void test_torch_randn() {
+  struct Case {
+    uint64_t n;
+    float first[3], last[3];
+  };
+  const Case cases[] = {
+      {1000, {-0.530559003f, -1.12997079f, -0.673383474f}, {1.62402606f, 2.40617418f, 1.17847562f}},
+      {16000, {0.663022876f, 1.33666277f, -1.31385195f}, {-0.837384641f, 1.61252224f, -0.209181935f}},
+      {37, {-0.0938475206f, -0.495990664f, 0.962138414f}, {0.808045447f, 2.52630162f, 2.52774739f}},
+  };
+  for (const Case& c : cases) {
+    const std::vector<float> v = audio::torch_randn(c.n, c.n);
+    double err = 0;
+    for (int i = 0; i < 3; ++i) {
+      err = std::max(err, static_cast<double>(std::fabs(v[static_cast<size_t>(i)] - c.first[i])));
+      err = std::max(err, static_cast<double>(std::fabs(v[c.n - 3 + static_cast<size_t>(i)] - c.last[i])));
+    }
+    check(err < 1e-6, "torch.randn(" + std::to_string(c.n) + ") reproduced (max difference " + std::to_string(err) + ")");
+  }
+}
 }  // namespace
 
 int main() {
   test_wav();
   test_resample();
   test_mel();
+  test_torch_randn();
   test_tiny_whisper();
   test_tiny_parakeet();
   if (failures != 0) {

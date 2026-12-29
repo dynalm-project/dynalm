@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "dynacore/cpu/qmm.h"
+#include "dynacore/tensor/fp16.h"
 #include "dynacore/tensor/tensor.h"
 
 namespace dynalm::audio {
@@ -59,7 +60,69 @@ F32Weight::F32Weight(std::span<const float> w, int64_t n, int64_t k, std::span<c
   }
 }
 
+F32Weight::F32Weight(std::vector<uint16_t> bf16_rows, int64_t n, int64_t k, std::span<const float> bias)
+    : n_(n), k_(k), bf16_(std::move(bf16_rows)), bias_(bias.begin(), bias.end()) {}
+
+namespace {
+
+// bf16 weight rows: y [m, n] = x W^T + bias. Few rows: dot products straight
+// from bf16. Otherwise (SME): per 32-row weight panel, widen to fp32 in the
+// k-major panel layout, then multiply every x panel by it.
+void apply_bf16(const uint16_t* w, const float* bias, int64_t n, int64_t k, const float* x, int64_t m, float* y,
+                ThreadPool& pool) {
+  const qmm::SmeGemm* sme = qmm::sme_gemm();
+  if (sme == nullptr || m < 8) {
+    pool.parallel_for(static_cast<size_t>(n), 16, [&](size_t j0, size_t j1) {
+      std::vector<float> row(static_cast<size_t>(k));
+      for (auto j = static_cast<int64_t>(j0); j < static_cast<int64_t>(j1); ++j) {
+        const uint16_t* wr = w + j * k;
+        for (int64_t i = 0; i < k; ++i) row[static_cast<size_t>(i)] = bf16_to_fp32(wr[i]);
+        for (int64_t r = 0; r < m; ++r) {
+          const float* xr = x + r * k;
+          float acc = 0;
+          for (int64_t i = 0; i < k; ++i) acc += xr[i] * row[static_cast<size_t>(i)];
+          y[r * n + j] = acc + (bias != nullptr ? bias[j] : 0.0f);
+        }
+      }
+    });
+    return;
+  }
+  const int64_t mp = (m + P - 1) / P, np = (n + P - 1) / P;
+  t_xpan.resize(static_cast<size_t>(mp * P * k));
+  pack(*sme, x, m, k, t_xpan.data(), pool);
+  const float* xp = t_xpan.data();
+  pool.parallel_for(static_cast<size_t>(np), 1, [&](size_t b, size_t e) {
+    thread_local std::vector<float> wp;
+    wp.resize(static_cast<size_t>(P * k));
+    for (size_t jt = b; jt < e; ++jt) {
+      const auto j = static_cast<int64_t>(jt);
+      const int cols = static_cast<int>(std::min<int64_t>(P, n - j * P));
+      for (int64_t kk = 0; kk < k; ++kk) {
+        float* dst = wp.data() + kk * P;
+        for (int c = 0; c < cols; ++c) dst[c] = bf16_to_fp32(w[(j * P + c) * k + kk]);
+        for (int c = cols; c < P; ++c) dst[c] = 0.0f;
+      }
+      for (int64_t i = 0; i < mp; ++i) {
+        const int rows = static_cast<int>(std::min<int64_t>(P, m - i * P));
+        float* yb = y + i * P * n + j * P;
+        sme->block(xp + i * P * k, wp.data(), k, yb, n, rows, cols);
+        if (bias != nullptr) {
+          for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) yb[r * n + c] += bias[j * P + c];
+          }
+        }
+      }
+    }
+  });
+}
+
+}  // namespace
+
 void F32Weight::apply(const float* x, int64_t m, float* y, Device& dev, ThreadPool& pool) const {
+  if (!bf16_.empty()) {
+    apply_bf16(bf16_.data(), bias_.empty() ? nullptr : bias_.data(), n_, k_, x, m, y, pool);
+    return;
+  }
   const qmm::SmeGemm* sme = qmm::sme_gemm();
   if (panels_ && sme != nullptr) {
     t_xpan.resize(static_cast<size_t>((m + P - 1) / P * P * k_));
