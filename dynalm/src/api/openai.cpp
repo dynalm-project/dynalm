@@ -179,10 +179,26 @@ Status read_image_url(const json::Value& part, std::vector<std::string>& images)
   return Status::Ok();
 }
 
-// Message content: a string, or an array of {"type": "text", "text": ...}
-// and {"type": "image_url", ...} parts. Each image becomes a kMediaMarker
-// in the text, in order.
-Status read_content(const json::Value& c, std::string& out, std::vector<std::string>* images = nullptr) {
+// An input_audio part (OpenAI's form): {"input_audio": {"data": base64, "format": "wav"}}.
+Status read_input_audio(const json::Value& part, std::vector<std::string>& audio) {
+  const json::Value* ia = part.find("input_audio");
+  const json::Value* data = ia && ia->is_object() ? ia->find("data") : nullptr;
+  if (!data || !data->is_string()) return bad("an input_audio part needs 'input_audio': {'data': base64, 'format': 'wav'}");
+  if (const json::Value* fmt = ia->find("format"); fmt && fmt->is_string() && fmt->as_string() != "wav") {
+    return bad("input_audio: only the wav format is supported (convert with: ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav)");
+  }
+  ENGINE_ASSIGN_OR_RETURN(std::string bytes, base64_decode(data->as_string()));
+  if (bytes.empty()) return bad("input_audio: empty audio");
+  audio.push_back(std::move(bytes));
+  return Status::Ok();
+}
+
+// Message content: a string, or an array of {"type": "text", "text": ...},
+// {"type": "image_url", ...} and {"type": "input_audio", ...} parts. Each
+// image becomes a kMediaMarker and each audio clip a kAudioMarker in the
+// text, in order.
+Status read_content(const json::Value& c, std::string& out, std::vector<std::string>* images = nullptr,
+                    std::vector<std::string>* audio = nullptr) {
   if (c.is_string()) {
     out = c.as_string();
     return Status::Ok();
@@ -196,9 +212,14 @@ Status read_content(const json::Value& c, std::string& out, std::vector<std::str
       out += kMediaMarker;
       continue;
     }
+    if (type && type->is_string() && type->as_string() == "input_audio" && audio != nullptr) {
+      ENGINE_RETURN_IF_ERROR(read_input_audio(part, *audio));
+      out += kAudioMarker;
+      continue;
+    }
     const json::Value* text = part.find("text");
     if (!type || !type->is_string() || type->as_string() != "text" || !text || !text->is_string()) {
-      return bad(images != nullptr ? "only text and image_url content parts are supported"
+      return bad(images != nullptr ? "only text, image_url and input_audio content parts are supported"
                                    : "only text content parts are supported");
     }
     out += text->as_string();
@@ -249,7 +270,7 @@ Result<CompletionRequest> parse_chat_request(const json::Value& body, int32_t de
     }
     const json::Value* content = m.find("content");
     if (!content) return bad("each message needs 'content'");
-    ENGINE_RETURN_IF_ERROR(read_content(*content, cm.content, &cm.images));
+    ENGINE_RETURN_IF_ERROR(read_content(*content, cm.content, &cm.images, &cm.audio));
     r.messages.push_back(std::move(cm));
   }
   // llama.cpp's reasoning_format: "none" keeps the think block in the content.

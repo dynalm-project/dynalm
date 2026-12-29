@@ -382,8 +382,10 @@ inline std::vector<uint8_t> tiny_model_gguf(const TinyModelSpec& m = {}) { retur
 // widths 64 / 96 / 64 / 96; per-layer inputs of 8; layer output scales; final
 // soft-cap 30. Tokenizer: gemma4 (SentencePiece-style BPE): the 256 <0xXX>
 // byte tokens, U+2581, "a" "b" "c", merges "a b", "▁ ab", and "\n\n" whole;
-// the image markers <|image> <image|> <|image|>.
-inline std::vector<std::string> tiny_gemma4_tokens() {
+// the image markers <|image> <image|> <|image|>; `with_audio`: the audio
+// markers <|audio> <audio|> <|audio|> appended (the default vocabulary, and so
+// the default model's weights, are unchanged).
+inline std::vector<std::string> tiny_gemma4_tokens(bool with_audio = false) {
   std::vector<std::string> toks = {"<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>", "<|image>", "<image|>",
                                    "<|image|>"};
   for (int b = 0; b < 256; ++b) {
@@ -392,12 +394,16 @@ inline std::vector<std::string> tiny_gemma4_tokens() {
     toks.emplace_back(name);
   }
   for (const char* s : {"\xE2\x96\x81", "a", "b", "c", "ab", "\xE2\x96\x81" "ab", "\n", "\n\n", "x", "y", "z"}) toks.emplace_back(s);
+  if (with_audio) {
+    for (const char* s : {"<|audio>", "<audio|>", "<|audio|>"}) toks.emplace_back(s);
+  }
   return toks;
 }
 // embedding2: the EmbeddingGemma-2 variant (gemma-embedding2): bidirectional,
 // mean pooling, KV heads 2 on the sliding layers and 1 on the global ones, no
 // KV sharing, per-layer inputs without a token table, `output` [48, hidden].
-inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2 = false) {
+// with_audio: the audio markers in the vocabulary (see tiny_gemma4_tokens).
+inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2 = false, bool with_audio = false) {
   GgufWriter w;
   const std::string a = embedding2 ? "gemma-embedding2" : "gemma4";
   constexpr uint64_t L = 4, H = 64, NH = 2, NKV = 1, HDG = 32, HDL = 16, PD = 8;
@@ -430,10 +436,13 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
   w.kv_u32(a + ".attention.shared_kv_layers", embedding2 ? 0 : 2);
   w.kv_u32(a + ".embedding_length_per_layer_input", PD);
   w.kv_bools(a + ".attention.sliding_window_pattern", {true, false, true, false});
-  const std::vector<std::string> toks = tiny_gemma4_tokens();
+  const std::vector<std::string> toks = tiny_gemma4_tokens(with_audio);
   std::vector<int32_t> types(toks.size(), 1);
   for (size_t i = 0; i < 9; ++i) types[i] = 3;
   for (size_t i = 9; i < 9 + 256; ++i) types[i] = 6;  // byte tokens
+  if (with_audio) {
+    for (size_t i = toks.size() - 3; i < toks.size(); ++i) types[i] = 3;  // the audio markers: control tokens
+  }
   w.kv_str("tokenizer.ggml.model", "gemma4");
   w.kv_strs("tokenizer.ggml.tokens", toks);
   w.kv_i32s("tokenizer.ggml.token_type", types);
@@ -495,7 +504,11 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
 // A tiny gemma4v mmproj for tiny_gemma4_gguf (projection to 64): patch 4,
 // width 32 (2 heads of 16), FFN 64, 2 layers, 3 x 3 pooling, x / y position
 // tables of 32; attn_q of layer 0 and the projection carry clamps.
-inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37) {
+// `with_audio`: a gemma4a audio encoder too (16 mels, conv channels 4 and 4,
+// width 32 in 2 heads of 16, FFN 64, 2 layers, depthwise kernel 5, projection
+// to 64; clamps on attn_q of layer 0, conv_pw1 of layer 1 and the input
+// projection), from its own random stream (the vision tensors are unchanged).
+inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool with_audio = false) {
   GgufWriter w;
   constexpr uint64_t E = 32, F = 64, PS = 4, SIDE = 32, P = 64, HD = 16;
   w.kv_str("general.architecture", "clip");
@@ -540,6 +553,59 @@ inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37) {
   w.tensor("mm.input_projection.weight", 8, {E, P}, q8_0_bytes(rnd(E * P, 0.2f)));
   w.tensor("mm.input_projection.output_min", 0, {1}, f32_bytes({-0.3f}));
   w.tensor("mm.input_projection.output_max", 0, {1}, f32_bytes({0.3f}));
+  if (with_audio) {
+    constexpr uint64_t M = 16, C0 = 4, C1 = 4, AH = 32, AF = 64, AHD = 16, K = 5;
+    w.kv_bool("clip.has_audio_encoder", true);
+    w.kv_str("clip.audio.projector_type", "gemma4a");
+    w.kv_u32("clip.audio.num_mel_bins", static_cast<uint32_t>(M));
+    w.kv_u32("clip.audio.embedding_length", static_cast<uint32_t>(AH));
+    w.kv_u32("clip.audio.feed_forward_length", static_cast<uint32_t>(AF));
+    w.kv_u32("clip.audio.block_count", 2);
+    w.kv_u32("clip.audio.attention.head_count", 2);
+    w.kv_u32("clip.audio.projection_dim", static_cast<uint32_t>(P));
+    Rng ar{seed + 1000};
+    auto arnd = [&](size_t n, float scale) {
+      std::vector<float> v(n);
+      for (float& x : v) x = ar.next() * scale;
+      return v;
+    };
+    auto aones = [&](size_t n) {
+      std::vector<float> v(n);
+      for (float& x : v) x = 1.0f + 0.1f * ar.next();
+      return v;
+    };
+    w.tensor("a.conv1d.0.weight", 0, {3, 3, 1, C0}, f32_bytes(arnd(9 * C0, 0.4f)));
+    w.tensor("a.conv1d.0.norm.weight", 0, {C0}, f32_bytes(aones(C0)));
+    w.tensor("a.conv1d.1.weight", 0, {3, 3, C0, C1}, f32_bytes(arnd(9 * C0 * C1, 0.3f)));
+    w.tensor("a.conv1d.1.norm.weight", 0, {C1}, f32_bytes(aones(C1)));
+    w.tensor("a.input_projection.weight", 0, {C1 * (M / 4), AH}, f32_bytes(arnd(C1 * (M / 4) * AH, 0.3f)));
+    for (int l = 0; l < 2; ++l) {
+      const std::string p = "a.blk." + std::to_string(l) + ".";
+      for (const char* n : {"ffn_norm", "ffn_post_norm", "ffn_norm_1", "ffn_post_norm_1", "attn_pre_norm", "attn_post_norm",
+                            "conv_norm", "norm_conv", "ln2"}) {
+        w.tensor(p + n + ".weight", 0, {AH}, f32_bytes(aones(AH)));
+      }
+      w.tensor(p + "per_dim_scale.weight", 0, {AHD}, f32_bytes(aones(AHD)));
+      for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out", "attn_k_rel", "conv_pw2"}) {
+        w.tensor(p + n + ".weight", 8, {AH, AH}, q8_0_bytes(arnd(AH * AH, 0.25f)));
+      }
+      w.tensor(p + "conv_pw1.weight", 8, {AH, 2 * AH}, q8_0_bytes(arnd(AH * 2 * AH, 0.25f)));
+      w.tensor(p + "conv_dw.weight", 0, {K, AH}, f32_bytes(arnd(K * AH, 0.4f)));
+      for (const char* sfx : {"", "_1"}) {
+        w.tensor(p + "ffn_up" + sfx + ".weight", 8, {AH, AF}, q8_0_bytes(arnd(AH * AF, 0.25f)));
+        w.tensor(p + "ffn_down" + sfx + ".weight", 8, {AF, AH}, q8_0_bytes(arnd(AF * AH, 0.2f)));
+      }
+    }
+    w.tensor("a.blk.0.attn_q.input_min", 0, {1}, f32_bytes({-1.0f}));
+    w.tensor("a.blk.0.attn_q.input_max", 0, {1}, f32_bytes({1.0f}));
+    w.tensor("a.blk.1.conv_pw1.output_min", 0, {1}, f32_bytes({-0.8f}));
+    w.tensor("a.blk.1.conv_pw1.output_max", 0, {1}, f32_bytes({0.8f}));
+    w.tensor("a.pre_encode.out.weight", 8, {AH, P}, q8_0_bytes(arnd(AH * P, 0.25f)));
+    w.tensor("a.pre_encode.out.bias", 0, {P}, f32_bytes(arnd(P, 0.1f)));
+    w.tensor("mm.a.input_projection.weight", 8, {P, P}, q8_0_bytes(arnd(P * P, 0.2f)));
+    w.tensor("mm.a.input_projection.input_min", 0, {1}, f32_bytes({-2.0f}));
+    w.tensor("mm.a.input_projection.input_max", 0, {1}, f32_bytes({2.0f}));
+  }
   return w.bytes();
 }
 
