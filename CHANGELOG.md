@@ -3,6 +3,16 @@
 ## [Unreleased]
 
 ### Added
+- Text to speech with Qwen3-TTS 12 Hz CustomVoice (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`) on the
+  CPU in fp32, from its Hugging Face folder: `dynalm speak <folder> "text" --voice ryan --language
+  english [--instruct "..."]` and `dynalm serve --tts <folder>` (`/v1/audio/speech` with `voice`,
+  `instructions`, `language`). The talker, the code predictor and the 12 Hz codec decoder are
+  written in C++; codes are sampled as the reference does (temperature 0.9, top-k 50, repetition
+  penalty 1.05), or greedily with `--greedy`. Against `qwen-tts` 0.1.1: text token ids equal on 6 of
+  6 texts; greedy codes identical on 5 of 5 texts (248 frames; English, Chinese, an instruction);
+  codec decoder audio SNR 111 to 115 dB; Whisper round trip 0 word errors. Speed about 0.75x real
+  time against the reference's 0.62x to 0.66x (uncontrolled: load average 4 to 5). Details:
+  [docs/perf/tts-qwen3-2026-12.md](docs/perf/tts-qwen3-2026-12.md).
 - EmbeddingGemma-2 (`gemma-embedding2`, CPU, `/v1/embeddings`): a bidirectional Gemma 4 encoder with
   per-layer KV head counts, per-layer inputs from the embedding's projection, mean pooling and its
   `output` projection (768 values). llama.cpp's symmetric sliding window (|distance| <= n_swa / 2) is

@@ -1100,7 +1100,7 @@ Result<std::vector<int32_t>> Qwen3TtsModel::generate_codes(std::string_view inpu
       float& v = logits[static_cast<size_t>(t)];
       v = v < 0 ? v * m.rep_penalty : v / m.rep_penalty;
     }
-    for (int i = m.vocab - 1024; i < m.vocab; ++i) {
+    for (int i = std::max(0, m.vocab - 1024); i < m.vocab; ++i) {
       if (i != m.codec_eos) logits[static_cast<size_t>(i)] = -INFINITY;
     }
     if (step < 2) logits[static_cast<size_t>(m.codec_eos)] = -INFINITY;

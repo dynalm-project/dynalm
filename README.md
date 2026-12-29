@@ -203,6 +203,8 @@ dynalm models --available                                                       
   and Cohere Transcribe 2.0 from their Hugging Face folders.
 - **Text to speech** (`dynalm speak`, `/v1/audio/speech`, CPU): Kokoro-82M from its PyTorch
   checkpoint and voice files, with English text through a port of misaki's lexicon rules.
+  Qwen3-TTS 12 Hz CustomVoice (1.7B) from its Hugging Face folder: 9 built-in speakers, 10
+  languages and style instructions.
 - **Audio input** (CPU): Gemma 4 E2B / E4B with their mmproj (`--audio`, `input_audio` parts).
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.
 - **Quantizations:** Q2_K to Q8_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS,

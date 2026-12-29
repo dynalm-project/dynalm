@@ -365,7 +365,7 @@ real time). `dynalm serve --stt MODEL` serves the same model at
 
 ## Text to speech
 
-### `dynalm speak`: text to audio (Kokoro-82M)
+### `dynalm speak`: text to audio (Kokoro-82M, Qwen3-TTS)
 
 ```bash
 hf download hexgrad/Kokoro-82M config.json kokoro-v1_0.pth voices/af_heart.pt --local-dir kokoro   # 330 MB
@@ -402,6 +402,37 @@ sentences the phonemes equal misaki's, and the audio matches the reference to a 
 Long text is split into pieces of at most 510 phonemes at sentence ends. `<text>` can be `-` to read
 standard input. `dynalm serve --tts FOLDER` serves the same model at `POST /v1/audio/speech`
 ([api.md](api.md)).
+
+### `dynalm speak` with Qwen3-TTS (12 Hz CustomVoice)
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir qwen3-tts   # 4.2 GB
+dynalm speak qwen3-tts "Hello! This is DynaLM speaking." --voice ryan --language english -o hello.wav
+dynalm speak qwen3-tts "I can't believe it worked." --instruct "Speak with excitement" -o excited.wav
+```
+
+The model is a Hugging Face folder of `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (the 0.6B CustomVoice folder has the same layout but was not tested):
+`config.json`, `generation_config.json`, `model.safetensors`, the text tokenizer (`vocab.json`,
+`merges.txt`, `tokenizer_config.json`) and `speech_tokenizer/` (the 12 Hz codec). No Python is needed.
+It runs on the CPU in fp32 (6.9 GB of weights for the 1.7B model): a Qwen3 talker predicts the first
+of 16 codebooks per 80 ms frame, a 5-layer code predictor the other 15, and the codec decoder turns
+the codes into 24 kHz mono audio. Only the CustomVoice models (built-in speakers) are supported, not
+the Base (voice cloning) or VoiceDesign models.
+
+| Option | Meaning |
+|---|---|
+| `--voice NAME` | a speaker from `config.json` (default `ryan`); `--voices` lists them |
+| `--language L` | `auto` (default), `english`, `chinese`, `japanese`, `korean`, `german`, `french`, ... |
+| `--instruct TEXT` | a style instruction, for example `"Speak slowly and warmly"` (1.7B models) |
+| `--greedy` | pick the most likely codes instead of sampling (repeatable output) |
+| `--seed N` | sampling seed (default: random) |
+| `--dump-codes FILE`, `--codes FILE` | write the generated codes, or decode given codes (`[frames][16]` int32) |
+
+Sampling uses `generation_config.json` as the reference package does (temperature 0.9, top-k 50,
+repetition penalty 1.05). With `--greedy` the codes equal the `qwen-tts` 0.1.1 reference's, and the
+codec decoder's audio matches it to an SNR above 110 dB
+([perf/tts-qwen3-2026-12.md](perf/tts-qwen3-2026-12.md)). `--speed` is not supported (use an
+instruction). The whole text is spoken in one pass, without streaming.
 
 ### `dynalm serve`
 
@@ -441,7 +472,7 @@ dynalm serve <model> [options]
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
 | `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
 | `--stt MODEL` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a Whisper `ggml-*.bin` file, or a Parakeet TDT or Cohere Transcribe folder (see [Speech to text](#speech-to-text)). `--whisper` is the same. CPU only |
-| `--tts MODEL` | Also serve text to speech at `POST /v1/audio/speech`: a Kokoro-82M folder (see [Text to speech](#text-to-speech)). CPU only |
+| `--tts MODEL` | Also serve text to speech at `POST /v1/audio/speech`: a Kokoro-82M or Qwen3-TTS 12 Hz CustomVoice folder (see [Text to speech](#text-to-speech)). CPU only |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 
