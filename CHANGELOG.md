@@ -12,6 +12,12 @@
   of 1e-5; against llama.cpp b13759 the teacher-forced logits after an image have mean KL 0.00094
   with the same top token at 70 of 70 positions, and 56 greedy tokens are identical. Images skip the
   prefix cache and speculative drafting. PNG, JPEG, BMP, GIF and TGA decode with stb_image.
+- Image input for Qwen4-35B-A3B (`qwen4exp`, CPU) with its mmproj (also `qwen3vl_merger`): image
+  rows take interleaved M-RoPE positions, and the sparse-attention block keys take their first
+  token's image position, as in llama.cpp. Against llama.cpp b13759 (UD-Q4_K_M, F16 mmproj, experts
+  from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
+  0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
+  prompt (Qwen4's text gap to llama.cpp).
 - Prompt prefix reuse for Gated DeltaNet models (Qwen4 `qwen4exp`, Qwen3-Next). Until now the
   prefix cache was off for them, so each chat turn computed the whole history again. The engine
   now keeps up to 8 checkpoints of the recurrent state: at the last block boundary before a

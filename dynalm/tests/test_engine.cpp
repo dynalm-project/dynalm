@@ -1484,6 +1484,89 @@ void test_qwen3vl_image_rows(const std::filesystem::path& dir) {
   for (float v : one) CHECK(std::isfinite(v));
 }
 
+// qwen4exp with image rows (interleaved M-RoPE, hyper-connections, PLE): 1 x 1
+// rows equal to the token embeddings give bit-identical logits to the text
+// (same token ids, so the PLE hashes agree); a 3 x 2 image prefilled in chunks
+// == one pass (to rounding); and the image positions matter (a 6 x 1 grid of
+// the same rows gives other logits).
+void test_qwen4exp_image_rows(const std::filesystem::path& dir) {
+  test::TinyQwen4ExpSpec spec;
+  spec.ple = true;
+  const std::string path = (dir / "tiny-q4x-img.gguf").string();
+  CHECK(test::write_file(path, test::tiny_qwen4exp_gguf(spec)));
+  auto mdl = load_model(path);
+  CHECK(mdl.ok());
+  const ModelConfig& mc = (*mdl)->config;
+  CHECK(mc.rope.mrope() && mc.rope.mrope_interleaved && mc.input_embedding_width() == mc.hidden_size);
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto t = Transformer::create(mc, (*mdl)->weights, **dev, 64, 512);
+  CHECK(t.ok());
+  KernelPlan base = KernelPlan::defaults();
+  base.int8_decode_max_rows = 0;
+  (*t)->set_kernel_base(base);
+  auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 64), **dev);
+  CHECK(kv.ok());
+  const int64_t H = mc.hidden_size, V = mc.vocab_size;
+  std::vector<TokenId> prompt;
+  for (int i = 0; i < 24; ++i) prompt.push_back(static_cast<TokenId>(3 + (i * 7) % 40));
+  uint64_t seq = 100;
+  auto forward = [&](const MediaInput* media, size_t chunk) {
+    KvBlockTable table(**kv);
+    CHECK(table.reserve(static_cast<int64_t>(prompt.size())).ok());
+    std::vector<float> logits(static_cast<size_t>(V));
+    ++seq;
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      SeqBatch sb{std::span(prompt).subspan(b, n), static_cast<int32_t>(b), table.block_table(), true, 1};
+      sb.media = media;
+      sb.seq_id = seq;
+      CHECK((*t)->forward_batch({&sb, 1}, **kv, logits).ok());
+    }
+    (*t)->release_recurrent(seq);
+    return logits;
+  };
+  const TensorView& te = (*t)->token_embedding();
+  auto embed_row = [&](TokenId id, float* out) {
+    CHECK(dequantize_row(te.dtype(), static_cast<const std::byte*>(te.data()) + id * dtype_row_bytes(te.dtype(), H),
+                         out, H));
+  };
+  const std::vector<float> text = forward(nullptr, prompt.size());
+  MediaInput same;
+  same.width = H;
+  for (int32_t p : {3, 11}) {
+    MediaSegment s;
+    s.start = p;
+    s.grid_w = s.grid_h = 1;
+    s.embd.resize(static_cast<size_t>(H));
+    embed_row(prompt[static_cast<size_t>(p)], s.embd.data());
+    same.segments.push_back(std::move(s));
+  }
+  CHECK(forward(&same, prompt.size()) == text);
+  MediaInput img;
+  img.width = H;
+  MediaSegment s;
+  s.start = 5;
+  s.grid_w = 3;
+  s.grid_h = 2;
+  s.embd.resize(static_cast<size_t>(6 * H));
+  for (size_t i = 0; i < s.embd.size(); ++i) s.embd[i] = 0.4f * std::cos(0.07f * static_cast<float>(i));
+  img.segments.push_back(s);
+  const std::vector<float> one = forward(&img, prompt.size());
+  const auto [lo, hi] = std::minmax_element(one.begin(), one.end());
+  for (size_t chunk : {size_t{4}, size_t{7}}) {
+    const std::vector<float> c = forward(&img, chunk);
+    float worst = 0;
+    for (size_t i = 0; i < c.size(); ++i) worst = std::max(worst, std::abs(c[i] - one[i]));
+    CHECK(worst <= 1e-4f * (*hi - *lo));
+  }
+  MediaInput flat = img;
+  flat.segments[0].grid_w = 6;
+  flat.segments[0].grid_h = 1;
+  CHECK(forward(&flat, prompt.size()) != one);
+}
+
 // Image input end to end: a tiny qwen3vl model with a tiny qwen3vl_merger
 // mmproj. The vision rows match tools/ref_qwen3vl.py (an fp64 NumPy port of
 // llama.cpp's qwen3vl mtmd graph) on fixed pixels; a chat request with a BMP
@@ -3362,8 +3445,9 @@ int main() {
     test_image_preprocessing();
     test_qwen3vl_image_rows(dir);
     test_vision_engine(dir);
+    test_qwen4exp_image_rows(dir);
     std::printf("  image input (Qwen3-VL): M-RoPE kernel == formula, image positions, sizing and resize, image rows "
-                "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs\n");
+                "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
