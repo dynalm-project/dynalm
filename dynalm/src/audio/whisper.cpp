@@ -9,11 +9,10 @@
 #include <map>
 #include <random>
 
-#include "api/json.h"
+#include "audio/f32_gemm.h"
 #include "audio/mel.h"
 #include "audio/wav.h"
 #include "dynacore/attention/paged_kv.h"
-#include "dynacore/cpu/qmm.h"
 #include "dynacore/device/device_registry.h"
 #include "dynacore/hardware/cpu_info.h"
 #include "dynacore/memory/mapped_file.h"
@@ -87,27 +86,6 @@ struct KvBuffer {
 
 std::span<const std::string_view> whisper_languages() { return kLanguages; }
 
-json::Value transcript_json(const Transcript& t, bool verbose) {
-  json::Object o;
-  o["text"] = t.text;
-  if (verbose) {
-    o["task"] = "transcribe";
-    o["language"] = t.language;
-    o["duration"] = t.audio_seconds;
-    json::Array segs;
-    int64_t id = 0;
-    for (const TranscriptSegment& s : t.segments) {
-      json::Object so;
-      so["id"] = id++;
-      so["start"] = s.start;
-      so["end"] = s.end;
-      so["text"] = s.text;
-      segs.emplace_back(std::move(so));
-    }
-    o["segments"] = std::move(segs);
-  }
-  return o;
-}
 
 bool is_whisper_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -166,10 +144,6 @@ struct WhisperModel::Impl {
   // Bidirectional attention of n rows over themselves, [n, heads * hd] fp32:
   // per head, S = Q K^T and O = softmax(S) V as matmuls (the device's GEMM
   // path; its attention kernel serves decode-shaped batches).
-  // y [m, n] = x [m, k] w [n, k]^T, both fp32: the SME panel GEMM when the
-  // CPU has one (the device's matmul takes fp32 weights on its generic path).
-  void gemm_f32(const float* x, const float* w, float* y, int64_t m, int64_t n, int64_t k);
-  std::vector<float> xpan, wpan;
   void full_attention(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
                       std::vector<float>& out, int64_t n, int32_t heads);
   Status load(const std::string& path, int threads);
@@ -338,7 +312,7 @@ Status WhisperModel::Impl::load(const std::string& path, int threads) {
   }
   wtype_name = std::string(dtype_name(enc.empty() ? d_te.dtype() : enc[0].q_w.dtype()));
 
-  if (threads <= 0) threads = cpu_info().performance_cores > 0 ? cpu_info().performance_cores : cpu_info().physical_cores;
+  if (threads <= 0) threads = default_speech_threads();
   pool = std::make_unique<ThreadPool>(std::max(threads, 1));
   ENGINE_ASSIGN_OR_RETURN(dev, create_device(DeviceKind::kCpu, *pool));
   for (const auto& [name, t] : tensors) {
@@ -381,34 +355,6 @@ Status WhisperModel::Impl::load(const std::string& path, int threads) {
   return Status::Ok();
 }
 
-void WhisperModel::Impl::gemm_f32(const float* x, const float* w, float* y, int64_t m, int64_t n, int64_t k) {
-  const qmm::SmeGemm* sme = qmm::sme_gemm();
-  if (sme == nullptr) {
-    dev->matmul(f32_view(const_cast<float*>(x), m, k), f32_view(const_cast<float*>(w), n, k), nullptr, f32_view(y, m, n));
-    return;
-  }
-  constexpr int64_t P = qmm::kSmePanel;
-  const int64_t mp = (m + P - 1) / P, np = (n + P - 1) / P;
-  xpan.resize(static_cast<size_t>(mp * P * k));
-  wpan.resize(static_cast<size_t>(np * P * k));
-  pool->parallel_for(static_cast<size_t>(mp + np), 1, [&](size_t b, size_t e) {
-    for (size_t i = b; i < e; ++i) {
-      if (static_cast<int64_t>(i) < mp) {
-        sme->pack_x(x, k, m, k, static_cast<int64_t>(i) * P, xpan.data() + static_cast<int64_t>(i) * P * k);
-      } else {
-        const int64_t j = static_cast<int64_t>(i) - mp;
-        sme->pack_x(w, k, n, k, j * P, wpan.data() + j * P * k);
-      }
-    }
-  });
-  pool->parallel_for(static_cast<size_t>(mp * np), 1, [&](size_t b, size_t e) {
-    for (size_t it = b; it < e; ++it) {
-      const int64_t i = static_cast<int64_t>(it) / np, j = static_cast<int64_t>(it) % np;
-      sme->block(xpan.data() + i * P * k, wpan.data() + j * P * k, k, y + i * P * n + j * P, n,
-                 static_cast<int>(std::min<int64_t>(P, m - i * P)), static_cast<int>(std::min<int64_t>(P, n - j * P)));
-    }
-  });
-}
 
 void WhisperModel::Impl::full_attention(const std::vector<float>& q, const std::vector<float>& k,
                                         const std::vector<float>& v, std::vector<float>& out, int64_t n,
@@ -428,7 +374,7 @@ void WhisperModel::Impl::full_attention(const std::vector<float>& q, const std::
         }
       }
     });
-    gemm_f32(qh.data(), kh.data(), s.data(), n, n, hd);
+    gemm_f32(qh.data(), kh.data(), s.data(), n, n, hd, *dev, *pool);
     pool->parallel_for(static_cast<size_t>(n), 16, [&](size_t r0, size_t r1) {
       for (auto r = static_cast<int64_t>(r0); r < static_cast<int64_t>(r1); ++r) {
         float* row = s.data() + r * n;
@@ -440,7 +386,7 @@ void WhisperModel::Impl::full_attention(const std::vector<float>& q, const std::
         for (int64_t j = 0; j < n; ++j) row[j] *= inv;
       }
     });
-    gemm_f32(s.data(), vt.data(), oh.data(), n, hd, n);
+    gemm_f32(s.data(), vt.data(), oh.data(), n, hd, n, *dev, *pool);
     pool->parallel_for(static_cast<size_t>(n), 64, [&](size_t r0, size_t r1) {
       for (auto r = static_cast<int64_t>(r0); r < static_cast<int64_t>(r1); ++r) {
         std::memcpy(out.data() + r * d + h * hd, oh.data() + r * hd, static_cast<size_t>(hd) * sizeof(float));

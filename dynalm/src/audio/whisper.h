@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "api/json.h"
+#include "audio/speech_model.h"
 #include "dynacore/base/status.h"
 #include "common/core.h"
 
@@ -36,41 +36,21 @@ struct WhisperHparams {
   int32_t ftype = 0;
 };
 
-struct TranscribeOptions {
-  std::string language = "auto";  // ISO code ("en"), or "auto" to detect from the first window
-  bool translate = false;         // translate to English instead of transcribing
-  bool temperature_fallback = true;  // re-decode failed windows at higher temperatures (whisper-cli's default)
-};
-
-struct TranscriptSegment {
-  double start = 0, end = 0;  // seconds
-  std::string text;
-};
-
-struct Transcript {
-  std::string language;
-  std::string text;
-  std::vector<TranscriptSegment> segments;
-  double audio_seconds = 0;
-  int32_t tokens = 0;     // generated text tokens
-  int32_t fallbacks = 0;  // temperature fallback rounds
-  double mel_ms = 0, encode_ms = 0, decode_ms = 0;
-};
-
-class WhisperModel {
+class WhisperModel final : public SpeechModel {
  public:
   // `threads` <= 0: the performance cores.
   static Result<std::unique_ptr<WhisperModel>> load(const std::string& path, int threads = 0);
-  ~WhisperModel();
+  ~WhisperModel() override;
   WhisperModel(const WhisperModel&) = delete;
   WhisperModel& operator=(const WhisperModel&) = delete;
 
   // 16 kHz mono samples. One call at a time per model (serialized).
-  Result<Transcript> transcribe(std::span<const float> pcm16k, const TranscribeOptions& opts);
+  Result<Transcript> transcribe(std::span<const float> pcm16k, const TranscribeOptions& opts) override;
+  std::string_view family() const override { return "whisper"; }
 
   const WhisperHparams& hparams() const;
-  std::string_view weight_type() const;  // "f16", "q8_0", ...
-  int64_t weight_bytes() const;
+  std::string_view weight_type() const override;  // "f16", "q8_0", ...
+  int64_t weight_bytes() const override;
   bool multilingual() const;
 
   // Checks and tools: the log-mel of `pcm16k` ([n_mel][n_len]), and the
@@ -93,10 +73,6 @@ class WhisperModel {
 
 // The 100 Whisper language codes in token order ("en", "zh", ...).
 std::span<const std::string_view> whisper_languages();
-
-// OpenAI transcription response: {"text"} or, `verbose`, verbose_json
-// (task, language, duration, segments).
-json::Value transcript_json(const Transcript& t, bool verbose);
 
 // True when the file at `path` starts like a whisper.cpp ggml model.
 bool is_whisper_file(const std::string& path);
