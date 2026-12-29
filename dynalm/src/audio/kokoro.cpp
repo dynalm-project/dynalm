@@ -460,7 +460,7 @@ struct KokoroModel::Impl {
     // Residual branch.
     std::vector<float> r = x;
     run_adain(b.norm1, r, t, s);
-    for (float& v : r) v = leaky(v, 0.2f);
+    for (float& z : r) z = leaky(z, 0.2f);
     int64_t tr = t;
     if (b.upsample) {  // depthwise transposed conv, stride 2, output 2t
       const int c = b.din;
@@ -481,7 +481,7 @@ struct KokoroModel::Impl {
     int64_t t1 = 0, t2 = 0;
     r = run_conv(b.conv1, r, tr, t1);
     run_adain(b.norm2, r, t1, s);
-    for (float& v : r) v = leaky(v, 0.2f);
+    for (float& z : r) z = leaky(z, 0.2f);
     r = run_conv(b.conv2, r, t1, t2);
     // Shortcut.
     std::vector<float> sc;
@@ -495,8 +495,8 @@ struct KokoroModel::Impl {
       int64_t ts = 0;
       sc = run_conv(b.conv1x1, sc, b.upsample ? 2 * t : t, ts);
     }
-    const float k = 1.0f / std::sqrt(2.0f);
-    for (size_t i = 0; i < r.size(); ++i) r[i] = (r[i] + sc[i]) * k;
+    const float rs2 = 1.0f / std::sqrt(2.0f);
+    for (size_t i = 0; i < r.size(); ++i) r[i] = (r[i] + sc[i]) * rs2;
     t_out = t2;
     return r;
   }
@@ -590,8 +590,8 @@ Status KokoroModel::Impl::load(const std::string& path, int threads) {
   for (const auto& d : rb_dil) {
     if (d.size() != 3) return Unsupported("kokoro: resblock dilations must have 3 entries");
   }
-  if (const json::Value* v = cfg.find("vocab"); v != nullptr && v->is_object()) {
-    for (const auto& [key, val] : v->as_object()) {
+  if (const json::Value* voc = cfg.find("vocab"); voc != nullptr && voc->is_object()) {
+    for (const auto& [key, val] : voc->as_object()) {
       size_t i = 0;
       const char32_t cp = key.empty() ? 0 : next_cp(key, i);
       if (i != key.size() || !val.is_number()) return Corrupt("kokoro: vocab keys must be single characters");
@@ -823,8 +823,8 @@ Result<std::vector<float>> KokoroModel::Impl::generate(std::span<const int32_t> 
   for (int64_t i = 0; i < t; ++i) {
     float sum = 0;
     for (int j = 0; j < max_dur; ++j) sum += sigmoidf(dur_logits[static_cast<size_t>(i * max_dur + j)]);
-    const float v = std::nearbyint(sum / speed);  // round half to even, as torch.round
-    dur[static_cast<size_t>(i)] = std::max(1, static_cast<int>(v));
+    const float rd = std::nearbyint(sum / speed);  // round half to even, as torch.round
+    dur[static_cast<size_t>(i)] = std::max(1, static_cast<int>(rd));
     frames += dur[static_cast<size_t>(i)];
   }
   if (durations != nullptr) *durations = dur;

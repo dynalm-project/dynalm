@@ -921,9 +921,22 @@ std::vector<Token> tokenize(UV text) {
       bool keep = false;
       if (chunk.back() == U'.') {
         for (const U& a : abbreviations()) keep |= chunk == a;
-        // Initialisms such as "U.S." keep the final period.
+        // Initialisms such as "U.S." keep the final period: letters in runs of
+        // at most two, each followed by one period.
         const U body = chunk.substr(0, chunk.size() - 1);
-        if (body.size() >= 3 && contains(body, U'.') && isalpha_str(replace_all(body, U".", U""))) keep = true;
+        if (body.size() >= 3 && contains(body, U'.') && body.find(U"..") == U::npos && body.back() != U'.') {
+          bool ok = true;
+          size_t run = 0;
+          for (char32_t c : body) {
+            if (c == U'.') {
+              ok &= run > 0;
+              run = 0;
+            } else {
+              ok &= is_alpha_cp(c) && ++run <= 2;
+            }
+          }
+          keep |= ok;
+        }
       }
       if (chunk.back() == U'\'' && chunk.size() > 1 && chunk[chunk.size() - 2] == U's') keep = true;  // dogs'
       if (keep || chunk.size() == 1) break;
@@ -1003,6 +1016,21 @@ std::vector<Token> tokenize(UV text) {
     sentence_start = false;
     prev = tag;
     prev_lower = wl;
+  }
+  // Second pass with one word of lookahead, for the lexicon's verb entries: a
+  // word before a determiner or possessive is a verb ("close the window"), and
+  // after a subject it agrees with it ("They live", "Smith lives").
+  for (size_t k = 0; k < out.size(); ++k) {
+    Token& t = out[k];
+    if (!t.tag.empty() || t.text.empty() || !is_alpha_cp(t.text[0])) continue;
+    const std::string before = k > 0 ? out[k - 1].tag : ".";
+    const std::string after = k + 1 < out.size() ? out[k + 1].tag : ".";
+    const bool subject = before == "PRP" || before == "NNP";
+    if (subject) {
+      t.tag = ends_with(lower(t.text), U"s") ? "VBZ" : "VBP";
+    } else if ((after == "DT" || after == "PRP$") && before != "DT" && before != "PRP$") {
+      t.tag = "VB";
+    }
   }
   return out;
 }
