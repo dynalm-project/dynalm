@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- `nemochonk` (Mistral 5 Nano Preview 95B-A7B) on the CPU, as llama.cpp b13759's graph: static
+  hyper-connections over three residual streams, the gated delta product, NoPE multi-query
+  attention with the lightning indexer (top_k tokens past top_k), clamped squared-ReLU FFNs and
+  the latent MoE; the `tekken-num3` pre-tokenizer. Checked against llama.cpp on a tiny
+  synthetic model; the multi-token prediction head and vision are not run.
 - IQ2_XS and IQ2_S weights on the CPU (bit-exact with ggml's dequantization). `dynalm pull`
   no longer refuses IQ2_XS, IQ2_S and IQ2_M files (IQ2_M is mostly IQ2_S).
 - Other quantizations of a registry model (#79, step 1): `dynalm pull qwen3:8b --quant q8_0`, or
