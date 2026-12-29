@@ -102,6 +102,9 @@ class SequenceState {
 
 // KV geometry for a model under a memory budget (bytes) or a token capacity.
 KvGeometry kv_geometry_for(const ModelConfig& config, DType dtype, int32_t block_size, int64_t tokens);
+// The K/V head size of each KV layer when they differ (Gemma 4), else empty;
+// for KvBlockPool::create.
+std::vector<int32_t> kv_layer_head_dims(const ModelConfig& config);
 int64_t kv_tokens_for_budget(const ModelConfig& config, DType dtype, int64_t budget_bytes);
 
 }  // namespace dynalm

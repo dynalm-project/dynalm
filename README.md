@@ -187,7 +187,7 @@ dynalm models --available                                                       
 ```
 
 **Supported:**
-- **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–3, Phi-3 / 3.5 / 4-mini,
+- **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–4 (Gemma 4 dense, CPU), Phi-3 / 3.5 / 4-mini,
   Mistral, Mixtral, IBM Granite, DeepSeek-V2 / V3 and the R1 distills, Qwen3-Next (CPU),
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental).
 - **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, all-MiniLM, bge-m3, nomic-embed-text,
