@@ -32,6 +32,7 @@ struct LoadedModel {
   const ModelArchitecture* architecture = nullptr;
   std::unique_ptr<Tokenizer> tokenizer;
   std::optional<ChatTemplate> chat_template;
+  std::string rerank_template;  // reranker prompt with {query} / {document} (GGUF), or empty
   std::vector<std::string> unmapped_tensors;  // present in the file, unused by the engine
   int64_t weight_bytes = 0;
 };
