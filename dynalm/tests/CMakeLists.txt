@@ -10,6 +10,7 @@ endfunction()
 dynalm_add_test(test_engine test_engine.cpp)
 dynalm_add_test(test_model_registry test_model_registry.cpp)
 dynalm_add_test(test_audio test_audio.cpp)
+dynalm_add_test(test_tts test_tts.cpp)
 
 if(ENABLE_SERVER)
   dynalm_add_test(test_server test_server.cpp)
