@@ -375,6 +375,110 @@ inline GgufWriter tiny_model_writer(const TinyModelSpec& m = {}) {
 
 inline std::vector<uint8_t> tiny_model_gguf(const TinyModelSpec& m = {}) { return tiny_model_writer(m).bytes(); }
 
+// A tiny Gemma 4 (arch gemma4): 4 layers, hidden 64, 2 query heads / 1 KV
+// head, sliding layers 0 and 2 (head size 16, RoPE dim 16, base 10k, window
+// 8) and global layers 1 and 3 (head size 32, proportional RoPE through
+// rope_freqs, base 1M); layers 2 and 3 share the KV of layers 0 and 1; FFN
+// widths 64 / 96 / 64 / 96; per-layer inputs of 8; layer output scales; final
+// soft-cap 30. Tokenizer: gemma4 (SentencePiece-style BPE): the 256 <0xXX>
+// byte tokens, U+2581, "a" "b" "c", merges "a b", "▁ ab", and "\n\n" whole.
+inline std::vector<std::string> tiny_gemma4_tokens() {
+  std::vector<std::string> toks = {"<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"};
+  for (int b = 0; b < 256; ++b) {
+    char name[8];
+    std::snprintf(name, sizeof(name), "<0x%02X>", b);
+    toks.emplace_back(name);
+  }
+  for (const char* s : {"\xE2\x96\x81", "a", "b", "c", "ab", "\xE2\x96\x81" "ab", "\n", "\n\n", "x", "y", "z"}) toks.emplace_back(s);
+  return toks;
+}
+inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
+  GgufWriter w;
+  const std::string a = "gemma4";
+  constexpr uint64_t L = 4, H = 64, NH = 2, NKV = 1, HDG = 32, HDL = 16, PD = 8;
+  const std::vector<uint64_t> ffn = {64, 96, 64, 96};
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-gemma4");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 512);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_i32s(a + ".feed_forward_length", {64, 96, 64, 96});
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_u32(a + ".attention.head_count_kv", NKV);
+  w.kv_f32(a + ".rope.freq_base", 1000000.0f);
+  w.kv_f32(a + ".rope.freq_base_swa", 10000.0f);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+  w.kv_u32(a + ".attention.key_length", HDG);
+  w.kv_u32(a + ".attention.value_length", HDG);
+  w.kv_u32(a + ".attention.key_length_swa", HDL);
+  w.kv_u32(a + ".attention.value_length_swa", HDL);
+  w.kv_u32(a + ".rope.dimension_count", HDG);
+  w.kv_u32(a + ".rope.dimension_count_swa", HDL);
+  w.kv_f32(a + ".final_logit_softcapping", 30.0f);
+  w.kv_u32(a + ".attention.sliding_window", 8);
+  w.kv_u32(a + ".attention.shared_kv_layers", 2);
+  w.kv_u32(a + ".embedding_length_per_layer_input", PD);
+  w.kv_bools(a + ".attention.sliding_window_pattern", {true, false, true, false});
+  const std::vector<std::string> toks = tiny_gemma4_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (size_t i = 0; i < 6; ++i) types[i] = 3;
+  for (size_t i = 6; i < 6 + 256; ++i) types[i] = 6;  // byte tokens
+  w.kv_str("tokenizer.ggml.model", "gemma4");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {"a b", "\xE2\x96\x81 ab"});
+  w.kv_u32("tokenizer.ggml.bos_token_id", 2);
+  w.kv_u32("tokenizer.ggml.eos_token_id", 1);
+  w.kv_u32("tokenizer.ggml.padding_token_id", 0);
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);  // as llama.cpp, DynaLM adds BOS anyway
+  w.kv_str("tokenizer.chat_template", "{{ '<|turn>' + role + '\\n' }}{{ '<turn|>' }}");
+  const auto V = static_cast<uint64_t>(toks.size());
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("token_embd.weight", 8, {H, V}, q8_0_bytes(rnd(H * V, 0.5f)));
+  w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  std::vector<float> rf(HDG / 2);
+  for (size_t i = 0; i < rf.size(); ++i) rf[i] = i < 4 ? 1.0f : 1e30f;  // proportional RoPE: only the first pairs turn
+  w.tensor("rope_freqs.weight", 0, {HDG / 2}, f32_bytes(rf));
+  w.tensor("per_layer_token_embd.weight", 8, {PD * L, V}, q8_0_bytes(rnd(PD * L * V, 0.5f)));
+  w.tensor("per_layer_model_proj.weight", 0, {H, PD * L}, f32_bytes(rnd(H * PD * L, 0.1f)));
+  w.tensor("per_layer_proj_norm.weight", 0, {PD}, f32_bytes(ones(PD)));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    const bool swa = l % 2 == 0, own = l < 2;
+    const uint64_t hd = swa ? HDL : HDG, F = ffn[l];
+    w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "attn_q.weight", 0, {H, NH * hd}, f32_bytes(rnd(H * NH * hd, 0.2f)));
+    if (own) {
+      w.tensor(p + "attn_k.weight", 0, {H, NKV * hd}, f32_bytes(rnd(H * NKV * hd, 0.2f)));
+      if (l == 0) w.tensor(p + "attn_v.weight", 0, {H, NKV * hd}, f32_bytes(rnd(H * NKV * hd, 0.2f)));  // layer 1: V = K
+      w.tensor(p + "attn_k_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
+    }
+    w.tensor(p + "attn_q_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
+    w.tensor(p + "attn_output.weight", 0, {NH * hd, H}, f32_bytes(rnd(NH * hd * H, 0.15f)));
+    w.tensor(p + "post_attention_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_gate.weight", 0, {H, F}, f32_bytes(rnd(H * F, 0.15f)));
+    w.tensor(p + "ffn_up.weight", 0, {H, F}, f32_bytes(rnd(H * F, 0.15f)));
+    w.tensor(p + "ffn_down.weight", 0, {F, H}, f32_bytes(rnd(F * H, 0.1f)));
+    w.tensor(p + "post_ffw_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "inp_gate.weight", 0, {H, PD}, f32_bytes(rnd(H * PD, 0.2f)));
+    w.tensor(p + "proj.weight", 0, {PD, H}, f32_bytes(rnd(PD * H, 0.2f)));
+    w.tensor(p + "post_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "layer_output_scale.weight", 0, {1}, f32_bytes({0.5f + 0.1f * static_cast<float>(l)}));
+  }
+  return w.bytes();
+}
+
 // A tiny qwen3vl_merger mmproj (clip) for the qwen3vl TinyModelSpec: patch 4,
 // a 16 x 16 learned position grid (64-pixel images), 2 layers of width 32
 // (2 heads of 16), FFN 64; layer 0 feeds a deepstack merger. Output rows:

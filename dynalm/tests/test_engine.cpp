@@ -1621,6 +1621,67 @@ void test_image_preprocessing() {
   }
 }
 
+// Gemma 4 (tiny model): the gemma4 tokenizer (U+2581 spaces, character
+// merges, newline runs whole, <0xXX> byte fallback, BOS always), the config
+// (per-layer head sizes, FFN widths, KV sharing), the KV pool's per-layer head
+// sizes, the chat format; generation runs, repeats, and chunked prefill ==
+// one pass; concurrent requests == alone.
+void test_gemma4(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-gemma4.gguf").string();
+  CHECK(test::write_file(path, test::tiny_gemma4_gguf()));
+  auto mdl = load_model(path);
+  if (!mdl.ok()) std::fprintf(stderr, "gemma4: %s\n", mdl.status().to_string().c_str());
+  CHECK(mdl.ok());
+  const ModelConfig& c = (*mdl)->config;
+  CHECK(c.architecture == "gemma4" && c.head_dim == 32 && c.head_dim_local == 16);
+  CHECK(c.layer_head_dim(0) == 16 && c.layer_head_dim(1) == 32 && c.layer_intermediate(1) == 96);
+  CHECK(c.kv_source(2) == 0 && c.kv_source(3) == 1 && c.kv_source(1) == 1 && c.kv_layers() == 2);
+  CHECK(c.per_layer_input_dim == 8 && c.v_norm && c.rope_freqs_global_only && c.attn_scale == 1.0f);
+  CHECK(c.rope_local.dim == 16 && c.rope_local.freq_base == 10000.0f && c.rope.dim == 32);
+  CHECK(c.kv_bytes_per_token(DType::kF32) == 4 * 2 * (16 + 32));
+
+  const Tokenizer& tok = *(*mdl)->tokenizer;
+  const TokenId bos = 2, ab = tok.find_token("ab"), sab = tok.find_token("\xE2\x96\x81" "ab");
+  const TokenId nn = tok.find_token("\n\n"), n1 = tok.find_token("\n"), cc = tok.find_token("c");
+  CHECK((tok.encode("ab ab\n\nc", true, false) == std::vector<TokenId>{bos, ab, sab, nn, cc}));
+  CHECK((tok.encode("\n\n\n", false, false) == std::vector<TokenId>{n1, n1, n1}));
+  CHECK((tok.encode("q", false, false) == std::vector<TokenId>{tok.find_token("<0x71>")}));
+  CHECK(tok.decode(tok.encode("ab ab\n\nc q", false, false)) == "ab ab\n\nc q");
+
+  ThreadPool pool(1);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev, kv_layer_head_dims(c));
+  CHECK(kv.ok() && (*kv)->layer_geom(0).head_dim == 16 && (*kv)->layer_geom(1).head_dim == 32);
+
+  auto ct = ChatTemplate::from_jinja("{{ '<|turn>' }}x{{ '<turn|>' }}");
+  CHECK(ct.ok() && ct->format() == ChatFormat::kGemma4);
+  const std::vector<ChatMessage> msgs = {{"system", " be brief "}, {"user", "hi\n"}, {"assistant", "yo"}, {"user", "ok"}};
+  auto text = ct->apply(msgs, true);
+  CHECK(text.ok() && *text == "<|turn>system\nbe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\nyo<turn|>\n"
+                              "<|turn>user\nok<turn|>\n<|turn>model\n");
+
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(0), small = open(4);
+  if (!a.ok()) std::fprintf(stderr, "gemma4 engine: %s\n", a.status().to_string().c_str());
+  CHECK(a.ok() && small.ok());
+  for (const char* p : {"ab ab c", "abc abc abc abc ab ab ab xyz zyx ab c ab"}) {
+    const Out x = gen(**a, p, 12), y = gen(**small, p, 12), again = gen(**a, p, 12);
+    CHECK(x.finish == StreamFinish::kLength || x.finish == StreamFinish::kStop);
+    CHECK(x.text == y.text && x.text == again.text);
+  }
+  test_basic_and_isolation(**a, "gemma4");
+}
+
 // DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
 // experts; V3: sigmoid routing with a selection bias): the tiny model runs on
 // the CPU, the legacy attn_kv_b layout gives the same text as attn_k_b /
@@ -3364,6 +3425,9 @@ int main() {
     test_vision_engine(dir);
     std::printf("  image input (Qwen3-VL): M-RoPE kernel == formula, image positions, sizing and resize, image rows "
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs\n");
+    test_gemma4(dir);
+    std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
+                "chunked == one pass, isolation\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);

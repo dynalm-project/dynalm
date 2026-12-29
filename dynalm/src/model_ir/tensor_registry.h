@@ -39,7 +39,9 @@ enum class TensorRole : uint8_t {
   kHcHeadNorm,         // [hc * hidden]: per-stream RMSNorm gammas, already (1 + w)
   kHcHeadDown,         // [low_rank, hc * hidden]
   kHcHeadUp,           // [hc * hidden, low_rank]
-  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp, unused yet)
+  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp); Gemma 4 per-layer token embeddings
+  kPerLayerModelProj,  // [layers * dim, hidden]: Gemma 4, the embedding's projection to every layer's input
+  kPerLayerProjNorm,   // [dim]: its norm
 
   // Per layer: attention
   kAttnNorm,
@@ -134,11 +136,8 @@ enum class TensorRole : uint8_t {
   kIdxKProj,  // [indexer head_dim, hidden]
   kIdxQNorm,  // [indexer head_dim]
   kIdxKNorm,  // [indexer head_dim]
-  // Gemma 4 per-layer token embeddings (ModelConfig::per_layer_input_dim):
-  // the projection of the embedding to every layer's input and its norm
-  // (global), and per layer the gate, projection and norm.
-  kPerLayerModelProj,  // [layers * dim, hidden]
-  kPerLayerProjNorm,   // [dim]
+  // Gemma 4 per-layer token embeddings (ModelConfig::per_layer_input_dim),
+  // per layer: the gate, projection and norm.
   kPerLayerInpGate,    // [dim, hidden]
   kPerLayerProj,       // [hidden, dim]
   kPerLayerPostNorm,   // [hidden]
