@@ -38,8 +38,10 @@ add_library(dynalm_runtime STATIC
   model/arch_qwen3next.cpp
   model/arch_lfm3.cpp
   model/arch_qwen4exp.cpp
+  model/arch_nemochonk.cpp
   model/architecture.cpp
   model/transformer.cpp
+  model/transformer_nemochonk.cpp
   model/expert_cache.cpp
   model_ir/model_config.cpp
   model_ir/tensor_registry.cpp

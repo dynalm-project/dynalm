@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- `nemochonk` (Mistral 5 Nano Preview 95B-A7B) on the CPU, as llama.cpp b13759's graph: static
+  hyper-connections over three residual streams, the gated delta product, NoPE multi-query
+  attention with the lightning indexer (top_k tokens past top_k), clamped squared-ReLU FFNs and
+  the latent MoE; the `tekken-num3` pre-tokenizer. Checked against llama.cpp on a tiny
+  synthetic model; the multi-token prediction head and vision are not run.
 - Liquid AI LFM3 (GGUF arch `lfm3`, CPU; registry `lfm3:1.7b`): short convolution layers (layers
   with no KV heads in `attention.head_count_kv`; `ShortConvConfig`, a per-sequence state of the last
   `l_cache - 1` inputs, kept, checkpointed and reused like the Gated DeltaNet state) and grouped-query

@@ -136,6 +136,7 @@ Result<Tensor> Transformer::device_scratch(int64_t rows, int64_t cols) {
 Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   const ModelConfig& c = config_;
   max_batch_ = max_batch;
+  if (c.nemochonk.enabled()) return init_nemochonk(w, max_batch);
 
   auto weight = [&](TensorRole role, int layer, TensorView& out) -> Status {
     const Tensor* t = w.find(role, layer);
@@ -1865,6 +1866,58 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   };
   mark(ForwardOp::kEmbed);
 
+  // Devices that execute deferred (compiled steps, GPU) report a failed step
+  // here: its logits must not be used.
+  const auto finish = [&]() -> Status {
+    // Devices that execute deferred (compiled steps, GPU) report a failed step
+    // here: its logits must not be used.
+    Status dev_error = moe_error_.ok() ? backend_.take_error() : Status::Ok();
+    if (moe_error_.ok() && dev_error.ok()) {
+      // The recurrent states now hold every token of this batch.
+      for (size_t i = 0; i < batch_rec_.size(); ++i) batch_rec_[i]->next_pos = batch_rec_end_[i];
+      // Snapshots: the sparse-attention keys are per token and per complete
+      // block, so the ones before the snapshot position are its share.
+      for (size_t i = 0; i < batch_snap_.size(); ++i) {
+        RecurrentState* snap = batch_snap_[i];
+        if (snap == nullptr) continue;
+        const RecurrentState& st = *batch_rec_[i];
+        const int64_t p = batch_snap_pos_[i], hd = config_.nemochonk.enabled() ? config_.nemochonk.idx_dim : config_.qsa.head_dim;
+        const int64_t kp = std::max<int64_t>(1, config_.qsa.kpool);
+        snap->idx_raw.resize(st.idx_raw.size());
+        snap->idx_pool.resize(st.idx_pool.size());
+        for (size_t q = 0; q < st.idx_raw.size(); ++q) {
+          const auto& raw = st.idx_raw[q];
+          const auto& pool = st.idx_pool[q];
+          snap->idx_raw[q].assign(raw.begin(), raw.begin() + std::min<int64_t>(static_cast<int64_t>(raw.size()), p * hd));
+          snap->idx_pool[q].assign(pool.begin(),
+                                   pool.begin() + std::min<int64_t>(static_cast<int64_t>(pool.size()), p / kp * hd));
+        }
+        snap->next_pos = static_cast<int32_t>(p);
+      }
+    }
+    batch_rec_.clear();
+    if (!moe_error_.ok()) {
+      Status st = moe_error_;
+      moe_error_ = Status::Ok();
+      (void)backend_.take_error();
+      return st;
+    }
+    return dev_error;
+  };
+
+  // NemoChonk: its own layer stack; the output read replaces the output norm.
+  if (c.nemochonk.enabled()) {
+    nemochonk_layers(seqs, cache, positions, row_seq, xn, m);
+    if (!logit_rows_.empty()) {
+      const auto n_out = static_cast<int64_t>(logit_rows_.size());
+      const TensorView normed = rows_of(o_, n_out);
+      backend_.gather_rows(xn, logit_rows_, normed);
+      backend_.matmul(normed, lm_head_, nullptr, view2d(logits.data(), n_out, c.vocab_size, c.vocab_size * 4));
+      mark(ForwardOp::kLmHead);
+    }
+    return finish();
+  }
+
   const auto n_cap = static_cast<int64_t>(capture_layers_.size());
   if (n_cap > 0) captured_.assign(static_cast<size_t>(m * n_cap * c.hidden_size), 0.0f);
   for (int l = 0; l < c.num_layers; ++l) {
@@ -2278,39 +2331,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     if (!backend_.host_accessible()) backend_.download(out, logits);
     mark(ForwardOp::kLmHead);
   }
-  // Devices that execute deferred (compiled steps, GPU) report a failed step
-  // here: its logits must not be used.
-  Status dev_error = moe_error_.ok() ? backend_.take_error() : Status::Ok();
-  if (moe_error_.ok() && dev_error.ok()) {
-    // The recurrent states now hold every token of this batch.
-    for (size_t i = 0; i < batch_rec_.size(); ++i) batch_rec_[i]->next_pos = batch_rec_end_[i];
-    // Snapshots: the sparse-attention keys are per token and per complete
-    // block, so the ones before the snapshot position are its share.
-    for (size_t i = 0; i < batch_snap_.size(); ++i) {
-      RecurrentState* snap = batch_snap_[i];
-      if (snap == nullptr) continue;
-      const RecurrentState& st = *batch_rec_[i];
-      const int64_t p = batch_snap_pos_[i], hd = config_.qsa.head_dim, kp = std::max<int64_t>(1, config_.qsa.kpool);
-      snap->idx_raw.resize(st.idx_raw.size());
-      snap->idx_pool.resize(st.idx_pool.size());
-      for (size_t q = 0; q < st.idx_raw.size(); ++q) {
-        const auto& raw = st.idx_raw[q];
-        const auto& pool = st.idx_pool[q];
-        snap->idx_raw[q].assign(raw.begin(), raw.begin() + std::min<int64_t>(static_cast<int64_t>(raw.size()), p * hd));
-        snap->idx_pool[q].assign(pool.begin(),
-                                 pool.begin() + std::min<int64_t>(static_cast<int64_t>(pool.size()), p / kp * hd));
-      }
-      snap->next_pos = static_cast<int32_t>(p);
-    }
-  }
-  batch_rec_.clear();
-  if (!moe_error_.ok()) {
-    Status st = moe_error_;
-    moe_error_ = Status::Ok();
-    (void)backend_.take_error();
-    return st;
-  }
-  return dev_error;
+  return finish();
 }
 
 }  // namespace dynalm

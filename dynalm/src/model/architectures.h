@@ -16,6 +16,7 @@ const ModelArchitecture& phi_architecture();
 const ModelArchitecture& deepseek_architecture();
 const ModelArchitecture& qwen3next_architecture();
 const ModelArchitecture& qwen4exp_architecture();
+const ModelArchitecture& nemochonk_architecture();
 const ModelArchitecture& bert_architecture();
 const ModelArchitecture& lfm3_architecture();
 

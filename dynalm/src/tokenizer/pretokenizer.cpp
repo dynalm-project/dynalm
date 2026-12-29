@@ -147,6 +147,7 @@ size_t gpt4o_word(const Cps& s, size_t k, size_t n, bool contractions) {
 
 // Tekken (Mistral) is the same regex without the contraction suffix and with
 // \p{N} (single digits).
+// max_digits 0: right-aligned groups of three (tekken-num3).
 size_t match_gpt4o(const Cps& s, size_t i, size_t n, bool contractions = true, size_t max_digits = 3) {
   const uint32_t c = s.cp[i];
   // [^\r\n\p{L}\p{N}]? taken first, then without it.
@@ -156,6 +157,10 @@ size_t match_gpt4o(const Cps& s, size_t i, size_t n, bool contractions = true, s
   if (const size_t e = gpt4o_word(s, i, n, contractions)) return e - i;
   // \p{N}{1,max}
   if (is_number(c)) {
+    if (max_digits == 0) {
+      const size_t run = run_end(s, i, n, is_number) - i;
+      return run % 3 != 0 ? run % 3 : 3;
+    }
     size_t e = i;
     while (e < n && e - i < max_digits && is_number(s.cp[e])) ++e;
     return e - i;
@@ -389,6 +394,7 @@ Result<PreTokenizer> pretokenizer_from_name(std::string_view name) {
   if (name == "deepseek-coder") return PreTokenizer::kDeepSeekCoder;
   if (name == "seed-coder") return PreTokenizer::kSeedCoder;
   if (name == "tekken") return PreTokenizer::kTekken;
+  if (name == "tekken-num3") return PreTokenizer::kTekkenNum3;
   // qwen4 is qwen35's split; its BPE also takes a word that is a token whole
   // (llama.cpp's ignore_merges, set by the tokenizer for this id).
   if (name == "qwen35" || name == "qwen4") return PreTokenizer::kQwen35;
@@ -420,6 +426,9 @@ void pretokenize(PreTokenizer kind, std::string_view text, std::vector<std::stri
       break;
     case PreTokenizer::kTekken:
       split(s, text, 0, n, [&](size_t i, size_t e) { return match_gpt4o(s, i, e, false, 1); }, out);
+      break;
+    case PreTokenizer::kTekkenNum3:
+      split(s, text, 0, n, [&](size_t i, size_t e) { return match_gpt4o(s, i, e, false, 0); }, out);
       break;
     case PreTokenizer::kQwen35:
       split(s, text, 0, n, [&](size_t i, size_t e) { return match_qwen35(s, i, e); }, out);

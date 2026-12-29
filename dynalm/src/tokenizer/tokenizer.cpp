@@ -143,9 +143,9 @@ void Tokenizer::decode_token(TokenId id, std::string& out, bool render_special) 
   switch (token_type(id)) {
     case TokenType::kControl: {
       // Reasoning markers are part of the reply text even when they are control tokens
-      // (Qwen4), so the thinking can be told apart from the answer.
+      // (Qwen4, NemoChonk), so the thinking can be told apart from the answer.
       const std::string& t = data_.tokens[static_cast<size_t>(id)];
-      if (render_special || t == "<think>" || t == "</think>") out += t;
+      if (render_special || t == "<think>" || t == "</think>" || t == "[THINK]" || t == "[/THINK]") out += t;
       return;
     }
     case TokenType::kUnknown:
@@ -216,7 +216,8 @@ class BpeTokenizer final : public Tokenizer {
     } else {
       ENGINE_ASSIGN_OR_RETURN(pre_, pretokenizer_from_name(data_.pre));
     }
-    ignore_merges_ = data_.pre == "qwen4" || data_.pre == "lfm2";  // llama.cpp: these pre ids set ignore_merges
+    // llama.cpp: pre "qwen4", "lfm2" and "tekken-num3" set ignore_merges.
+    ignore_merges_ = data_.pre == "qwen4" || data_.pre == "lfm2" || data_.pre == "tekken-num3";
     const ByteMap& bm = byte_map();
     for (int b = 0; b < 256 && !raw_; ++b) {
       std::string s;
