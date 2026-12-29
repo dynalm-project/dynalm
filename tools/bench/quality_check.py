@@ -10,8 +10,9 @@ the same server settings, and compares the scores.
   python3 tools/bench/quality_check.py --dynalm build/macos-metal/bin/dynalm \\
       --model QUANT.gguf --base BASE_Q4_K_M.gguf --out DIR [--max-drop 0.10]
 
-Each file runs in its own `dynalm serve --cpu` (DynaLM's own CPU kernels: the ggml CPU path is
-not repeatable under greedy decoding, #80), one request at a time, temperature 0, seed 42. A
+Each file runs in its own `dynalm serve --cpu --mode exact` (DynaLM's own CPU kernels: the ggml
+CPU path is not repeatable under greedy decoding, #80; without `--mode exact`, `--cpu` picks the
+ggml CPU path on chips without SME, such as the M1 to M3), one request at a time, temperature 0, seed 42. A
 <think>...</think> block is removed before scoring. For Qwen3 hybrid models ("auto": arch qwen3)
 " /no_think" is added to each prompt so the answer fits the token budget.
 
@@ -129,8 +130,9 @@ def run_tasks(dynalm: str, model: str, log: Path, max_tokens: int = 384, no_thin
               threads: int = 0, timeout: int = 300) -> dict:
     """Serves `model` on the CPU and answers every task once. Returns {score, passed, total, answers}."""
     port = free_port()
-    cmd = [dynalm, "serve", model, "--cpu", "--host", "127.0.0.1", "--port", str(port), "--ctx", "4096",
-           "--max-active", "1", "--model-id", "m", "--disable-admin", "--disable-studio", "--disable-metrics"]
+    cmd = [dynalm, "serve", model, "--cpu", "--mode", "exact", "--host", "127.0.0.1", "--port", str(port),
+           "--ctx", "4096", "--max-active", "1", "--model-id", "m", "--disable-admin", "--disable-studio",
+           "--disable-metrics"]
     if threads:
         cmd += ["--threads", str(threads)]
     log.parent.mkdir(parents=True, exist_ok=True)
