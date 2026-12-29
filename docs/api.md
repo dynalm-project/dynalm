@@ -17,7 +17,7 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | `POST /v1/completions` | Inference | Plain-text raw prompt completion with sampling controls. |
 | `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert` including bge-m3, Qwen3-Embedding), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
 | `POST /v1/rerank` | Reranking | llama.cpp-compatible reranking for reranker models (Qwen3-Reranker, BERT cross-encoders): relevance of each document to a query, sorted. Also at `/rerank`, `/v1/reranking`, `/reranking`. |
-| `POST /v1/audio/transcriptions` | Speech to text | OpenAI-compatible transcription with a Whisper or Parakeet model (`dynalm serve <model> --stt MODEL`): multipart `file` (WAV), `language`, `response_format` `json`, `text` or `verbose_json`. `POST /v1/audio/translations` translates to English. |
+| `POST /v1/audio/transcriptions` | Speech to text | OpenAI-compatible transcription with a Whisper, Parakeet or Cohere Transcribe model (`dynalm serve <model> --stt MODEL`): multipart `file` (WAV), `language`, `response_format` `json`, `text` or `verbose_json`. `POST /v1/audio/translations` translates to English. |
 | `POST /v1/audio/speech` | Text to speech | OpenAI-compatible speech with a Kokoro-82M model (`dynalm serve <model> --tts FOLDER`): JSON `input`, `voice`, `response_format` `wav` or `pcm`, `speed`. |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
@@ -270,7 +270,7 @@ curl http://127.0.0.1:8000/v1/rerank \
 ## Speech to text (`POST /v1/audio/transcriptions`)
 
 Start the server with a speech-to-text model next to the chat model: a Whisper file in whisper.cpp's
-format, or a Parakeet TDT folder (`--stt parakeet-tdt-0.6b-v3`):
+format, or a Parakeet TDT or Cohere Transcribe folder (`--stt parakeet-tdt-0.6b-v3`):
 
 ```bash
 curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
@@ -293,6 +293,8 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 - `POST /v1/audio/translations` takes the same form and returns English.
 - Parakeet detects the language itself (`language` is ignored) and does not translate
   (`/v1/audio/translations` returns `400`).
+- Cohere Transcribe takes `language` as one of its 14 codes (others return `400`) and does not
+  translate either.
 
 **Current limits:** decoding runs without timestamps or beam search, as `whisper-cli -nt -bs 1`
 (greedy, with temperature fallback);

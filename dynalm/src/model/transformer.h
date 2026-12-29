@@ -205,6 +205,12 @@ class Transformer {
     // gammas. qsa_index: among the sparse attention layers, -1 = none.
     TensorView idx_q, idx_k, idx_q_norm, idx_k_norm;
     int32_t qsa_index = -1;
+    // Gemma 4 per-layer input: gate [dim, hidden], projection [hidden, dim],
+    // its norm; the layer's output scale; whether it has a KV of its own
+    // (false: it reads an earlier layer's, kv_index is that layer's).
+    TensorView pl_gate, pl_proj, pl_post_norm;
+    float out_scale = 1.0f;
+    bool kv_owner = true;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -264,6 +270,12 @@ class Transformer {
   int64_t cls_hidden_ = 0;
   TensorView token_types_, pos_embd_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
   std::vector<int32_t> token_type_zeros_;
+  // Gemma 4 per-layer inputs: the token table, the embedding's projection and
+  // its norm (times 1/sqrt(2)); scratch [rows, layers * dim] for the inputs
+  // and the projection, [rows, dim] for a layer's gate; a vector of ones (V norm).
+  TensorView pl_tok_, pl_model_proj_, pl_proj_norm_, ones_;
+  Tensor pl_in_, pl_tmp_, pl_gate_;
+  std::vector<TokenId> pl_tokens_;
   std::span<const int32_t> embed_token_types_;  // set for one forward_embed call
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
@@ -297,6 +309,7 @@ class Transformer {
   // the new block keys [rows, head_dim] and their positions; the keep mask.
   Tensor idx_q_, idx_k_, idx_pool_;
   std::vector<int32_t> idx_pool_pos_;
+  std::vector<const MediaInput*> idx_pool_media_;  // M-RoPE: each new block's sequence media
   std::vector<uint8_t> qsa_keep_;
   int64_t qsa_stride_ = 0;
   int32_t num_qsa_ = 0;
@@ -370,6 +383,10 @@ class Transformer {
   // Per-call batch metadata (reused, capacity max_batch).
   std::vector<TokenId> batch_tokens_;
   std::vector<int32_t> batch_pos_, batch_seq_, batch_seq_len_, logit_rows_;
+  // M-RoPE models: 4 RoPE positions per row, section-major (RopeConfig::mrope_sections).
+  std::vector<int32_t> batch_rope_pos_;
+  // Rows of the batch that take an image row (SeqBatch::media), and its values.
+  std::vector<std::pair<int64_t, const float*>> media_rows_;
   std::vector<KvLayerView> kv_views_;
 
   void mark(ForwardOp op);

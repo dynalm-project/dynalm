@@ -1,5 +1,7 @@
 #include "runtime/engine.h"
 
+#include "audio/wav.h"
+
 #include "dynacore/cpu/qmm.h"
 
 #include "dynacore/ir/passes.h"
@@ -276,6 +278,40 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   std::unique_ptr<Engine> e(new Engine());
   ENGINE_ASSIGN_OR_RETURN(e->model_, load_model(opts.model_path, opts.engram_path));
   const ModelConfig& c = e->model_->config;
+  if (!opts.mmproj_path.empty()) {
+    if (opts.backend != DeviceKind::kCpu) {
+      return Unsupported("image input (--mmproj) runs on DynaLM's CPU device only; use --cpu");
+    }
+    ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
+    const vision::VisionConfig& vc = e->vision_->config();
+    const bool qwen_vl = vc.projector == "qwen3vl_merger";
+    if (qwen_vl ? !c.rope.mrope() : c.architecture != "gemma4") {
+      return Unsupported("--mmproj: the " + c.architecture + " text model does not take " + vc.projector + " image rows");
+    }
+    // llama.cpp attends bidirectionally over an image's rows on the Gemma 4
+    // models larger than E4B (hidden 2560; E2B: 1536), which is not
+    // implemented: they are refused rather than run causally.
+    if (!qwen_vl && c.hidden_size > 2560) {
+      return Unsupported("--mmproj: image input for Gemma 4 runs on E2B / E4B only (larger models attend "
+                         "bidirectionally over images, not implemented yet)");
+    }
+    if (vc.output_width() != c.input_embedding_width()) {
+      return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
+                             " values, the text model takes " + std::to_string(c.input_embedding_width()) +
+                             " (an mmproj file of another model?)");
+    }
+    LOG_INFO("Vision: {} ({} layers, {} values per image token)", vc.projector, vc.layers, vc.output_width());
+    // The same mmproj may hold an audio encoder (Gemma 4 E2B / E4B).
+    ENGINE_ASSIGN_OR_RETURN(e->audio_, audio::Gemma4AudioEncoder::load(opts.mmproj_path, opts.vision_threads));
+    if (e->audio_ != nullptr) {
+      if (c.architecture != "gemma4" || e->audio_->config().proj_dim != c.input_embedding_width()) {
+        return InvalidArgument("--mmproj: the audio encoder gives rows of " + std::to_string(e->audio_->config().proj_dim) +
+                               " values, the text model takes " + std::to_string(c.input_embedding_width()));
+      }
+      LOG_INFO("Audio: gemma4a ({} layers, {} values per audio token)", e->audio_->config().layers,
+               e->audio_->config().proj_dim);
+    }
+  }
   if (opts.backend != DeviceKind::kCpu) ENGINE_RETURN_IF_ERROR(gpu_model_support(c, opts.kv_dtype, opts.backend));
   // Default threads: every physical core, except for ggml's CPU kernels on a
   // hybrid CPU: they split work evenly and meet at barriers, so efficiency cores
@@ -452,7 +488,9 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     // Memory admission: refuse a KV cache that cannot fit instead of failing
     // (or swapping) mid-run. Within physical RAM but above what is available
     // now (other apps, file cache): a warning; macOS frees file cache on demand.
-    const int64_t kv_need = static_cast<int64_t>(kv_geom.total_bytes());
+    const int64_t kv_need = kv_layer_shapes(c).empty()
+                                ? static_cast<int64_t>(kv_geom.total_bytes())
+                                : c.kv_bytes_per_token(opts.kv_dtype) * kv_geom.num_blocks * kv_geom.block_size;
     const int64_t dev_free = device->memory_stats().free_bytes;
     ENGINE_RETURN_IF_ERROR(check_memory_fit(resident_bytes, kv_need, c.kv_bytes_per_token(opts.kv_dtype),
                                             memory_info().total_bytes, dev_free, kv_budget));
@@ -461,7 +499,7 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
                (resident_bytes + kv_need) >> 20, avail >> 20);
     }
   }
-  ENGINE_ASSIGN_OR_RETURN(e->kv_, KvBlockPool::create(kv_geom, *device));
+  ENGINE_ASSIGN_OR_RETURN(e->kv_, KvBlockPool::create(kv_geom, *device, kv_layer_shapes(c)));
   ENGINE_ASSIGN_OR_RETURN(e->transformer_, Transformer::create(c, e->model_->weights, *device, opts.max_batch_tokens,
                                                                   std::min<int64_t>(kv_tokens, c.context_length)));
   ENGINE_RETURN_IF_ERROR(device->take_error());
@@ -701,7 +739,8 @@ EngineStats Engine::stats() const {
   return stats_;
 }
 
-Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> tokens, const GenerateParams& params) {
+Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> tokens, const GenerateParams& params,
+                                                      std::shared_ptr<const MediaInput> media) {
   if (params.max_tokens <= 0) return InvalidArgument("max_tokens must be > 0");
   auto stream = std::make_shared<RequestStream>();
   auto state = std::make_shared<RequestState>(*model_->tokenizer, params.stop);
@@ -716,6 +755,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
   r.priority = params.priority;
   r.sampling = params.sampling;
   r.timeout_ms = params.timeout_ms;
+  r.media = std::move(media);
   if (params.json) {
     std::shared_ptr<const VocabBytes> vocab;
     {
@@ -791,6 +831,134 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_text(std::string_view pr
   return submit(std::move(tokens), params);
 }
 
+Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tokenize_with_images(
+    std::string_view prompt, std::span<const std::string> images) {
+  return tokenize_with_media(prompt, images, {});
+}
+
+Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tokenize_with_media(
+    std::string_view prompt, std::span<const std::string> images, std::span<const std::string> audio) {
+  if (!images.empty() && !vision_) {
+    return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
+  }
+  if (!audio.empty() && !audio_) {
+    return Unsupported(vision_ ? "this model's mmproj has no audio encoder; it does not take audio"
+                               : "this model was started without an mmproj with an audio encoder (--mmproj)");
+  }
+  const Tokenizer& tok = *model_->tokenizer;
+  // <begin> rows <end>, as llama.cpp's mtmd lays them out (Qwen-VL:
+  // <|vision_start|> <|vision_end|>; Gemma 4: <|image> <image|>, <|audio> <audio|>).
+  struct Markers {
+    TokenId begin = kNoToken, end = kNoToken, pad = kNoToken;
+  } im, au;
+  if (vision_) {
+    const vision::VisionConfig& vc = vision_->config();
+    im = {tok.find_token(vc.image_begin), tok.find_token(vc.image_end), tok.find_token(vc.image_pad)};
+    if (!images.empty() && (im.begin == kNoToken || im.end == kNoToken || im.pad == kNoToken)) {
+      return Unsupported("image input: the vocabulary has no " + vc.image_begin + " / " + vc.image_end + " / " +
+                         vc.image_pad + " tokens");
+    }
+  }
+  if (audio_) {
+    const audio::Gemma4AudioConfig& ac = audio_->config();
+    au = {tok.find_token(ac.audio_begin), tok.find_token(ac.audio_end), tok.find_token(ac.audio_pad)};
+    if (!audio.empty() && (au.begin == kNoToken || au.end == kNoToken || au.pad == kNoToken)) {
+      return Unsupported("audio input: the vocabulary has no " + ac.audio_begin + " / " + ac.audio_end + " / " +
+                         ac.audio_pad + " tokens");
+    }
+  }
+  auto media = std::make_shared<MediaInput>();
+  media->width = model_->config.input_embedding_width();
+  std::vector<TokenId> tokens;
+  size_t pos = 0, used_images = 0, used_audio = 0;
+  const int64_t t0 = now_ns();
+  while (true) {
+    const size_t at_image = prompt.find(kMediaMarker, pos), at_audio = prompt.find(kAudioMarker, pos);
+    const size_t at = std::min(at_image, at_audio);
+    const std::string_view piece = prompt.substr(pos, at == std::string_view::npos ? std::string_view::npos : at - pos);
+    // BOS (when the model adds one) before the first piece only.
+    if (!piece.empty() || pos == 0) {
+      ENGINE_RETURN_IF_ERROR(tok.encode(piece, /*add_special=*/pos == 0, /*parse_special=*/true, tokens));
+    }
+    if (at == std::string_view::npos) break;
+    const bool is_audio = at == at_audio;
+    MediaSegment seg;
+    if (is_audio) {
+      if (used_audio >= audio.size()) return InvalidArgument("the prompt has more audio markers than audio clips");
+      ENGINE_ASSIGN_OR_RETURN(std::vector<float> pcm, audio::load_wav_16k(std::span<const uint8_t>(
+                                                          reinterpret_cast<const uint8_t*>(audio[used_audio].data()),
+                                                          audio[used_audio].size())));
+      ENGINE_ASSIGN_OR_RETURN(seg, audio_->encode(pcm));
+      ++used_audio;
+    } else {
+      if (used_images >= images.size()) return InvalidArgument("the prompt has more image markers than images");
+      ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
+                                                        reinterpret_cast<const uint8_t*>(images[used_images].data()),
+                                                        images[used_images].size())));
+      ENGINE_ASSIGN_OR_RETURN(seg, vision_->encode(img));
+      ++used_images;
+    }
+    const Markers& mk = is_audio ? au : im;
+    tokens.push_back(mk.begin);
+    seg.start = static_cast<int32_t>(tokens.size());
+    tokens.insert(tokens.end(), static_cast<size_t>(seg.rows()), mk.pad);
+    tokens.push_back(mk.end);
+    media->segments.push_back(std::move(seg));
+    pos = at + (is_audio ? kAudioMarker.size() : kMediaMarker.size());
+  }
+  if (used_images != images.size()) return InvalidArgument("the prompt has fewer image markers than images");
+  if (used_audio != audio.size()) return InvalidArgument("the prompt has fewer audio markers than audio clips");
+  tokenize_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+  tokenized_.fetch_add(1, std::memory_order_relaxed);
+  return std::make_pair(std::move(tokens), std::move(media));
+}
+
+Result<int32_t> Engine::audio_tokens(std::span<const std::string> audio) const {
+  if (!audio_) return Unsupported("this model was started without an mmproj with an audio encoder (--mmproj)");
+  int32_t n = 0;
+  for (const std::string& b : audio) {
+    ENGINE_ASSIGN_OR_RETURN(std::vector<float> pcm, audio::load_wav_16k(std::span<const uint8_t>(
+                                                        reinterpret_cast<const uint8_t*>(b.data()), b.size())));
+    n += audio_->rows_for(static_cast<int64_t>(pcm.size())) + 2;
+  }
+  return n;
+}
+
+Result<int32_t> Engine::image_tokens(std::span<const std::string> images) const {
+  if (!vision_) return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
+  int32_t n = 0;
+  const int32_t align = vision_->config().patch_size * vision_->config().merge;
+  // Each image row is one merged (Qwen-VL) or pooled (Gemma 4) block of patches.
+  for (const std::string& b : images) {
+    ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
+                                                      reinterpret_cast<const uint8_t*>(b.data()), b.size())));
+    const vision::ImageSize s = vision_->target_size({img.width, img.height});
+    n += (s.width / align) * (s.height / align) + 2;
+  }
+  return n;
+}
+
+Result<std::shared_ptr<RequestStream>> Engine::generate_text_with_images(std::string_view prompt,
+                                                                         std::span<const std::string> images,
+                                                                         const GenerateParams& params) {
+  if (model_->config.is_embedding()) {
+    return Unsupported("embedding models do not support text generation; use /v1/embeddings");
+  }
+  return generate_text_with_media(prompt, images, {}, params);
+}
+
+Result<std::shared_ptr<RequestStream>> Engine::generate_text_with_media(std::string_view prompt,
+                                                                        std::span<const std::string> images,
+                                                                        std::span<const std::string> audio,
+                                                                        const GenerateParams& params) {
+  if (model_->config.is_embedding()) {
+    return Unsupported("embedding models do not support text generation; use /v1/embeddings");
+  }
+  if (images.empty() && audio.empty()) return generate_text(prompt, /*parse_special=*/true, params);
+  ENGINE_ASSIGN_OR_RETURN(auto tm, tokenize_with_media(prompt, images, audio));
+  return submit(std::move(tm.first), params, std::move(tm.second));
+}
+
 Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const ChatMessage> messages,
                                                              const GenerateParams& params) {
   if (model_->config.is_embedding()) {
@@ -800,6 +968,12 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const Cha
   ENGINE_ASSIGN_OR_RETURN(std::string text, model_->chat_template->apply(messages, /*add_generation_prompt=*/true));
   GenerateParams p = params;
   p.reply_prefix = reply_opening(text);
+  std::vector<std::string> images, audio;
+  for (const ChatMessage& m : messages) {
+    images.insert(images.end(), m.images.begin(), m.images.end());
+    audio.insert(audio.end(), m.audio.begin(), m.audio.end());
+  }
+  if (!images.empty() || !audio.empty()) return generate_text_with_media(text, images, audio, p);
   return generate_text(text, /*parse_special=*/true, p);
 }
 

@@ -268,6 +268,9 @@ dynalm run <model> -p <prompt> [options]
 | `--backend cpu` / `ggml-cpu` | The CPU. On CPUs with SME (Apple M4 class), `cpu` (and `auto` without a GPU) uses DynaLM's own CPU kernels (qmm, SME prefill): 1.53× llama.cpp on CPU suite v1, mean KL ≤ 4e-7 against llama.cpp's logits (docs/perf/cpu-suite-v1.md). On other CPUs it uses ggml's CPU kernels: 8-bit activations as in llama.cpp, llama.cpp-level accuracy (Qwen2.5-1.5B: mean KL 0.023 against the fp32 reference). Models they cannot run use DynaLM's own kernels. `ggml-cpu`: the fast kernels only, an error if they cannot run the model. For DD-053 accuracy on the CPU use `--mode exact` (DynaLM's own kernels: int8 activations per 32 values for up to 4 rows, 64 on ARM64, with SIMD on AVX2 and on ARM with dot-product instructions; fp32 otherwise). `--backend native-cpu` is not part of this release: it is an error that names `--mode exact` |
 | `--mode M` | `auto` (default), `performance`, `exact` (DD-053 accuracy on every device, never ggml's 8-bit CPU kernels) or `safe` (fp32 CPU reference kernels only). See [Execution modes and AutoTune](#execution-modes-and-autotune) |
 | `--no-stream` | Print the answer at the end instead of word by word |
+| `--mmproj FILE` | The model's vision encoder (an mmproj GGUF; projectors `qwen3vl_merger` for Qwen3-VL and Qwen4, `gemma4v` for Gemma 4; Gemma 4 E2B / E4B files also hold the `gemma4a` audio encoder). CPU only |
+| `--image FILE` | An image for the prompt (repeatable; PNG, JPEG, BMP, GIF, TGA; needs `--mmproj`). It goes where the prompt has `<__media__>`, else before the prompt |
+| `--audio FILE` | An audio clip for the prompt (repeatable; WAV in any sample rate and channel count; needs a Gemma 4 E2B / E4B `--mmproj`, which holds the audio encoder). It goes where the prompt has `<__audio__>`, else before the prompt ([perf/gemma4-audio-2026-12.md](perf/gemma4-audio-2026-12.md)) |
 
 Sampling (default for `run`: greedy, i.e. always the most likely token):
 
@@ -299,7 +302,7 @@ dynalm run models/qwen2.5-1.5b-instruct-q4_k_m.gguf -p "..." --spec models/qwen2
 
 ## Speech to text
 
-### `dynalm transcribe`: audio to text (Whisper, Parakeet)
+### `dynalm transcribe`: audio to text (Whisper, Parakeet, Cohere Transcribe)
 
 ```bash
 curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
@@ -327,6 +330,20 @@ It gives the same text as transformers' `ParakeetForTDT` (73 of 73 LibriSpeech c
 40x real time on an M4 Pro ([perf/stt-parakeet-2026-12.md](perf/stt-parakeet-2026-12.md)). It
 detects the language itself (`--language` and `--translate` do not apply) and encodes the whole
 recording at once, up to 24 minutes.
+
+**Cohere Transcribe 2.0** (`CohereLabs/cohere-transcribe-2.0`, 14 languages: ar de el en es fr
+it ja ko nl pl pt vi zh): give the Hugging Face folder (bf16 `model.safetensors`, 4.3 GB; DynaLM
+keeps the weights in bf16):
+
+```bash
+hf download CohereLabs/cohere-transcribe-2.0 --local-dir cohere-transcribe-2.0
+dynalm transcribe cohere-transcribe-2.0 speech.wav --language en
+```
+
+It gives the same text as transformers' `CohereAsrV2ForConditionalGeneration`
+([perf/stt-cohere-2026-12.md](perf/stt-cohere-2026-12.md)). `--language` picks one of the 14
+codes; `auto` lets the model detect it. Audio over 30 s is cut into pieces of up to 35 s at the
+quietest point, as the model's processor does.
 
 | Option | Meaning |
 |---|---|
@@ -423,7 +440,7 @@ dynalm serve <model> [options]
 | `--experts-from-disk` | Mixture-of-experts models larger than RAM: the experts are read from the model file into a RAM cache when the router picks them, the rest of the model stays in RAM. Same output as with the whole model in RAM. Runs on DynaCore's CPU kernels. [perf/moe-ssd-plan.md](perf/moe-ssd-plan.md) |
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
 | `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
-| `--stt MODEL` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a Whisper `ggml-*.bin` file or a Parakeet TDT folder (see [Speech to text](#speech-to-text)). `--whisper` is the same. CPU only |
+| `--stt MODEL` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a Whisper `ggml-*.bin` file, or a Parakeet TDT or Cohere Transcribe folder (see [Speech to text](#speech-to-text)). `--whisper` is the same. CPU only |
 | `--tts MODEL` | Also serve text to speech at `POST /v1/audio/speech`: a Kokoro-82M folder (see [Text to speech](#text-to-speech)). CPU only |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
@@ -464,6 +481,26 @@ print(reply.choices[0].message.content)
 
 Request fields: `messages` / `prompt`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`,
 `stop`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `stream`.
+
+Images (server started with `--mmproj`): a message `content` array may hold
+`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts between text
+parts. Only base64 data URLs are accepted: the server never fetches an http URL or opens a file a
+request names.
+
+```sh
+dynalm serve Qwen3-VL-2B-Instruct-Q8_0.gguf --mmproj mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf --cpu
+dynalm run Qwen3-VL-2B-Instruct-Q8_0.gguf --mmproj mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf \
+  --image photo.png -p "Describe this image."
+```
+
+Audio (Gemma 4 E2B / E4B, server started with their `--mmproj`): `{"type": "input_audio",
+"input_audio": {"data": "<base64 WAV>", "format": "wav"}}` parts, as in OpenAI's API. Other formats
+return `400`; convert with `ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav`.
+
+```sh
+dynalm run gemma-4-E2B-it-Q8_0.gguf --mmproj mmproj-gemma-4-E2B-it-Q8_0.gguf --cpu \
+  --audio speech.wav -p "Transcribe this audio."
+```
 
 ---
 
