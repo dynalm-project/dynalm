@@ -6,6 +6,8 @@ add_library(dynalm_runtime STATIC
   api/json.cpp
   api/openai.cpp
   audio/f32_gemm.cpp
+  audio/g2p_en.cpp
+  audio/kokoro.cpp
   audio/mel.cpp
   audio/parakeet.cpp
   audio/speech_model.cpp
@@ -44,6 +46,7 @@ add_library(dynalm_runtime STATIC
   loader/hf/hf_model.cpp
   loader/hf/hf_tokenizer.cpp
   loader/safetensors/safetensors.cpp
+  loader/torch/torch_file.cpp
   loader/model_loader.cpp
   loader/model_source.cpp
   prefix_cache/hash_prefix_cache.cpp
