@@ -191,7 +191,7 @@ dynalm models --available                                                       
   Mistral, Mixtral, IBM Granite, DeepSeek-V2 / V3 and the R1 distills, Qwen3-Next (CPU),
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental).
 - **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, all-MiniLM, bge-m3, nomic-embed-text,
-  EmbeddingGemma (not EmbeddingGemma-2 yet) and Qwen3-Embedding. Names: `all-minilm`, `bge-m3`,
+  EmbeddingGemma, EmbeddingGemma-2 and Qwen3-Embedding. Names: `all-minilm`, `bge-m3`,
   `qwen3-embedding`.
 - **Rerankers** (`/v1/rerank`, llama.cpp-compatible, CPU): Qwen3-Reranker (`qwen3-reranker:0.6b`,
   `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
