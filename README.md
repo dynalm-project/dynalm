@@ -197,7 +197,8 @@ dynalm models --available                                                       
   `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
   ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
 - **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
-  large-v3-turbo, from whisper.cpp's `ggml-*.bin` files.
+  large-v3-turbo, from whisper.cpp's `ggml-*.bin` files; NVIDIA Parakeet TDT (`parakeet-tdt-0.6b-v3`)
+  from its Hugging Face folder.
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.
 - **Quantizations:** Q2_K to Q8_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS,
   MXFP4, F16, BF16 and F32.

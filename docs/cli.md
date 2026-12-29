@@ -299,7 +299,7 @@ dynalm run models/qwen2.5-1.5b-instruct-q4_k_m.gguf -p "..." --spec models/qwen2
 
 ## Speech to text
 
-### `dynalm transcribe`: audio to text with Whisper
+### `dynalm transcribe`: audio to text (Whisper, Parakeet)
 
 ```bash
 curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
@@ -315,10 +315,23 @@ Whisper sizes and English-only `.en` files (same format; f32, f16, q4_0, q4_1, q
 but those were not tested on real files. The audio is a WAV file in any sample rate and channel
 count; it is resampled to 16 kHz mono.
 
+**Parakeet TDT** (`nvidia/parakeet-tdt-0.6b-v3`, 25 European languages): give the Hugging Face
+folder (`config.json`, `model.safetensors`, `tokenizer.json`):
+
+```bash
+hf download nvidia/parakeet-tdt-0.6b-v3 --local-dir parakeet-tdt-0.6b-v3   # 2.5 GB
+dynalm transcribe parakeet-tdt-0.6b-v3 speech.wav
+```
+
+It gives the same text as transformers' `ParakeetForTDT` (73 of 73 LibriSpeech clips) at about
+40x real time on an M4 Pro ([perf/stt-parakeet-2026-12.md](perf/stt-parakeet-2026-12.md)). It
+detects the language itself (`--language` and `--translate` do not apply) and encodes the whole
+recording at once, up to 24 minutes.
+
 | Option | Meaning |
 |---|---|
-| `--language CODE` | `en`, `de`, ... or `auto` (default: detect from the first 30 s) |
-| `--translate` | translate to English |
+| `--language CODE` | Whisper: `en`, `de`, ... or `auto` (default: detect from the first 30 s) |
+| `--translate` | Whisper: translate to English |
 | `--no-fallback` | greedy only: do not decode failed windows again at higher temperatures (`whisper-cli -nf`) |
 | `--format FORMAT` | `text` (default), `json` or `verbose_json` (segments with times) |
 | `--threads N` | CPU threads (default: the performance cores) |
@@ -328,7 +341,7 @@ windows, the previous windows' text as the prompt, the same token filters, and t
 fallback (a window that loops or is unlikely is decoded again at 0.2 ... 1.0, best of 5). Use q8_0
 or q5_0 files: f16 weights run on DynaCore's generic kernels, about 4x slower. The timing line
 on stderr gives the real-time factor (processing time / audio length; below 1 is faster than
-real time). `dynalm serve --whisper FILE` serves the same model at
+real time). `dynalm serve --stt MODEL` serves the same model at
 `POST /v1/audio/transcriptions` ([api.md](api.md)).
 
 ## Server (OpenAI-compatible API)
@@ -370,7 +383,7 @@ dynalm serve <model> [options]
 | `--experts-from-disk` | Mixture-of-experts models larger than RAM: the experts are read from the model file into a RAM cache when the router picks them, the rest of the model stays in RAM. Same output as with the whole model in RAM. Runs on DynaCore's CPU kernels. [perf/moe-ssd-plan.md](perf/moe-ssd-plan.md) |
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
 | `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
-| `--whisper FILE` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations` with a Whisper model in whisper.cpp's format (see [Speech to text](#speech-to-text)). CPU only |
+| `--stt MODEL` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a Whisper `ggml-*.bin` file or a Parakeet TDT folder (see [Speech to text](#speech-to-text)). `--whisper` is the same. CPU only |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 
