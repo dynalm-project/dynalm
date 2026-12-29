@@ -114,6 +114,8 @@
 - `model_sweep.py --quality`: a functional check (`tools/bench/quality_check.py`, 40 short tasks
   with checkable answers) that compares a quantization's score with the Q4_K_M file of the same
   model, so a file with bad weights is caught before it goes into the registry.
+- `tools/bench/quantcheck_check.py`: an optional second check with QuantCheck's questions (#79).
+  It needs `pip install llm-quantcheck==3.12.0`; the default check needs nothing extra.
 - The thinking of reasoning models is shown apart from the answer. `/v1/chat/completions` returns
   it in `reasoning_content` (streamed and not streamed; `"reasoning_format": "none"` keeps the old
   raw text), `dynalm run` and `dynalm chat` print it in a `<think>` block followed by a blank line,
