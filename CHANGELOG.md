@@ -25,6 +25,16 @@
   audio: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical (WER 3.30%
   both). 481 s of audio takes 19 s on an M4 Pro (transformers on PyTorch: 18 s compute, 21.5 s with
   loading). Details: [docs/perf/stt-cohere-2026-12.md](docs/perf/stt-cohere-2026-12.md).
+- Text to speech with Kokoro-82M (hexgrad) on the CPU: `dynalm speak <folder> "text" -o out.wav`
+  and `dynalm serve --tts <folder>` for OpenAI's `POST /v1/audio/speech` (`wav`, `pcm`). The
+  weights and voices load straight from the PyTorch files (`kokoro-v1_0.pth`, `voices/*.pt`) with a
+  new checkpoint reader that refuses any pickled global other than tensors and dicts. English text
+  goes through a port of misaki 0.9.4's G2P (its lexicons, stress, -s/-ed/-ing, numbers,
+  currencies); on 70 sentences the phonemes equal misaki's. Words outside the lexicons are dropped
+  (no espeak-ng: GPL). With the same inputs the vocoder matches the reference to 98 dB SNR; end to
+  end, durations are identical and the log-mel cosine is 0.999999. 18.75 s of speech takes 1.05 s on
+  an M4 Pro with 8 threads (the reference on PyTorch: 0.93 to 0.97 s). Details:
+  [docs/perf/tts-kokoro-2026-12.md](docs/perf/tts-kokoro-2026-12.md).
 - Speech to text with NVIDIA Parakeet TDT on the CPU (`nvidia/parakeet-tdt-0.6b-v3` from its
   Hugging Face folder): `dynalm transcribe <folder> <audio.wav>` and `dynalm serve --stt <folder>`
   (`--stt` takes Whisper files too; `--whisper` is kept). Same computation as transformers'

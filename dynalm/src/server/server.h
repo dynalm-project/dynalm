@@ -46,6 +46,7 @@ namespace dynalm {
 
 namespace audio {
 class SpeechModel;
+class TextToSpeech;
 }
 
 struct ServerOptions {
@@ -67,6 +68,10 @@ struct ServerOptions {
   // (dynalm serve --stt MODEL). Not owned; null = those endpoints answer 404.
   audio::SpeechModel* transcriber = nullptr;
   std::string transcriber_id;   // its name in /v1/models
+  // Text to speech for POST /v1/audio/speech (dynalm serve --tts MODEL). Not
+  // owned; null = that endpoint answers 404.
+  audio::TextToSpeech* speaker = nullptr;
+  std::string speaker_id;       // its name in /v1/models
 };
 
 // HTTP status for an engine error.

@@ -7,6 +7,7 @@
 // The CPU device's own matmul takes fp32 weights only on its generic path,
 // which is several times slower for prefill-sized inputs.
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -38,6 +39,14 @@ class F32Weight {
   // y [m, n] = x [m, k] W^T + bias. `y` must not alias `x`.
   void apply(const float* x, int64_t m, float* y, Device& dev, ThreadPool& pool) const;
 
+  // With SME panels: y [m, n] from x already packed as k-major panels of
+  // qmm::kSmePanel rows (`fill(panel_index, panel)` writes one panel of
+  // kSmePanel * k floats, zero rows past m). Skips a separate row-major x.
+  // Returns false (and does nothing) when the weight has no SME panels.
+  template <typename Fill>
+  bool apply_panels(int64_t m, Fill&& fill, float* y, ThreadPool& pool) const;
+  bool sme_panels() const { return panels_; }
+
  private:
   int64_t n_ = 0, k_ = 0;
   bool panels_ = false;
@@ -45,6 +54,29 @@ class F32Weight {
   std::vector<uint16_t> bf16_;  // or bf16 rows
   std::vector<float> bias_;
 };
+
+namespace detail {
+// One output tile row: x panel `xp` against every w panel, plus bias.
+void multiply_panel_row(const float* xp, const float* wp, const float* bias, float* y, int64_t rows, int64_t n, int64_t k);
+inline constexpr int64_t kPanel = 32;  // qmm::kSmePanel
+}  // namespace detail
+
+template <typename Fill>
+bool F32Weight::apply_panels(int64_t m, Fill&& fill, float* y, ThreadPool& pool) const {
+  if (!panels_) return false;
+  const int64_t mp = (m + detail::kPanel - 1) / detail::kPanel;
+  pool.parallel_for(static_cast<size_t>(mp), 1, [&](size_t b, size_t e) {
+    thread_local std::vector<float> panel;
+    panel.resize(static_cast<size_t>(detail::kPanel * k_));
+    for (size_t i = b; i < e; ++i) {
+      fill(static_cast<int64_t>(i), panel.data());
+      const int64_t rows = std::min<int64_t>(detail::kPanel, m - static_cast<int64_t>(i) * detail::kPanel);
+      detail::multiply_panel_row(panel.data(), data_.data(), bias_.empty() ? nullptr : bias_.data(),
+                                 y + static_cast<int64_t>(i) * detail::kPanel * n_, rows, n_, k_);
+    }
+  });
+  return true;
+}
 
 // y [m, n] = x [m, k] w [n, k]^T for two activations (attention scores and
 // values): both packed per call.

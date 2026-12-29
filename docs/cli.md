@@ -362,6 +362,46 @@ real time). `dynalm serve --stt MODEL` serves the same model at
 
 ## Server (OpenAI-compatible API)
 
+## Text to speech
+
+### `dynalm speak`: text to audio (Kokoro-82M)
+
+```bash
+hf download hexgrad/Kokoro-82M config.json kokoro-v1_0.pth voices/af_heart.pt --local-dir kokoro   # 330 MB
+curl -L -o kokoro/us_gold.json https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_gold.json
+curl -L -o kokoro/us_silver.json https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_silver.json
+dynalm speak kokoro "Hello! This is DynaLM speaking." -o hello.wav
+```
+
+The model is a [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) folder: `config.json`,
+the PyTorch checkpoint `kokoro-v1_0.pth` (read directly; no Python needed), and one or more voices in
+`voices/` (download more from the same repository, for example `voices/am_michael.pt`). English text
+needs misaki's lexicons `us_gold.json` and `us_silver.json` (Apache 2.0) in the same folder. The output
+is 24 kHz mono.
+
+Text becomes phonemes with a port of misaki 0.9.4's English rules (lexicon lookup, stress, -s / -ed /
+-ing endings, numbers, currencies, letter spelling). Two differences from Kokoro's own Python package:
+words that are in neither lexicon are **dropped** (misaki falls back to espeak-ng, which is GPL and not
+part of DynaLM), and a rule-based tagger replaces spaCy, so a few heteronyms ("I read ...") can take
+the other pronunciation. To control pronunciation exactly, pass phonemes with `--phonemes`. On 70 test
+sentences the phonemes equal misaki's, and the audio matches the reference to a log-mel cosine of
+0.999999 ([perf/tts-kokoro-2026-12.md](perf/tts-kokoro-2026-12.md)).
+
+| Option | Meaning |
+|---|---|
+| `-o`, `--output FILE` | where to write the audio (default `speech.wav`) |
+| `--voice NAME` | a voice from `voices/` (default `af_heart`); `--voices` lists them |
+| `--speed X` | 0.25 to 4 (default 1) |
+| `--format FORMAT` | `wav` (16-bit, default), `pcm` (raw 16-bit little-endian) or `f32` (raw float32) |
+| `--phonemes` | the text is already phonemes in Kokoro's alphabet |
+| `--print-phonemes` | print the phonemes and exit |
+| `--no-noise`, `--seed N` | the vocoder adds random excitation noise, as the reference does; leave it out, or fix its seed, for repeatable output |
+| `--threads N` | CPU threads (default: the performance cores) |
+
+Long text is split into pieces of at most 510 phonemes at sentence ends. `<text>` can be `-` to read
+standard input. `dynalm serve --tts FOLDER` serves the same model at `POST /v1/audio/speech`
+([api.md](api.md)).
+
 ### `dynalm serve`
 
 ```text
@@ -400,6 +440,7 @@ dynalm serve <model> [options]
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
 | `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
 | `--stt MODEL` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a Whisper `ggml-*.bin` file, or a Parakeet TDT or Cohere Transcribe folder (see [Speech to text](#speech-to-text)). `--whisper` is the same. CPU only |
+| `--tts MODEL` | Also serve text to speech at `POST /v1/audio/speech`: a Kokoro-82M folder (see [Text to speech](#text-to-speech)). CPU only |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 
