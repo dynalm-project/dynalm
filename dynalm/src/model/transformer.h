@@ -360,6 +360,10 @@ class Transformer {
   // Per-call batch metadata (reused, capacity max_batch).
   std::vector<TokenId> batch_tokens_;
   std::vector<int32_t> batch_pos_, batch_seq_, batch_seq_len_, logit_rows_;
+  // M-RoPE models: 4 RoPE positions per row, section-major (RopeConfig::mrope_sections).
+  std::vector<int32_t> batch_rope_pos_;
+  // Rows of the batch that take an image row (SeqBatch::media), and its values.
+  std::vector<std::pair<int64_t, const float*>> media_rows_;
   std::vector<KvLayerView> kv_views_;
 
   void mark(ForwardOp op);

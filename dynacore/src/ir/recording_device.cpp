@@ -182,6 +182,11 @@ void RecordingDevice::sign(const Call& c) {
                 float_word(c.rope.freq_base) << 32);
     s.push_back(ptr_word(c.freq));
     s.push_back(float_word(c.rope.attn_factor) | float_word(c.rope.scaling_factor) << 32);
+    s.push_back(static_cast<uint64_t>(static_cast<uint16_t>(c.rope.mrope_sections[0])) |
+                static_cast<uint64_t>(static_cast<uint16_t>(c.rope.mrope_sections[1])) << 16 |
+                static_cast<uint64_t>(static_cast<uint16_t>(c.rope.mrope_sections[2])) << 32 |
+                static_cast<uint64_t>(static_cast<uint16_t>(c.rope.mrope_sections[3])) << 48);
+    s.push_back(static_cast<uint64_t>(c.rope.mrope_interleaved));
   }
   s.push_back(plan_word(*c.plan));
 }
@@ -315,6 +320,7 @@ int32_t RecordingDevice::build_ir(const Call& c) {
       if (c.rope.scaling != RopeScaling::kNone) a["scaling_factor"] = static_cast<double>(c.rope.scaling_factor);
       if (c.freq) a["freq_factors"] = int64_t{1};
       if (c.rope.attn_factor != 1.0f) a["attn_factor"] = static_cast<double>(c.rope.attn_factor);
+      if (c.rope.mrope()) a["mrope"] = int64_t{1};
       record_op(&c, OpKind::kRope, {xv, pv}, std::move(a), c.a, true);
       break;
     }
@@ -690,6 +696,13 @@ void RecordingDevice::layer_norm(const TensorView& x, const TensorView& weight, 
 
 void RecordingDevice::rope(const TensorView& x, int32_t num_heads, int32_t head_dim, std::span<const int32_t> positions,
                            const RopeConfig& rope, const float* freq_factors) {
+  // M-RoPE has no IR form: on an op-by-op device it runs now, after what is
+  // recorded; a segment device (ggml) takes the call in its graph as recorded.
+  if (rope.mrope() && inner_.segment_executor() == nullptr) {
+    (void)flush();
+    inner_.rope(x, num_heads, head_dim, positions, rope, freq_factors);
+    return;
+  }
   Call& c = next_call(static_cast<int>(Call::M::kRope));
   c.a = x;
   c.i0 = num_heads;

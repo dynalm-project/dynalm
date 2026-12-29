@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Added
+- Image input for Qwen3-VL (CPU): `--mmproj FILE` loads the model's vision encoder (an mmproj
+  GGUF with the `qwen3vl_merger` projector); `dynalm run --image FILE` and `image_url` parts with
+  `data:image/...;base64` URLs in `/v1/chat/completions` put images in the prompt. New: interleaved
+  M-RoPE (`qwen3vl` / `qwen3vlmoe` text models, CPU and ggml), deepstack image rows, and llama.cpp's
+  image sizing and Pillow resampling. On Qwen3-VL-2B (Q8_0) with the F32 mmproj, DynaLM's image
+  rows match an fp64 NumPy port of llama.cpp's graph (`tools/ref_qwen3vl.py`) to a relative error
+  of 1e-5; against llama.cpp b13759 the teacher-forced logits after an image have mean KL 0.00094
+  with the same top token at 70 of 70 positions, and 56 greedy tokens are identical. Images skip the
+  prefix cache and speculative drafting. PNG, JPEG, BMP, GIF and TGA decode with stb_image.
 - Prompt prefix reuse for Gated DeltaNet models (Qwen4 `qwen4exp`, Qwen3-Next). Until now the
   prefix cache was off for them, so each chat turn computed the whole history again. The engine
   now keeps up to 8 checkpoints of the recurrent state: at the last block boundary before a

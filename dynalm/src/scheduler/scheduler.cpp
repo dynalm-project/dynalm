@@ -180,6 +180,7 @@ uint64_t Scheduler::submit(Request request) {
   e.seq = std::make_unique<SequenceState>(id, request.prompt, request.stop, kv_);
   e.priority = request.priority;
   e.constraint = std::move(request.constraint);
+  e.media = std::move(request.media);
   if (!request.sampling.greedy() || request.sampling.has_penalties()) {
     e.sampler = std::make_unique<Sampler>(request.sampling);
   }
@@ -329,7 +330,7 @@ void Scheduler::admit(int64_t now) {
     // Reuse a cached prefix (always leaving >= 1 token to compute: the last
     // prompt token's logits are needed).
     PrefixCache::Match match;
-    if (prefix_cache_ && e.seq->num_computed() == 0) {
+    if (prefix_cache_ && e.seq->num_computed() == 0 && !e.media) {
       const int64_t t0 = now_ns();
       match = prefix_cache_->lookup(e.seq->tokens(), static_cast<int32_t>(e.seq->tokens().size()) - 1);
       stats_.prefix_lookup_ms += static_cast<double>(now_ns() - t0) * 1e-6;
@@ -358,7 +359,7 @@ void Scheduler::admit(int64_t now) {
     if (recurrent_ && e.seq->num_computed() == 0) {
       if (match.tokens > 0) model_.restore_recurrent_checkpoint(e.id, e.seq->tokens(), match.tokens);
       const int32_t p = (e.seq->prompt_len() - 1) / bs * bs;
-      e.rec_ckpt_pos = prefix_cache_ && p > match.tokens ? p : 0;
+      e.rec_ckpt_pos = prefix_cache_ && !e.media && p > match.tokens ? p : 0;
     }
     if (match.tokens > 0) {
       e.seq->adopt_prefix(match.blocks, match.tokens);
@@ -558,6 +559,7 @@ bool Scheduler::step() {
                           e->seq->block_table(), n == e->seq->pending()});
       }
       batch_.back().seq_id = e->id;
+      batch_.back().media = e->media.get();
       if (e->rec_ckpt_pos > start && e->rec_ckpt_pos <= start + n) batch_.back().snapshot_at = e->rec_ckpt_pos;
       batch_owner_.push_back(e);
       used += n;
@@ -700,7 +702,7 @@ bool Scheduler::step() {
     if (was_decode) e.last_step = step_no;
     if (batch_[b].want_logits) e.last_token_ns = now_ns();
     if (config_.trace && !was_decode) e.trace.prefill_forward_ms += fwd_ms;
-    if (recurrent_ && prefix_cache_) {
+    if (recurrent_ && prefix_cache_ && !e.media) {
       const int32_t done = e.seq->num_computed();
       if (e.rec_ckpt_pos > 0 && done >= e.rec_ckpt_pos) {  // this pass took its snapshot
         model_.save_recurrent_checkpoint(e.id, e.seq->tokens().first(static_cast<size_t>(e.rec_ckpt_pos)));
@@ -709,7 +711,7 @@ bool Scheduler::step() {
         model_.stage_recurrent(e.id);
       }
     }
-    if (prefix_cache_) {
+    if (prefix_cache_ && !e.media) {
       // Offer newly completed (hence immutable) blocks for reuse.
       const int32_t full = e.seq->num_computed() / kv_.geometry().block_size;
       if (full > e.cached_blocks) {
@@ -821,7 +823,7 @@ int32_t Scheduler::plan_drafts(Entry& e, int32_t room, uint64_t step_no, int32_t
   // Up to the tokens this request may still generate after the next one.
   const int32_t left = q.stop().max_new_tokens - q.generated() - 1;
   int32_t k = std::min({config_.spec_k, room, left});
-  if (k <= 0 || step_no < e.spec_resume_step || e.constraint) return 0;
+  if (k <= 0 || step_no < e.spec_resume_step || e.constraint || e.media) return 0;
   if (e.spec_accept_ema < 0.25) e.spec_accept_ema = 0.5;  // probing again after a pause
   if (config_.spec_cost_aware) {
     k = choose_draft_length(e.spec_accept_ema, k, decode_ms_by_rows_, base_rows);
@@ -864,7 +866,7 @@ void Scheduler::draft_with_eagle(uint64_t step_no) {
   for (Entry& e : running_) {
     e.spec_model_drafts.clear();
     if (is_terminal(e.seq->status()) || e.seq->status() != SequenceStatus::kDecode || e.seq->pending() != 1) continue;
-    if (step_no < e.spec_resume_step || e.constraint) continue;
+    if (step_no < e.spec_resume_step || e.constraint || e.media) continue;
     const int32_t left = e.seq->stop().max_new_tokens - e.seq->generated() - 1;
     const int32_t k = std::min(config_.spec_k, left);
     if (k <= 0) continue;
@@ -887,7 +889,7 @@ void Scheduler::draft_with_model(uint64_t step_no) {
   for (Entry& e : running_) {
     e.spec_model_drafts.clear();
     if (is_terminal(e.seq->status()) || e.seq->status() != SequenceStatus::kDecode || e.seq->pending() != 1) continue;
-    if (step_no < e.spec_resume_step || e.constraint) continue;
+    if (step_no < e.spec_resume_step || e.constraint || e.media) continue;
     const int32_t left = e.seq->stop().max_new_tokens - e.seq->generated() - 1;
     int32_t k = std::min(config_.spec_k, left);
     if (k > 0 && config_.spec_cost_aware) {

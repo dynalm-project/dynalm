@@ -1524,6 +1524,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   batch_seq_.clear();
   batch_seq_len_.clear();
   logit_rows_.clear();
+  media_rows_.clear();
   const int32_t bs = cache.geometry().block_size;
   for (size_t si = 0; si < seqs.size(); ++si) {
     const SeqBatch& sb = seqs[si];
@@ -1541,6 +1542,15 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       batch_tokens_.push_back(t);
       batch_pos_.push_back(sb.start_pos + static_cast<int32_t>(i));
       batch_seq_.push_back(static_cast<int32_t>(si));
+      if (sb.media != nullptr) {
+        if (const float* row = sb.media->row(batch_pos_.back())) {
+          media_rows_.emplace_back(static_cast<int64_t>(batch_tokens_.size()) - 1, row);
+        }
+      }
+    }
+    if (sb.media != nullptr && sb.media->width != c.input_embedding_width()) {
+      return InvalidArgument("forward: image rows have " + std::to_string(sb.media->width) + " values, the model takes " +
+                             std::to_string(c.input_embedding_width()));
     }
     batch_seq_len_.push_back(static_cast<int32_t>(sb.tokens.size()));
     if (sb.want_logits && !do_embed) {
@@ -1552,6 +1562,24 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     }
   }
   if (batch_tokens_.empty()) return InvalidArgument("forward: empty batch");
+  // Image rows are written on the host, into device memory that lives there
+  // (the CPU device, or the recorder over it after a sync point).
+  if (!media_rows_.empty() && backend_.device().type != DeviceType::kCpu) {
+    return Unsupported("image input runs on the CPU only");
+  }
+  if (c.rope.mrope()) {
+    // Section-major: [t of every row][h ...][w ...][e ...].
+    const size_t n = batch_pos_.size();
+    batch_rope_pos_.resize(4 * n);
+    size_t r = 0;
+    for (const SeqBatch& sb : seqs) {
+      for (size_t i = 0; i < sb.tokens.size(); ++i, ++r) {
+        int32_t p4[4];
+        MediaInput::rope_position(sb.media, batch_pos_[r], p4);
+        for (size_t s = 0; s < 4; ++s) batch_rope_pos_[s * n + r] = p4[s];
+      }
+    }
+  }
   if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
   if (c.ple.enabled()) ple_hash(seqs);
   if (!do_embed && logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
@@ -1609,6 +1637,11 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     backend_.add(x, xn, x);
   }
   if (present(token_embd_norm_)) norm(x, token_embd_norm_, token_embd_norm_b_, x);
+  // Image rows replace the token embeddings (unscaled, as llama.cpp feeds them).
+  if (!media_rows_.empty()) backend_.synchronize();
+  for (const auto& [r, row] : media_rows_) {
+    std::copy_n(row, c.hidden_size, reinterpret_cast<float*>(static_cast<std::byte*>(x.data()) + r * x.stride(0)));
+  }
   // Hyper-connections: every residual stream starts as the embedding; the
   // blocks then read and write the streams (hc_mix / hc_combine), not x.
   const bool hc = c.hyper.enabled();
@@ -1634,6 +1667,17 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (n_cap > 0) captured_.assign(static_cast<size_t>(m * n_cap * c.hidden_size), 0.0f);
   for (int l = 0; l < c.num_layers; ++l) {
     const Layer& L = layers_[static_cast<size_t>(l)];
+
+    // Deepstack (Qwen3-VL): slice l of an image row is added to the output of
+    // layer l - 1 (text rows add zeros, so they are skipped).
+    if (l >= 1 && l <= c.deepstack_layers && !media_rows_.empty()) {
+      backend_.synchronize();
+      for (const auto& [r, row] : media_rows_) {
+        auto* xr = reinterpret_cast<float*>(static_cast<std::byte*>(x.data()) + r * x.stride(0));
+        const float* ds = row + static_cast<int64_t>(l) * c.hidden_size;
+        for (int64_t i = 0; i < c.hidden_size; ++i) xr[i] += ds[i];
+      }
+    }
 
     // EAGLE-3 features: the residual stream entering this layer.
     for (int64_t j = 0; j < n_cap; ++j) {
@@ -1711,8 +1755,9 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       }
       const RopeConfig& rope = c.layer_rope(l);
       if (rope.style != RopeStyle::kNone) {
-        backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
-        backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
+        const std::span<const int32_t> rope_pos = rope.mrope() ? std::span<const int32_t>(batch_rope_pos_) : positions;
+        backend_.rope(q, c.num_heads, c.head_dim, rope_pos, rope, freq_factors);
+        backend_.rope(k, c.num_kv_heads, c.head_dim, rope_pos, rope, freq_factors);
       }
       mark(ForwardOp::kRope);
 

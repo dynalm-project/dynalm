@@ -276,6 +276,22 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   std::unique_ptr<Engine> e(new Engine());
   ENGINE_ASSIGN_OR_RETURN(e->model_, load_model(opts.model_path, opts.engram_path));
   const ModelConfig& c = e->model_->config;
+  if (!opts.mmproj_path.empty()) {
+    if (opts.backend != DeviceKind::kCpu) {
+      return Unsupported("image input (--mmproj) runs on DynaLM's CPU device only; use --cpu");
+    }
+    ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
+    const vision::VisionConfig& vc = e->vision_->config();
+    if (!c.rope.mrope()) {
+      return Unsupported("--mmproj: the " + c.architecture + " text model does not take Qwen-VL image rows");
+    }
+    if (vc.output_width() != c.input_embedding_width()) {
+      return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
+                             " values, the text model takes " + std::to_string(c.input_embedding_width()) +
+                             " (an mmproj file of another model?)");
+    }
+    LOG_INFO("Vision: {} ({} layers, {} values per image token)", vc.projector, vc.layers, vc.output_width());
+  }
   if (opts.backend != DeviceKind::kCpu) ENGINE_RETURN_IF_ERROR(gpu_model_support(c, opts.kv_dtype, opts.backend));
   // Default threads: every physical core, except for ggml's CPU kernels on a
   // hybrid CPU: they split work evenly and meet at barriers, so efficiency cores
@@ -701,7 +717,8 @@ EngineStats Engine::stats() const {
   return stats_;
 }
 
-Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> tokens, const GenerateParams& params) {
+Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> tokens, const GenerateParams& params,
+                                                      std::shared_ptr<const MediaInput> media) {
   if (params.max_tokens <= 0) return InvalidArgument("max_tokens must be > 0");
   auto stream = std::make_shared<RequestStream>();
   auto state = std::make_shared<RequestState>(*model_->tokenizer, params.stop);
@@ -716,6 +733,7 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
   r.priority = params.priority;
   r.sampling = params.sampling;
   r.timeout_ms = params.timeout_ms;
+  r.media = std::move(media);
   if (params.json) {
     std::shared_ptr<const VocabBytes> vocab;
     {
@@ -791,6 +809,72 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_text(std::string_view pr
   return submit(std::move(tokens), params);
 }
 
+Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tokenize_with_images(
+    std::string_view prompt, std::span<const std::string> images) {
+  if (!vision_) return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
+  const Tokenizer& tok = *model_->tokenizer;
+  // Qwen-VL: <|vision_start|> image rows <|vision_end|>, as llama.cpp's mtmd lays them out.
+  const TokenId begin = tok.find_token("<|vision_start|>"), end = tok.find_token("<|vision_end|>");
+  const TokenId pad = tok.find_token("<|image_pad|>");
+  if (begin == kNoToken || end == kNoToken || pad == kNoToken) {
+    return Unsupported("image input: the vocabulary has no <|vision_start|> / <|vision_end|> / <|image_pad|> tokens");
+  }
+  auto media = std::make_shared<MediaInput>();
+  media->width = model_->config.input_embedding_width();
+  std::vector<TokenId> tokens;
+  size_t pos = 0, used = 0;
+  const int64_t t0 = now_ns();
+  while (true) {
+    const size_t at = prompt.find(kMediaMarker, pos);
+    const std::string_view piece = prompt.substr(pos, at == std::string_view::npos ? std::string_view::npos : at - pos);
+    // BOS (when the model adds one) before the first piece only.
+    if (!piece.empty() || pos == 0) {
+      ENGINE_RETURN_IF_ERROR(tok.encode(piece, /*add_special=*/pos == 0, /*parse_special=*/true, tokens));
+    }
+    if (at == std::string_view::npos) break;
+    if (used >= images.size()) return InvalidArgument("the prompt has more image markers than images");
+    ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
+                                                      reinterpret_cast<const uint8_t*>(images[used].data()),
+                                                      images[used].size())));
+    ENGINE_ASSIGN_OR_RETURN(MediaSegment seg, vision_->encode(img));
+    ++used;
+    tokens.push_back(begin);
+    seg.start = static_cast<int32_t>(tokens.size());
+    tokens.insert(tokens.end(), static_cast<size_t>(seg.rows()), pad);
+    tokens.push_back(end);
+    media->segments.push_back(std::move(seg));
+    pos = at + kMediaMarker.size();
+  }
+  if (used != images.size()) return InvalidArgument("the prompt has fewer image markers than images");
+  tokenize_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+  tokenized_.fetch_add(1, std::memory_order_relaxed);
+  return std::make_pair(std::move(tokens), std::move(media));
+}
+
+Result<int32_t> Engine::image_tokens(std::span<const std::string> images) const {
+  if (!vision_) return Unsupported("this model was started without a vision encoder (--mmproj); it takes text only");
+  int32_t n = 0;
+  const int32_t align = vision_->config().patch_size * vision_->config().merge;
+  for (const std::string& b : images) {
+    ENGINE_ASSIGN_OR_RETURN(vision::RgbImage img, vision::decode_image(std::span<const uint8_t>(
+                                                      reinterpret_cast<const uint8_t*>(b.data()), b.size())));
+    const vision::ImageSize s = vision_->target_size({img.width, img.height});
+    n += (s.width / align) * (s.height / align) + 2;
+  }
+  return n;
+}
+
+Result<std::shared_ptr<RequestStream>> Engine::generate_text_with_images(std::string_view prompt,
+                                                                         std::span<const std::string> images,
+                                                                         const GenerateParams& params) {
+  if (model_->config.is_embedding()) {
+    return Unsupported("embedding models do not support text generation; use /v1/embeddings");
+  }
+  if (images.empty()) return generate_text(prompt, /*parse_special=*/true, params);
+  ENGINE_ASSIGN_OR_RETURN(auto tm, tokenize_with_images(prompt, images));
+  return submit(std::move(tm.first), params, std::move(tm.second));
+}
+
 Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const ChatMessage> messages,
                                                              const GenerateParams& params) {
   if (model_->config.is_embedding()) {
@@ -800,6 +884,9 @@ Result<std::shared_ptr<RequestStream>> Engine::generate_chat(std::span<const Cha
   ENGINE_ASSIGN_OR_RETURN(std::string text, model_->chat_template->apply(messages, /*add_generation_prompt=*/true));
   GenerateParams p = params;
   p.reply_prefix = reply_opening(text);
+  std::vector<std::string> images;
+  for (const ChatMessage& m : messages) images.insert(images.end(), m.images.begin(), m.images.end());
+  if (!images.empty()) return generate_text_with_images(text, images, p);
   return generate_text(text, /*parse_special=*/true, p);
 }
 

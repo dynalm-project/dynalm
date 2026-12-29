@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 
+#include "model/media.h"
 #include "tokenizer/tokenizer.h"
 #include "common/core.h"
 
@@ -29,6 +30,9 @@ struct SeqBatch {
   // taken inside the pass so the pass itself is unchanged; 0 = none. See
   // Transformer::save_recurrent_checkpoint.
   int32_t snapshot_at = 0;
+  // Image rows of this sequence's prompt (they replace the token embeddings
+  // at their positions, and set the M-RoPE positions); null = text only.
+  const MediaInput* media = nullptr;
 };
 
 }  // namespace dynalm
