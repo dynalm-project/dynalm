@@ -371,8 +371,11 @@ void test_nomic_bert(const std::string& nomic_model) {
   // Verify WordPiece tokenization: [CLS], "▁hello", "▁bak", "e", "▁?", "▁world", [UNK], [SEP].
   auto ids = f.engine->model().tokenizer->encode("Hello bake? world unknownword", /*add_special=*/true);
   CHECK((ids == std::vector<TokenId>{2, 4, 6, 7, 8, 5, 1, 3}));
-  // Full Unicode lowercasing: "École" -> "▁école" (id 10).
-  auto uni = f.engine->model().tokenizer->encode("\xC3\x89" "cole", /*add_special=*/true);
+  // Full Unicode lowercasing: "Ωcole" -> "▁ωcole" (id 10). Uncased vocabularies also strip
+  // accents, as llama.cpp does: "Ωcóle" gives the same token.
+  auto uni = f.engine->model().tokenizer->encode("\xCE\xA9" "cole", /*add_special=*/true);
+  CHECK((uni == std::vector<TokenId>{2, 10, 3}));
+  uni = f.engine->model().tokenizer->encode("\xCE\xA9" "c\xC3\xB3" "le", /*add_special=*/true);
   CHECK((uni == std::vector<TokenId>{2, 10, 3}));
   auto c = f.client();
   auto r = c.Post("/v1/embeddings", R"({"input":["hello world","bake?"]})", kJson);
@@ -405,6 +408,57 @@ void test_bert_bge(const std::string& bge_model) {
   std::printf("  bert/bge: [CLS]/[SEP] fallback, learned pos_embd, GELU plain MLP, CLS pooling, L2 norm = 1\n");
 }
 
+// A BERT cross-encoder reranker: /v1/rerank in the Jina and TEI forms, the llama.cpp pair
+// layout, segment ids on the document, and clean 400s for the wrong kind of model.
+void test_rerank(const std::string& rerank_model, const std::string& emb_model) {
+  {
+    Fixture f(rerank_model, ServerOptions{});
+    const Tokenizer& tok = *f.engine->model().tokenizer;
+    size_t second = 0;
+    // [CLS] ▁hello [SEP] ▁world [SEP]: add_eos_token true, add_sep_token false.
+    CHECK((tok.encode_pair("hello", "world", &second) == std::vector<TokenId>{2, 4, 3, 5, 3}));
+    CHECK(second == 3);
+    auto rr = f.engine->rerank("hello", std::vector<std::string>{"world", "bake?", "hello"});
+    CHECK(rr.ok() && rr->scores.size() == 3 && rr->prompt_tokens == 5 + 7 + 5);
+    auto c = f.client();
+    auto r = c.Post("/v1/rerank", R"({"query":"hello","documents":["world","bake?","hello"]})", kJson);
+    CHECK(r && r->status == 200);
+    CHECK(r->body.find(R"("object":"list")") != std::string::npos);
+    CHECK(r->body.find(R"("relevance_score")") != std::string::npos);
+    CHECK(r->body.find(R"("prompt_tokens":17)") != std::string::npos);
+    auto parsed = json::parse(r->body);
+    CHECK(parsed.ok());
+    const json::Array& res = parsed->find("results")->as_array();
+    CHECK(res.size() == 3);
+    for (size_t i = 1; i < res.size(); ++i) {
+      CHECK(res[i - 1].find("relevance_score")->as_number() >= res[i].find("relevance_score")->as_number());
+    }
+    const auto top = static_cast<size_t>(res[0].find("index")->as_number());
+    CHECK(std::abs(res[0].find("relevance_score")->as_number() - rr->scores[top]) < 1e-5);
+    r = c.Post("/rerank", R"({"query":"hello","documents":["world","bake?"],"top_n":1})", kJson);
+    CHECK(r && r->status == 200);
+    parsed = json::parse(r->body);
+    CHECK(parsed.ok() && parsed->find("results")->as_array().size() == 1);
+    r = c.Post("/v1/rerank", R"({"query":"hello","texts":["world"],"return_text":true})", kJson);
+    CHECK(r && r->status == 200);
+    CHECK(r->body.find(R"("score")") != std::string::npos && r->body.find(R"("text":"world")") != std::string::npos);
+    CHECK(r->body.front() == '[');
+    r = c.Post("/v1/rerank", R"({"query":"hello","documents":[]})", kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/rerank", R"({"documents":["x"]})", kJson);
+    CHECK(r && r->status == 400);
+    r = c.Post("/v1/embeddings", R"({"input":"hello"})", kJson);
+    CHECK(r && r->status == 400);
+  }
+  {
+    Fixture f(emb_model, ServerOptions{});
+    auto c = f.client();
+    auto r = c.Post("/v1/rerank", R"({"query":"hello","documents":["world"]})", kJson);
+    CHECK(r && r->status == 400);
+  }
+  std::printf("  rerank: /v1/rerank Jina + TEI forms, top_n, sorted scores, [CLS] q [SEP] d [SEP], 400s on misuse\n");
+}
+
 }  // namespace
 
 int main() {
@@ -414,10 +468,12 @@ int main() {
   const std::string emb_model = (dir / "tiny-emb.gguf").string();
   const std::string nomic_model = (dir / "tiny-nomic.gguf").string();
   const std::string bge_model = (dir / "tiny-bge.gguf").string();
+  const std::string rerank_model = (dir / "tiny-rerank.gguf").string();
   CHECK(test::write_file(model, test::tiny_model_gguf()));
   CHECK(test::write_file(emb_model, test::tiny_gemma_embedding_gguf()));
   CHECK(test::write_file(nomic_model, test::tiny_nomic_bert_gguf()));
   CHECK(test::write_file(bge_model, test::tiny_bert_bge_gguf()));
+  CHECK(test::write_file(rerank_model, test::tiny_bert_bge_gguf(29, /*cross_encoder=*/true)));
   test_open_server(model);
   test_api_key(model);
   test_metrics_disabled(model);
@@ -433,6 +489,7 @@ int main() {
   test_embeddings(model, emb_model);
   test_nomic_bert(nomic_model);
   test_bert_bge(bge_model);
+  test_rerank(rerank_model, bge_model);
   std::filesystem::remove_all(dir);
   std::printf("all server tests passed (%d checks)\n", g_checks);
   return 0;

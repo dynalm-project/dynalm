@@ -9,6 +9,8 @@
 //          (Llama-2, Mistral, Gemma, Phi-3)
 //   kWpm — BERT WordPiece (ggml stores word starts with leading U+2581 '▁'
 //          and continuation pieces without prefix)
+//   kUgm — SentencePiece unigram (llama.cpp "t5": T5, XLM-RoBERTa / bge-m3),
+//          with the precompiled normalization charsmap
 //
 // Token IDs are never hard-coded: BOS/EOS/end-of-generation sets come from
 // model metadata.
@@ -41,7 +43,7 @@ enum class TokenType : uint8_t {
 };
 
 struct TokenizerData {
-  enum class Model { kBpe, kSpm, kWpm };
+  enum class Model { kBpe, kSpm, kWpm, kUgm };
   Model model = Model::kBpe;
   std::string pre = "default";  // BPE pre-tokenizer id
 
@@ -59,6 +61,20 @@ struct TokenizerData {
   bool add_bos = false;
   bool add_eos = false;
   bool add_space_prefix = true;  // SPM only
+  // WPM normalizer (tokenizer.ggml.normalizer.*; llama.cpp defaults: lowercase, and strip accents
+  // when lowercasing).
+  bool lowercase = true;
+  bool strip_accents = true;
+  // Reranker query/document pairs without a rerank template, as llama.cpp's format_prompt_rerank:
+  // [BOS] query [EOS] [SEP] document [EOS], each special by llama.cpp's own flags (its
+  // add_eos_token default is false; add_sep_token defaults to true for WordPiece).
+  TokenId sep = kNoToken;
+  bool pair_add_eos = false;
+  bool pair_add_sep = false;
+  // UGM only: SentencePiece's precompiled normalization charsmap (XCDA + replacement strings)
+  // and normalizer flags, as llama.cpp's llm_tokenizer_ugm reads them.
+  std::vector<uint8_t> precompiled_charsmap;
+  bool remove_extra_whitespaces = false;
 };
 
 class Tokenizer {
@@ -84,6 +100,10 @@ class Tokenizer {
   TokenType token_type(TokenId id) const;
   TokenId bos() const { return data_.bos; }
   TokenId eos() const { return data_.eos; }
+  // Tokens of a reranker (query, document) pair; see TokenizerData::pair_add_eos. `second_start`,
+  // when given, gets the index of the document's first token (its BERT segment starts there).
+  std::vector<TokenId> encode_pair(std::string_view query, std::string_view document,
+                                   size_t* second_start = nullptr) const;
   bool is_eog(TokenId id) const { return eog_.contains(id); }
   const std::unordered_set<TokenId>& eog_tokens() const { return eog_; }
   TokenizerData::Model model() const { return data_.model; }

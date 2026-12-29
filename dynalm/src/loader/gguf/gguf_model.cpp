@@ -398,10 +398,27 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     c.causal_attention = *causal;
   }
   ENGINE_ASSIGN_OR_RETURN(int64_t pool, arch_int_or(f, arch, "pooling_type", 0));
-  if (pool < 0 || pool > 3) {
+  if (pool < 0 || pool > 4) {
     return Unsupported("pooling_type " + std::to_string(pool) + " is not supported");
   }
+  // A cross-encoder converted without pooling_type (e.g. ms-marco-MiniLM) is still a reranker:
+  // llama.cpp runs it with --pooling rank; here its classifier head decides.
+  if (pool == 0 && f.find_tensor("cls.output.weight") != nullptr) pool = 4;
   c.pooling = static_cast<PoolingType>(pool);
+  if (c.is_rerank()) {
+    if (auto labels = f.get_array(arch + ".classifier.output_labels"); labels.ok() && labels->count > 0) {
+      c.cls_out_count = static_cast<int32_t>(labels->count);
+    }
+    if (auto act = f.get_string(arch + ".classifier.activation"); act.ok() && *act != "tanh") {
+      return Unsupported("classifier activation '" + std::string(*act) + "' is not supported");
+    }
+    ENGINE_ASSIGN_OR_RETURN(int64_t cls_pool, arch_int_or(f, arch, "classifier.pooling_type", -1));
+    if (cls_pool != -1 && cls_pool != 2) {
+      return Unsupported("classifier pooling_type " + std::to_string(cls_pool) + " is not supported");
+    }
+    if (f.find_tensor("cls.norm.weight") != nullptr) return Unsupported("classifier head norm (cls.norm) is not supported");
+    c.cls_softmax = arch == "qwen3";
+  }
   return c;
 }
 
@@ -426,6 +443,11 @@ constexpr NameRole kGlobal[] = {
     // EmbeddingGemma dense projection heads (Sentence-Transformers modules).
     {"dense_2.weight", TensorRole::kDense2Out},
     {"dense_3.weight", TensorRole::kDense3Out},
+    // Reranker classification head: optional pooler dense (+ tanh), then the output projection.
+    {"cls.weight", TensorRole::kClsDense},
+    {"cls.bias", TensorRole::kClsDenseBias},
+    {"cls.output.weight", TensorRole::kClsOut},
+    {"cls.output.bias", TensorRole::kClsOutBias},
     // BERT / Nomic-BERT embedding additions and norm.
     {"token_types.weight", TensorRole::kTokenTypes},
     {"position_embd.weight", TensorRole::kPositionEmbedding},

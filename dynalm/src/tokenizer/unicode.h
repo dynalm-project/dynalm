@@ -14,6 +14,11 @@ struct CodepointRange {
   uint32_t first, last;
 };
 
+struct NfdRange {
+  uint32_t first, last;
+  uint32_t base;
+};
+
 struct CaseRange {
   uint32_t first, last;
   uint32_t step;
@@ -33,6 +38,10 @@ bool is_whitespace(uint32_t cp);
 bool is_punctuation(uint32_t cp);  // \p{P}
 bool is_symbol(uint32_t cp);       // \p{S}
 bool is_mark(uint32_t cp);         // \p{M}
+bool is_control(uint32_t cp);      // \p{C} without unassigned (Cc, Cf, Co, Cs), as llama.cpp
+// First code point of the canonical decomposition (NFD) of `cp`, or `cp`. llama.cpp's
+// "NFD" for the WordPiece normalizer is this one-code-point mapping.
+uint32_t nfd_base(uint32_t cp);
 // The case classes of the GPT-4o (o200k) pre-tokenizer regex:
 // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}].
 bool is_upper_class(uint32_t cp);

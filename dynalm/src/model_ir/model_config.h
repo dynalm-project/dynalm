@@ -32,6 +32,7 @@ enum class PoolingType : uint8_t {
   kMean = 1,  // average across tokens
   kCls = 2,   // first token
   kLast = 3,  // last token
+  kRank = 4,  // reranker: the classification head on the first token (last when causal)
 };
 
 struct MoeConfig {
@@ -191,8 +192,17 @@ struct ModelConfig {
   bool causal_attention = true;
   PoolingType pooling = PoolingType::kNone;
   int64_t embedding_out_dim = 0;  // 0 = hidden_size; set when dense projection heads change dim
+  // Rerankers (PoolingType::kRank, llama.cpp's LLAMA_POOLING_TYPE_RANK): the classifier gives
+  // `cls_out_count` scores (`<arch>.classifier.output_labels`); the first is the relevance score.
+  // Qwen3 rerankers give [yes, no] and take a softmax over them.
+  int32_t cls_out_count = 1;
+  bool cls_softmax = false;
   bool is_embedding() const { return pooling != PoolingType::kNone; }
-  int64_t embedding_dim() const { return embedding_out_dim > 0 ? embedding_out_dim : hidden_size; }
+  bool is_rerank() const { return pooling == PoolingType::kRank; }
+  int64_t embedding_dim() const {
+    if (is_rerank()) return cls_out_count;
+    return embedding_out_dim > 0 ? embedding_out_dim : hidden_size;
+  }
   // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
   // output is multiplied by sigmoid(gate) before the output projection.
   bool attn_output_gate = false;

@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "tokenizer/pretokenizer.h"
 #include "tokenizer/unicode.h"
@@ -118,6 +121,20 @@ Status Tokenizer::encode(std::string_view text, bool add_special, bool parse_spe
 std::vector<TokenId> Tokenizer::encode(std::string_view text, bool add_special, bool parse_special) const {
   std::vector<TokenId> out;
   (void)encode(text, add_special, parse_special, out);
+  return out;
+}
+
+std::vector<TokenId> Tokenizer::encode_pair(std::string_view query, std::string_view document,
+                                            size_t* second_start) const {
+  const TokenId eos = data_.eos != kNoToken ? data_.eos : data_.sep;
+  std::vector<TokenId> out;
+  if (data_.add_bos && data_.bos != kNoToken) out.push_back(data_.bos);
+  (void)encode(query, /*add_special=*/false, /*parse_special=*/false, out);
+  if (data_.pair_add_eos && eos != kNoToken) out.push_back(eos);
+  if (data_.pair_add_sep && data_.sep != kNoToken) out.push_back(data_.sep);
+  if (second_start) *second_start = out.size();
+  (void)encode(document, /*add_special=*/false, /*parse_special=*/false, out);
+  if (data_.pair_add_eos && eos != kNoToken) out.push_back(eos);
   return out;
 }
 
@@ -560,16 +577,19 @@ class WpmTokenizer final : public Tokenizer {
  private:
   static constexpr std::string_view kWordPrefix = "\xE2\x96\x81";  // U+2581 '▁'
 
+  // A single-character word: punctuation, ASCII symbols and CJK ideographs (llama.cpp
+  // llm_tokenizer_wpm_session::preprocess; non-ASCII symbols such as '€' stay in the word).
   static bool is_wpm_punct(uint32_t cp) {
     if ((cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)) {
       return true;
     }
-    return unicode::is_punctuation(cp) || unicode::is_symbol(cp);
+    return unicode::is_punctuation(cp);
   }
 
+  // llama.cpp's is_chinese_char, which follows the HF Rust code (0x2B920, not 0x2B820).
   static bool is_cjk(uint32_t cp) {
     return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x20000 && cp <= 0x2A6DF) ||
-           (cp >= 0x2A700 && cp <= 0x2B73F) || (cp >= 0x2B740 && cp <= 0x2B81F) || (cp >= 0x2B820 && cp <= 0x2CEAF) ||
+           (cp >= 0x2A700 && cp <= 0x2B73F) || (cp >= 0x2B740 && cp <= 0x2B81F) || (cp >= 0x2B920 && cp <= 0x2CEAF) ||
            (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x2F800 && cp <= 0x2FA1F);
   }
 
@@ -617,22 +637,26 @@ class WpmTokenizer final : public Tokenizer {
     std::string word;
     size_t i = 0;
     while (i < text.size()) {
-      const uint32_t cp = unicode::decode_utf8(text, i);
-      if (cp == 0 || cp == 0xFFFD || unicode::is_whitespace(cp)) {
+      uint32_t cp = unicode::decode_utf8(text, i);
+      // Strip accents as llama.cpp does: map to the first code point of the NFD, then drop marks.
+      if (data_.strip_accents) cp = unicode::nfd_base(cp);
+      if (unicode::is_whitespace(cp)) {
         encode_word(word, out);
         word.clear();
         continue;
       }
+      if (cp == 0 || cp == 0xFFFD || unicode::is_control(cp)) continue;
+      if (data_.strip_accents && unicode::is_mark(cp)) continue;
+      // Full Unicode simple lowercasing (BERT uncased vocabularies store lowercase pieces).
+      const uint32_t lc = data_.lowercase ? unicode::to_lower(cp) : cp;
       if (is_wpm_punct(cp) || is_cjk(cp)) {
         encode_word(word, out);
         word.clear();
         std::string single;
-        unicode::append_utf8(cp, single);
+        unicode::append_utf8(lc, single);
         encode_word(single, out);
         continue;
       }
-      // Full Unicode simple lowercasing (BERT uncased vocabularies store lowercase pieces).
-      const uint32_t lc = unicode::to_lower(cp);
       unicode::append_utf8(lc, word);
     }
     encode_word(word, out);
@@ -651,6 +675,241 @@ class WpmTokenizer final : public Tokenizer {
 
 }  // namespace
 
+// ===========================================================================
+// SentencePiece unigram (llama.cpp UGM, tokenizer model "t5"): T5, XLM-RoBERTa (bge-m3).
+// A port of llama.cpp's llm_tokenizer_ugm: the precompiled charsmap normalizer (an
+// XOR-compressed compact double array, XCDA, then replacement strings), then the
+// SentencePiece Viterbi search over piece scores.
+
+class UgmTokenizer final : public Tokenizer {
+ public:
+  explicit UgmTokenizer(TokenizerData data) : Tokenizer(std::move(data)) {}
+
+  Status init() {
+    ENGINE_RETURN_IF_ERROR(init_common());
+    if (data_.scores.size() != data_.tokens.size()) return Corrupt("tokenizer: UGM model without scores");
+    if (data_.unk == kNoToken) return Corrupt("tokenizer: UGM model without an unknown token");
+    const std::vector<uint8_t>& cm = data_.precompiled_charsmap;
+    if (!cm.empty()) {
+      if (cm.size() < 4) return Corrupt("tokenizer: precompiled_charsmap too short");
+      uint32_t xcda_bytes = 0;
+      std::memcpy(&xcda_bytes, cm.data(), 4);
+      if (xcda_bytes % 4 != 0 || 4 + static_cast<size_t>(xcda_bytes) > cm.size()) {
+        return Corrupt("tokenizer: precompiled_charsmap XCDA size out of range");
+      }
+      xcda_.resize(xcda_bytes / 4);
+      std::memcpy(xcda_.data(), cm.data() + 4, xcda_bytes);
+      replacements_.assign(reinterpret_cast<const char*>(cm.data()) + 4 + xcda_bytes,
+                           cm.size() - 4 - xcda_bytes);
+    }
+    float min_score = std::numeric_limits<float>::max();
+    int n_bytes = 0;
+    for (size_t id = 0; id < data_.tokens.size(); ++id) {
+      const TokenType ty = token_type(static_cast<TokenId>(id));
+      const std::string& s = data_.tokens[id];
+      if (ty == TokenType::kNormal) min_score = std::min(min_score, data_.scores[id]);
+      if (ty == TokenType::kNormal || ty == TokenType::kUserDefined || ty == TokenType::kUnused) {
+        if (!s.empty()) {
+          matchable_.insert_or_assign(s, static_cast<TokenId>(id));  // a later duplicate wins, as llama.cpp's trie
+          max_len_ = std::max(max_len_, s.size());
+        }
+      }
+      if (ty == TokenType::kUserDefined) {
+        // llama.cpp's naive_trie::get_longest_prefix walks as far as any user-defined token's
+        // path goes, ending on a token or not: keep every prefix.
+        for (size_t n = 1; n <= s.size(); ++n) user_prefixes_.insert(s.substr(0, n));
+      }
+      if (ty == TokenType::kByte) ++n_bytes;
+    }
+    unk_score_ = static_cast<double>(min_score) - 10.0;
+    byte_fallback_ = n_bytes == 256;
+    if (byte_fallback_) {
+      for (int b = 0; b < 256; ++b) {
+        char name[8];
+        std::snprintf(name, sizeof(name), "<0x%02X>", b);
+        byte_token_[b] = find_token(name);
+        if (byte_token_[b] == kNoToken) byte_token_[b] = find_token(std::string(1, static_cast<char>(b)));
+        if (byte_token_[b] == kNoToken) byte_fallback_ = false;
+      }
+    }
+    return Status::Ok();
+  }
+
+ protected:
+  void encode_fragment(std::string_view text, bool /*at_start*/, std::vector<TokenId>& out) const override {
+    std::string norm;
+    normalize(text, norm);
+    const size_t n = norm.size();
+    if (n == 0) return;
+    struct Best {
+      TokenId id;
+      size_t from;
+      double score;
+    };
+    std::vector<Best> best(n + 1, {data_.unk, 0, -std::numeric_limits<double>::max()});
+    best[0] = {data_.unk, 0, 0.0};
+    for (size_t off = 0; off < n;) {
+      const size_t cp_len = std::min<size_t>(utf8_len(static_cast<unsigned char>(norm[off])), n - off);
+      const double base = best[off].score;
+      bool single_cp = false;
+      const size_t lim = std::min(n - off, max_len_);
+      for (size_t len = 1; len <= lim; ++len) {
+        auto it = matchable_.find(std::string_view(norm.data() + off, len));
+        if (it == matchable_.end()) continue;
+        if (len == cp_len) single_cp = true;
+        const TokenId id = it->second;
+        const double s = token_type(id) == TokenType::kUserDefined ? 0.0 : data_.scores[static_cast<size_t>(id)];
+        Best& champ = best[off + len];
+        if (base + s > champ.score) champ = {id, off, base + s};
+      }
+      if (!single_cp) {
+        Best& champ = best[off + cp_len];
+        if (base + unk_score_ > champ.score) champ = {data_.unk, off, base + unk_score_};
+      }
+      off += cp_len;
+    }
+    // Backtrack; unknown spans become byte tokens with byte fallback, else one UNK per run.
+    const size_t start = out.size();
+    size_t span_end = n;
+    bool prev_unk = false;
+    for (size_t pos = n;;) {
+      const Best& b = best[pos];
+      const bool unk = b.id == data_.unk;
+      if (unk && byte_fallback_) {
+        for (size_t i = span_end; i > b.from; --i) out.push_back(byte_token_[static_cast<unsigned char>(norm[i - 1])]);
+      } else if (!(prev_unk && unk)) {
+        out.push_back(b.id);
+      }
+      if (b.from == 0) break;
+      prev_unk = unk;
+      span_end = b.from;
+      pos = b.from;
+    }
+    std::reverse(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+  }
+
+  void decode_normal(TokenId id, std::string& out) const override {
+    const std::string& t = data_.tokens[static_cast<size_t>(id)];
+    if (token_type(id) == TokenType::kByte && t.size() == 6 && t.starts_with("<0x")) {
+      out += static_cast<char>(std::stoi(t.substr(3, 2), nullptr, 16));
+      return;
+    }
+    for (size_t i = 0; i < t.size(); ++i) {
+      if (t.compare(i, 3, "\xE2\x96\x81") == 0) {
+        out += ' ';
+        i += 2;
+      } else {
+        out += t[i];
+      }
+    }
+  }
+
+ private:
+  static size_t utf8_len(unsigned char c) {
+    // llama.cpp's unicode_len_utf8: by the lead byte's high nibble.
+    static constexpr size_t kLen[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4};
+    return kLen[c >> 4];
+  }
+
+  // XCDA entry fields (see llama.cpp's xcda_array_view). Out-of-range indexes end the match.
+  bool node(size_t i, uint32_t& v) const {
+    if (i >= xcda_.size()) return false;
+    v = xcda_[i];
+    return true;
+  }
+  static uint32_t base_of(uint32_t p) { return (p >> 10) << ((p & (1U << 9)) >> 6); }
+  static uint32_t lcheck_of(uint32_t p) { return p & ((1U << 31) | 0xFF); }
+  static bool leaf_of(uint32_t p) { return ((p >> 8) & 1) != 0; }
+  static uint32_t value_of(uint32_t p) { return p & ((1U << 31) - 1); }
+
+  // One normalization step at `off`: the replacement text and how many input bytes it consumed.
+  std::string_view normalize_prefix(std::string_view in, size_t off, size_t& consumed) const {
+    // A user-defined token's text passes through unchanged.
+    size_t ud = 0;
+    while (off + ud < in.size() && user_prefixes_.contains(std::string(in.substr(off, ud + 1)))) ++ud;
+    if (ud > 0) {
+      consumed = ud;
+      return in.substr(off, ud);
+    }
+    size_t best_len = 0;
+    size_t best_off = 0;
+    uint32_t p = 0;
+    if (!xcda_.empty() && node(0, p)) {
+      uint32_t idx = base_of(p);
+      for (size_t i = off; i < in.size(); ++i) {
+        const auto c = static_cast<unsigned char>(in[i]);
+        if (c == 0) break;
+        idx ^= c;
+        if (!node(idx, p) || lcheck_of(p) != c) break;
+        const bool leaf = leaf_of(p);
+        idx ^= base_of(p);
+        if (leaf) {
+          if (!node(idx, p)) break;
+          best_len = i - off + 1;
+          best_off = value_of(p);
+        }
+      }
+    }
+    if (best_len > 0 && best_off < replacements_.size()) {
+      const size_t end = replacements_.find('\0', best_off);
+      if (end != std::string::npos) {
+        consumed = best_len;
+        return std::string_view(replacements_).substr(best_off, end - best_off);
+      }
+    }
+    // A valid UTF-8 sequence passes through; an invalid byte becomes U+FFFD.
+    const auto c0 = static_cast<unsigned char>(in[off]);
+    const int len = unicode::utf8_sequence_length(c0);
+    size_t j = off;
+    const uint32_t cp = unicode::decode_utf8(in, j);
+    if (len > 0 && j - off == static_cast<size_t>(len) && !(len == 1 && cp != c0)) {
+      consumed = j - off;
+      return in.substr(off, consumed);
+    }
+    consumed = 1;
+    return "\xEF\xBF\xBD";
+  }
+
+  void normalize(std::string_view in, std::string& out) const {
+    out.clear();
+    out.reserve(in.size() * 3);
+    static constexpr std::string_view kSpace = "\xE2\x96\x81";  // escape_whitespaces
+    const bool prepend = data_.add_space_prefix;               // treat_whitespace_as_suffix = false
+    const bool merge = data_.remove_extra_whitespaces;
+    bool prepended = false;
+    bool in_word = false;
+    for (size_t off = 0; off < in.size();) {
+      size_t consumed = 0;
+      const std::string_view r = normalize_prefix(in, off, consumed);
+      for (char c : r) {
+        if (c != ' ') {
+          if (!in_word) {
+            in_word = true;
+            if ((prepend && !prepended) || merge) {
+              out.append(kSpace);
+              prepended = true;
+            }
+          }
+          out.push_back(c);
+        } else {
+          in_word = false;
+          if (!merge) out.append(kSpace);
+        }
+      }
+      off += consumed;
+    }
+  }
+
+  std::vector<uint32_t> xcda_;
+  std::string replacements_;
+  std::unordered_map<std::string, TokenId, Hash, std::equal_to<>> matchable_;
+  std::unordered_set<std::string> user_prefixes_;
+  size_t max_len_ = 0;
+  double unk_score_ = 0.0;
+  bool byte_fallback_ = false;
+  TokenId byte_token_[256] = {};
+};
+
 Result<std::unique_ptr<Tokenizer>> Tokenizer::create(TokenizerData data) {
   if (data.model == TokenizerData::Model::kBpe) {
     auto t = std::make_unique<BpeTokenizer>(std::move(data));
@@ -659,6 +918,11 @@ Result<std::unique_ptr<Tokenizer>> Tokenizer::create(TokenizerData data) {
   }
   if (data.model == TokenizerData::Model::kWpm) {
     auto t = std::make_unique<WpmTokenizer>(std::move(data));
+    ENGINE_RETURN_IF_ERROR(t->init());
+    return std::unique_ptr<Tokenizer>(std::move(t));
+  }
+  if (data.model == TokenizerData::Model::kUgm) {
+    auto t = std::make_unique<UgmTokenizer>(std::move(data));
     ENGINE_RETURN_IF_ERROR(t->init());
     return std::unique_ptr<Tokenizer>(std::move(t));
   }

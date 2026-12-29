@@ -31,6 +31,10 @@ enum class TensorRole : uint8_t {
   kRopeFreqsLong,  // LongRoPE factors for contexts beyond rope.original_context (Phi-3)
   kDense2Out,      // Sentence-Transformers 2_Dense projection (EmbeddingGemma)
   kDense3Out,      // Sentence-Transformers 3_Dense projection (EmbeddingGemma)
+  kClsDense,       // reranker pooler dense [hidden, hidden] (cls.weight), tanh after it
+  kClsDenseBias,
+  kClsOut,         // reranker classifier [labels, hidden] (cls.output.weight)
+  kClsOutBias,
   kTokenTypes,     // token type (segment) embeddings (BERT / Nomic-BERT)
   kPositionEmbedding,  // learned position embeddings (BERT / BGE)
   kTokenEmbdNorm,      // LayerNorm after token (+ type) embedding (BERT / Nomic-BERT)

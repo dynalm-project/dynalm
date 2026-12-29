@@ -80,8 +80,12 @@ class Transformer {
   // model's attention causality (bidirectional for gemma-embedding), applies
   // output norm, pooling, optional dense projection heads, and L2
   // normalization. `out` must have length config().embedding_dim().
+  // `token_types`: BERT segment ids per token (empty: all 0), for cross-encoder rerankers.
   Status forward_embed(std::span<const TokenId> tokens, KvBlockPool& cache,
-                       std::span<const int32_t> block_table, std::span<float> out);
+                       std::span<const int32_t> block_table, std::span<float> out,
+                       std::span<const int32_t> token_types = {});
+  // Rows in the model's token-type (segment) table; 0 when it has none.
+  int64_t token_type_count() const { return token_types_.data() != nullptr ? token_types_.dim(0) : 0; }
 
   // Plans batches for this model on this backend (DD-051).
   const BatchPlanner& planner() const { return *planner_; }
@@ -150,6 +154,7 @@ class Transformer {
   void reset_profile() { profile_ = ForwardProfile{}; }
 
  private:
+  Status load_cls_head(const TensorRegistry& w);  // reranker classifier head (PoolingType::kRank)
   // A hyper-connection mixer: per-stream RMSNorm gammas (host), the low-rank
   // down / up projections and the per-stream inject projection, or one merged
   // down|inject weight. No inject for the output head.
@@ -259,6 +264,10 @@ class Transformer {
 
   TensorView tok_embd_, output_norm_, output_norm_b_, lm_head_;
   TensorView dense2_out_, dense3_out_;  // optional EmbeddingGemma dense projection heads
+  // Reranker classification head (PoolingType::kRank), dequantized to f32 rows on the host:
+  // optional pooler [cls_hidden_, hidden] + bias + tanh, then [cls_out_count, cls_hidden_] + bias.
+  std::vector<float> cls_w_, cls_b_, cls_out_w_, cls_out_b_;
+  int64_t cls_hidden_ = 0;
   TensorView token_types_, pos_embd_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
   std::vector<int32_t> token_type_zeros_;
   // Gemma 4 per-layer inputs: the token table, the embedding's projection and
@@ -266,6 +275,7 @@ class Transformer {
   // and the projection, [rows, dim] for a layer's gate; a vector of ones (V norm).
   TensorView pl_tok_, pl_model_proj_, pl_proj_norm_, ones_;
   Tensor pl_in_, pl_tmp_, pl_gate_;
+  std::span<const int32_t> embed_token_types_;  // set for one forward_embed call
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
   std::vector<Layer> layers_;

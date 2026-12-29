@@ -25,6 +25,7 @@ Status check_tokenizer_kind(std::string_view model, std::string_view pre) {
   if (model == "llama") return Status::Ok();  // SentencePiece: no pre-tokenizer
   if (model == "bert") return Status::Ok();   // BERT WordPiece: no pre-tokenizer
   if (model == "gemma4") return Status::Ok(); // SentencePiece-style BPE (its own splitting)
+  if (model == "t5") return Status::Ok();     // SentencePiece unigram: no pre-tokenizer
   if (model != "gpt2") return Unsupported("tokenizer model '" + std::string(model) + "' is not supported yet");
   return pretokenizer_from_name(pre.empty() ? "default" : pre).status();
 }
@@ -36,6 +37,7 @@ Result<TokenizerData> read_tokenizer_data(const GgufFile& f) {
   ENGINE_RETURN_IF_ERROR(check_tokenizer_kind(model, pre.ok() ? *pre : std::string_view()));
   if (model == "gpt2" || model == "gemma4") d.model = TokenizerData::Model::kBpe;
   else if (model == "bert") d.model = TokenizerData::Model::kWpm;
+  else if (model == "t5") d.model = TokenizerData::Model::kUgm;
   else d.model = TokenizerData::Model::kSpm;
   if (pre.ok()) d.pre = std::string(*pre);
   if (model == "gemma4") d.pre = "gemma4";
@@ -96,11 +98,38 @@ Result<TokenizerData> read_tokenizer_data(const GgufFile& f) {
   if (d.pre == "gemma4") d.add_bos = true;  // as llama.cpp (PR 21500): Gemma 4 always starts with BOS
   d.add_eos = optional_bool(f, "tokenizer.ggml.add_eos_token", wpm);
   d.add_space_prefix = optional_bool(f, "tokenizer.ggml.add_space_prefix", spm);
+  if (d.model == TokenizerData::Model::kUgm) {
+    // llama.cpp's UGM defaults: no BOS, EOS; the charsmap is optional.
+    d.add_bos = optional_bool(f, "tokenizer.ggml.add_bos_token", false);
+    d.add_eos = optional_bool(f, "tokenizer.ggml.add_eos_token", true);
+    d.remove_extra_whitespaces = optional_bool(f, "tokenizer.ggml.remove_extra_whitespaces", false);
+    if (optional_bool(f, "tokenizer.ggml.normalizer.nfc", false)) {
+      return Unsupported("UGM tokenizer with NFC normalization is not supported yet");
+    }
+    if (auto a = f.get_array("tokenizer.ggml.precompiled_charsmap"); a.ok()) {
+      ENGINE_ASSIGN_OR_RETURN(auto bytes, GgufFile::array_ints(*a));
+      d.precompiled_charsmap.reserve(bytes.size());
+      for (int64_t b : bytes) d.precompiled_charsmap.push_back(static_cast<uint8_t>(b));
+    }
+    if (d.unk == kNoToken) d.unk = 2;  // llama.cpp's t5 default
+    if (d.eos == kNoToken) d.eos = 1;
+  }
+  d.lowercase = optional_bool(f, "tokenizer.ggml.normalizer.lowercase", true);
+  d.strip_accents = optional_bool(f, "tokenizer.ggml.normalizer.strip_accents", d.lowercase);
+  d.sep = optional_id(f, "tokenizer.ggml.seperator_token_id");
+  if (d.sep == kNoToken) d.sep = optional_id(f, "tokenizer.ggml.separator_token_id");
+  d.pair_add_eos = optional_bool(f, "tokenizer.ggml.add_eos_token", false);
+  d.pair_add_sep = optional_bool(f, "tokenizer.ggml.add_sep_token", wpm);
   return d;
 }
 
 std::string read_chat_template(const GgufFile& f) {
   auto t = f.get_string("tokenizer.chat_template");
+  return t.ok() ? std::string(*t) : std::string();
+}
+
+std::string read_rerank_template(const GgufFile& f) {
+  auto t = f.get_string("tokenizer.chat_template.rerank");
   return t.ok() ? std::string(*t) : std::string();
 }
 
