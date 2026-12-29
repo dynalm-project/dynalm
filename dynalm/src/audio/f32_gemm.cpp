@@ -76,6 +76,22 @@ void F32Weight::apply(const float* x, int64_t m, float* y, Device& dev, ThreadPo
   }
 }
 
+void detail::multiply_panel_row(const float* xp, const float* wp, const float* bias, float* y, int64_t rows, int64_t n,
+                                int64_t k) {
+  const qmm::SmeGemm* sme = qmm::sme_gemm();
+  const int64_t np = (n + P - 1) / P;
+  for (int64_t j = 0; j < np; ++j) {
+    const int cols = static_cast<int>(std::min<int64_t>(P, n - j * P));
+    float* yb = y + j * P;
+    sme->block(xp, wp + j * P * k, k, yb, n, static_cast<int>(rows), cols);
+    if (bias != nullptr) {
+      for (int64_t r = 0; r < rows; ++r) {
+        for (int cc = 0; cc < cols; ++cc) yb[r * n + cc] += bias[j * P + cc];
+      }
+    }
+  }
+}
+
 void gemm_f32(const float* x, const float* w, float* y, int64_t m, int64_t n, int64_t k, Device& dev, ThreadPool& pool) {
   const qmm::SmeGemm* sme = qmm::sme_gemm();
   if (sme == nullptr) {

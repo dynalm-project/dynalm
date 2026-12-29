@@ -316,6 +316,26 @@ struct KokoroModel::Impl {
       return y;
     }
     const int64_t kc = static_cast<int64_t>(c.k) * c.cin;
+    if (c.w.sme_panels()) {
+      // im2col straight into k-major SME panels: panel[(j * cin + ch) * 32 + i].
+      constexpr int64_t P = 32;
+      auto fill = [&](int64_t pi, float* panel) {
+        std::memset(panel, 0, sizeof(float) * static_cast<size_t>(P * kc));
+        const int64_t rows = std::min(P, t_out - pi * P);
+        for (int64_t i = 0; i < rows; ++i) {
+          const int64_t base = (pi * P + i) * c.stride - c.pad;
+          for (int j = 0; j < c.k; ++j) {
+            const int64_t src = base + static_cast<int64_t>(j) * c.dil;
+            if (src < 0 || src >= t) continue;
+            const float* xr = x.data() + src * c.cin;
+            float* p = panel + static_cast<int64_t>(j) * c.cin * P + i;
+            for (int ch = 0; ch < c.cin; ++ch) p[ch * P] = xr[ch];
+          }
+        }
+      };
+      c.w.apply_panels(t_out, fill, y.data(), *pool);
+      return y;
+    }
     std::vector<float> cols;
     for (int64_t t0 = 0; t0 < t_out; t0 += kTile) {
       const int64_t rows = std::min(kTile, t_out - t0);
@@ -374,21 +394,37 @@ struct KokoroModel::Impl {
       for (int j = 0; j < style_dim; ++j) acc += static_cast<double>(w[j]) * s[static_cast<size_t>(j)];
       h[static_cast<size_t>(i)] = static_cast<float>(acc);
     }
-    pool->parallel_for(static_cast<size_t>(c), 8, [&](size_t c0, size_t c1) {
-      for (size_t ch = c0; ch < c1; ++ch) {
-        double mean = 0, var = 0;
-        for (int64_t i = 0; i < t; ++i) mean += x[static_cast<size_t>(i) * c + ch];
-        mean /= static_cast<double>(t);
+    // Blocks of channels, walked row by row (the rows are contiguous in memory).
+    constexpr int kBlock = 16;
+    const int blocks = (c + kBlock - 1) / kBlock;
+    pool->parallel_for(static_cast<size_t>(blocks), 1, [&](size_t b0, size_t b1) {
+      for (size_t blk = b0; blk < b1; ++blk) {
+        const int c0 = static_cast<int>(blk) * kBlock, nc = std::min(kBlock, c - c0);
+        double sum[kBlock] = {}, sq[kBlock] = {};
         for (int64_t i = 0; i < t; ++i) {
-          const double d = x[static_cast<size_t>(i) * c + ch] - mean;
-          var += d * d;
+          const float* xr = x.data() + static_cast<size_t>(i) * c + c0;
+          for (int j = 0; j < nc; ++j) sum[j] += xr[j];
         }
-        const auto inv = static_cast<float>(1.0 / std::sqrt(var / static_cast<double>(t) + 1e-5));
-        const auto m = static_cast<float>(mean);
-        const float g = 1.0f + h[ch], b = h[static_cast<size_t>(c) + ch], nw = n.norm_w[ch], nb = n.norm_b[ch];
+        float mean[kBlock], scale[kBlock], shift[kBlock];
+        for (int j = 0; j < nc; ++j) mean[j] = static_cast<float>(sum[j] / static_cast<double>(t));
         for (int64_t i = 0; i < t; ++i) {
-          float& v = x[static_cast<size_t>(i) * c + ch];
-          v = g * ((v - m) * inv * nw + nb) + b;
+          const float* xr = x.data() + static_cast<size_t>(i) * c + c0;
+          for (int j = 0; j < nc; ++j) {
+            const double d = static_cast<double>(xr[j]) - mean[j];
+            sq[j] += d * d;
+          }
+        }
+        for (int j = 0; j < nc; ++j) {
+          const size_t ch = static_cast<size_t>(c0 + j);
+          const auto inv = static_cast<float>(1.0 / std::sqrt(sq[j] / static_cast<double>(t) + 1e-5));
+          // g * ((v - m) * inv * nw + nb) + b  ==  v * scale + shift
+          const float g = 1.0f + h[ch], b = h[static_cast<size_t>(c) + ch];
+          scale[j] = g * inv * n.norm_w[ch];
+          shift[j] = g * (n.norm_b[ch] - mean[j] * inv * n.norm_w[ch]) + b;
+        }
+        for (int64_t i = 0; i < t; ++i) {
+          float* xr = x.data() + static_cast<size_t>(i) * c + c0;
+          for (int j = 0; j < nc; ++j) xr[j] = xr[j] * scale[j] + shift[j];
         }
       }
     });
@@ -962,6 +998,11 @@ std::vector<float> KokoroModel::Impl::generator(std::vector<float> x, int64_t t,
   }
   // STFT of the source: centred (reflect pad n_fft/2), periodic Hann, |X| and angle.
   const int nb = n_fft / 2 + 1, half = n_fft / 2;
+  std::vector<double> cos_t(static_cast<size_t>(n_fft)), sin_t(static_cast<size_t>(n_fft));
+  for (int i = 0; i < n_fft; ++i) {
+    cos_t[static_cast<size_t>(i)] = std::cos(2 * kPi * i / n_fft);
+    sin_t[static_cast<size_t>(i)] = std::sin(2 * kPi * i / n_fft);
+  }
   const int64_t sframes = n / hop + 1;
   std::vector<float> spec(static_cast<size_t>(sframes) * (n_fft + 2));
   pool->parallel_for(static_cast<size_t>(sframes), 64, [&](size_t f0i, size_t f1i) {
@@ -977,9 +1018,9 @@ std::vector<float> KokoroModel::Impl::generator(std::vector<float> x, int64_t t,
       for (int kb = 0; kb < nb; ++kb) {
         double re = 0, im = 0;
         for (int i = 0; i < n_fft; ++i) {
-          const double a = -2 * kPi * kb * i / n_fft;
-          re += buf[static_cast<size_t>(i)] * std::cos(a);
-          im += buf[static_cast<size_t>(i)] * std::sin(a);
+          const size_t ti = static_cast<size_t>(kb * i % n_fft);
+          re += buf[static_cast<size_t>(i)] * cos_t[ti];
+          im -= buf[static_cast<size_t>(i)] * sin_t[ti];
         }
         // A real input's DC and Nyquist bins are real: their phase is exactly 0
         // or +pi, as torch.stft's FFT returns (+0.0 imaginary parts).
@@ -1030,25 +1071,34 @@ std::vector<float> KokoroModel::Impl::generator(std::vector<float> x, int64_t t,
   // divided by the summed squared window, trimmed by n_fft/2.
   const int64_t frames = tp;
   const int64_t full = (frames - 1) * hop + n_fft;
-  std::vector<double> ola(static_cast<size_t>(full), 0.0), env(static_cast<size_t>(full), 0.0);
-  std::vector<double> frame(static_cast<size_t>(n_fft));
-  for (int64_t fr = 0; fr < frames; ++fr) {
-    const float* pr = post.data() + fr * (n_fft + 2);
-    for (int i = 0; i < n_fft; ++i) {
-      double acc = 0;
+  std::vector<double> frame_out(static_cast<size_t>(frames) * n_fft);
+  pool->parallel_for(static_cast<size_t>(frames), 64, [&](size_t f0i, size_t f1i) {
+    std::vector<double> re(static_cast<size_t>(nb)), im(static_cast<size_t>(nb));
+    for (size_t fr = f0i; fr < f1i; ++fr) {
+      const float* pr = post.data() + fr * static_cast<size_t>(n_fft + 2);
       for (int kb = 0; kb < nb; ++kb) {
         const double mag = std::exp(static_cast<double>(pr[kb]));
         const double ph = std::sin(static_cast<double>(pr[nb + kb]));
-        double re = mag * std::cos(ph), im = mag * std::sin(ph);
-        if (kb == 0 || kb == n_fft / 2) im = 0;  // irfft ignores these imaginary parts
-        const double a = 2 * kPi * kb * i / n_fft;
-        const double term = re * std::cos(a) - im * std::sin(a);
-        acc += (kb == 0 || kb == n_fft / 2) ? term : 2 * term;
+        re[static_cast<size_t>(kb)] = mag * std::cos(ph);
+        // irfft ignores the imaginary parts of the DC and Nyquist bins
+        im[static_cast<size_t>(kb)] = (kb == 0 || 2 * kb == n_fft) ? 0.0 : mag * std::sin(ph);
       }
-      frame[static_cast<size_t>(i)] = acc / n_fft;
+      double* out = frame_out.data() + fr * static_cast<size_t>(n_fft);
+      for (int i = 0; i < n_fft; ++i) {
+        double acc = 0;
+        for (int kb = 0; kb < nb; ++kb) {
+          const size_t ti = static_cast<size_t>(kb * i % n_fft);
+          const double term = re[static_cast<size_t>(kb)] * cos_t[ti] - im[static_cast<size_t>(kb)] * sin_t[ti];
+          acc += (kb == 0 || 2 * kb == n_fft) ? term : 2 * term;
+        }
+        out[i] = acc / n_fft * window[static_cast<size_t>(i)];
+      }
     }
+  });
+  std::vector<double> ola(static_cast<size_t>(full), 0.0), env(static_cast<size_t>(full), 0.0);
+  for (int64_t fr = 0; fr < frames; ++fr) {
     for (int i = 0; i < n_fft; ++i) {
-      ola[static_cast<size_t>(fr * hop + i)] += frame[static_cast<size_t>(i)] * window[static_cast<size_t>(i)];
+      ola[static_cast<size_t>(fr * hop + i)] += frame_out[static_cast<size_t>(fr * n_fft + i)];
       env[static_cast<size_t>(fr * hop + i)] += static_cast<double>(window[static_cast<size_t>(i)]) * window[static_cast<size_t>(i)];
     }
   }
