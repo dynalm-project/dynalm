@@ -7,10 +7,10 @@
 namespace dynalm {
 
 int64_t ModelConfig::kv_bytes_per_token(DType kv) const {
-  if (head_dim_local > 0 || kv_shared_from > 0) {
+  if (head_dim_local > 0 || kv_shared_from > 0 || !layer_kv_heads.empty()) {
     int64_t elems = 0;
     for (int l = 0; l < num_layers; ++l) {
-      if (kv_source(l) == l && !delta_net.is_recurrent(l)) elems += 2 * static_cast<int64_t>(num_kv_heads) * layer_head_dim(l);
+      if (kv_source(l) == l && !delta_net.is_recurrent(l)) elems += 2 * static_cast<int64_t>(layer_num_kv_heads(l)) * layer_head_dim(l);
     }
     return elems * dtype_block_bytes(kv) / dtype_block_elems(kv);
   }

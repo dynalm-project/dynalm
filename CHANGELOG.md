@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- EmbeddingGemma-2 (`gemma-embedding2`, CPU, `/v1/embeddings`): a bidirectional Gemma 4 encoder with
+  per-layer KV head counts, per-layer inputs from the embedding's projection, mean pooling and its
+  `output` projection (768 values). llama.cpp's symmetric sliding window (|distance| <= n_swa / 2) is
+  kept. Against llama.cpp b13759's `llama-embedding` (embeddinggemma-2 Q8_0, 5 texts from 9 to
+  about 1300 tokens, 1478 tokens in all): cosine 0.99932 to 0.99992.
 - Audio input for Gemma 4 E2B / E4B (CPU): the mmproj's `gemma4a` Conformer encoder (written from
   llama.cpp b13759's mtmd), audio as `<|audio>` rows `<audio|>`; `dynalm run --audio FILE` and
   `input_audio` content parts (base64 WAV) in `/v1/chat/completions`. On jfk.wav with
@@ -42,6 +47,38 @@
   from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
   0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
   prompt (Qwen4's text gap to llama.cpp).
+- Speech to text with Cohere Transcribe 2.0 on the CPU (`CohereLabs/cohere-transcribe-2.0`, 14
+  languages, from its Hugging Face folder; the bf16 weights stay bf16): `dynalm transcribe <folder>
+  <audio.wav> --language en` and `dynalm serve --stt <folder>`. Same computation as transformers'
+  `CohereAsrV2ForConditionalGeneration`, including the seeded dither and the 35 s chunking of long
+  audio: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical (WER 3.30%
+  both). 481 s of audio takes 19 s on an M4 Pro (transformers on PyTorch: 18 s compute, 21.5 s with
+  loading). Details: [docs/perf/stt-cohere-2026-12.md](docs/perf/stt-cohere-2026-12.md).
+- Text to speech with Kokoro-82M (hexgrad) on the CPU: `dynalm speak <folder> "text" -o out.wav`
+  and `dynalm serve --tts <folder>` for OpenAI's `POST /v1/audio/speech` (`wav`, `pcm`). The
+  weights and voices load straight from the PyTorch files (`kokoro-v1_0.pth`, `voices/*.pt`) with a
+  new checkpoint reader that refuses any pickled global other than tensors and dicts. English text
+  goes through a port of misaki 0.9.4's G2P (its lexicons, stress, -s/-ed/-ing, numbers,
+  currencies); on 70 sentences the phonemes equal misaki's. Words outside the lexicons are dropped
+  (no espeak-ng: GPL). With the same inputs the vocoder matches the reference to 98 dB SNR; end to
+  end, durations are identical and the log-mel cosine is 0.999999. 18.75 s of speech takes 1.05 s on
+  an M4 Pro with 8 threads (the reference on PyTorch: 0.93 to 0.97 s). Details:
+  [docs/perf/tts-kokoro-2026-12.md](docs/perf/tts-kokoro-2026-12.md).
+- Speech to text with NVIDIA Parakeet TDT on the CPU (`nvidia/parakeet-tdt-0.6b-v3` from its
+  Hugging Face folder): `dynalm transcribe <folder> <audio.wav>` and `dynalm serve --stt <folder>`
+  (`--stt` takes Whisper files too; `--whisper` is kept). Same computation as transformers'
+  `ParakeetForTDT`: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical
+  (WER 3.83% both). On an M4 Pro, 481 s of audio takes 12 to 13 s (transformers on PyTorch: 24 to
+  26 s). Details: [docs/perf/stt-parakeet-2026-12.md](docs/perf/stt-parakeet-2026-12.md).
+- Speech to text with Whisper on the CPU: `dynalm transcribe <model> <audio.wav>` and
+  `dynalm serve --whisper FILE` for OpenAI's `POST /v1/audio/transcriptions` and
+  `/v1/audio/translations`. Models are whisper.cpp's `ggml-*.bin` files (large-v3-turbo tested in
+  f16, q8_0 and q5_0); audio is WAV, resampled to 16 kHz mono. The log-mel spectrogram is
+  bit-identical to whisper.cpp's and the encoder equals a float64 reference (cosine 1.000000).
+  On 73 LibriSpeech clips with f16, all 73 greedy transcripts equal whisper.cpp's (WER 4.43% both).
+  Speed on an M4 Pro (481 s of audio, 8 threads): q8_0 35 s against whisper.cpp's 34 to 38 s;
+  q5_0 is about 1.3x slower and f16 about 4x slower than whisper.cpp. Details:
+  [docs/perf/stt-whisper-2026-12.md](docs/perf/stt-whisper-2026-12.md).
 - Rerankers and `POST /v1/rerank` (also `/rerank`, `/v1/reranking`, `/reranking`), in llama.cpp's
   Jina and TEI forms. `pooling_type` 4 (rank): the classifier head on the first token (last when
   causal), with a softmax over [yes, no] for Qwen3 rerankers; the pair is built as llama.cpp's server

@@ -26,8 +26,8 @@ class GemmaArchitecture final : public ModelArchitecture {
   std::string_view name() const override { return "Gemma"; }
 
   std::span<const std::string_view> ids() const override {
-    static constexpr std::array<std::string_view, 5> kIds = {"gemma", "gemma2", "gemma3", "gemma4",
-                                                             "gemma-embedding"};
+    static constexpr std::array<std::string_view, 6> kIds = {"gemma", "gemma2", "gemma3", "gemma4",
+                                                             "gemma-embedding", "gemma-embedding2"};
     return kIds;
   }
 
@@ -96,7 +96,8 @@ class GemmaArchitecture final : public ModelArchitecture {
         }
       }
     }
-    if (c.architecture == "gemma4") {
+    const bool g_emb2 = c.architecture == "gemma-embedding2";
+    if (c.architecture == "gemma4" || g_emb2) {
       // The loader set the sliding layers, the local RoPE, KV sharing and the
       // per-layer inputs. Attention scale 1 (no query pre-scaling), V
       // RMS-normed without a weight, rope_freqs (proportional RoPE) on the
@@ -110,12 +111,38 @@ class GemmaArchitecture final : public ModelArchitecture {
       c.attn_logit_softcap = 0.0f;
       if (c.per_layer_input_dim > 0) {
         for (TensorRole r : {TensorRole::kPerLayerTokenEmbd, TensorRole::kPerLayerModelProj, TensorRole::kPerLayerProjNorm}) {
-          if (!w.has(r, -1)) return InvalidArgument("gemma4: missing " + std::string(tensor_role_name(r)));
+          if (g_emb2 && r == TensorRole::kPerLayerTokenEmbd) continue;
+          if (!w.has(r, -1)) return InvalidArgument(c.architecture + ": missing " + std::string(tensor_role_name(r)));
         }
       }
     }
+    if (g_emb2) {
+      // EmbeddingGemma-2: a bidirectional Gemma 4 encoder with per-layer
+      // inputs from the embedding's projection only, mean pooling, and
+      // `output` projecting to the embedding width (applied after pooling:
+      // the same, as it is linear). llama.cpp's symmetric window keeps
+      // |query - key| <= n_swa / 2, i.e. DynaCore's |d| < n_swa / 2 + 1.
+      c.causal_attention = false;
+      if (c.pooling == PoolingType::kNone) c.pooling = PoolingType::kMean;
+      c.per_layer_input_no_table = true;
+      c.tied_embeddings = true;
+      if (c.sliding_window > 0) c.sliding_window = c.sliding_window / 2 + 1;
+      const Tensor* out = w.find(TensorRole::kOutput);
+      if (out == nullptr || out->shape().rank() != 2 || out->shape()[1] != c.hidden_size) {
+        return InvalidArgument("gemma-embedding2: output.weight must be [out, hidden]");
+      }
+      c.embedding_out_dim = out->shape()[0];
+    }
     if (c.rope.scaling == RopeScaling::kYarn) return Unsupported("Gemma with YaRN RoPE scaling");
     return Status::Ok();
+  }
+
+  // EmbeddingGemma-2's `output` is its dense projection head.
+  Status prepare_weights(const ModelConfig& c, TensorRegistry& w) const override {
+    if (c.architecture != "gemma-embedding2") return Status::Ok();
+    auto out = w.take(TensorRole::kOutput);
+    if (!out.has_value()) return InvalidArgument("gemma-embedding2: missing output.weight");
+    return w.add(TensorRole::kDense2Out, -1, std::move(*out));
   }
 };
 

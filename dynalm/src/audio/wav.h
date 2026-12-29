@@ -29,6 +29,10 @@ Result<Pcm> read_wav(const std::string& path);
 // unchanged when the rates match.
 std::vector<float> resample(std::span<const float> in, int from_rate, int to_rate);
 
+// Mono samples as 16-bit PCM WAV (clipped to [-1, 1]), or as raw 16-bit little-endian PCM.
+std::string encode_wav16(std::span<const float> pcm, int sample_rate);
+std::string encode_pcm16(std::span<const float> pcm);
+
 // decode_wav + resample to kSampleRate.
 Result<std::vector<float>> load_wav_16k(std::span<const uint8_t> bytes);
 

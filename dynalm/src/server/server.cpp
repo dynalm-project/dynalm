@@ -1,8 +1,10 @@
 #include "server/server.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <thread>
 
@@ -11,6 +13,9 @@
 
 #include "api/json.h"
 #include "api/openai.h"
+#include "audio/wav.h"
+#include "audio/speech_model.h"
+#include "audio/tts_model.h"
 #include "dynacore/base/timer.h"
 #include "dynacore/cpu/cpu_device.h"
 #include "dynacore/hardware/cpu_info.h"
@@ -243,6 +248,8 @@ struct Server::Impl {
   void completions(const httplib::Request& req, httplib::Response& res, bool chat);
   void embeddings(const httplib::Request& req, httplib::Response& res);
   void rerank(const httplib::Request& req, httplib::Response& res);
+  void transcriptions(const httplib::Request& req, httplib::Response& res, bool translate);
+  void speech(const httplib::Request& req, httplib::Response& res);
   std::string render_metrics() const;
   std::string status_json() const;
   std::string models_json() const;
@@ -251,7 +258,9 @@ struct Server::Impl {
 void Server::Impl::setup() {
   const int workers = opts.http_threads > 0 ? opts.http_threads : opts.max_active + 8;
   http.new_task_queue = [workers] { return new httplib::ThreadPool(static_cast<size_t>(workers)); };
-  http.set_payload_max_length(opts.max_body_bytes);
+  // Audio uploads: up to 25 MB, as OpenAI's API.
+  http.set_payload_max_length(opts.transcriber != nullptr ? std::max<size_t>(opts.max_body_bytes, 25u << 20)
+                                                          : opts.max_body_bytes);
   http.set_read_timeout(30, 0);
   http.set_write_timeout(30, 0);
 
@@ -280,7 +289,12 @@ void Server::Impl::setup() {
         return R::Handled;
       }
     }
-    if (req.method == "POST" && !req.get_header_value("Content-Type").starts_with("application/json")) {
+    const bool audio_path = req.path == "/v1/audio/transcriptions" || req.path == "/v1/audio/translations";
+    if (req.method == "POST" && audio_path && !req.get_header_value("Content-Type").starts_with("multipart/form-data")) {
+      send_error(res, 415, "Content-Type must be multipart/form-data");
+      return R::Handled;
+    }
+    if (req.method == "POST" && !audio_path && !req.get_header_value("Content-Type").starts_with("application/json")) {
       send_error(res, 415, "Content-Type must be application/json");
       return R::Handled;
     }
@@ -296,7 +310,21 @@ void Server::Impl::setup() {
     res.set_content(R"({"status":"ok"})", "application/json");
   });
   http.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
-    res.set_content(api::models_json(opts.model_id, created), "application/json");
+    if (opts.transcriber == nullptr && opts.speaker == nullptr) {
+      return res.set_content(api::models_json(opts.model_id, created), "application/json");
+    }
+    auto list = json::parse(api::models_json(opts.model_id, created));
+    for (const std::string* id : {opts.transcriber != nullptr ? &opts.transcriber_id : nullptr,
+                                  opts.speaker != nullptr ? &opts.speaker_id : nullptr}) {
+      if (id == nullptr) continue;
+      json::Object m;
+      m["id"] = *id;
+      m["object"] = "model";
+      m["created"] = created;
+      m["owned_by"] = "dynalm";
+      list->as_object()["data"].as_array().emplace_back(std::move(m));
+    }
+    res.set_content(json::dump(*list), "application/json");
   });
   if (opts.enable_metrics) {
     http.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
@@ -331,6 +359,11 @@ void Server::Impl::setup() {
             [this](const httplib::Request& req, httplib::Response& res) { completions(req, res, false); });
   http.Post("/v1/embeddings",
             [this](const httplib::Request& req, httplib::Response& res) { embeddings(req, res); });
+  http.Post("/v1/audio/transcriptions",
+            [this](const httplib::Request& req, httplib::Response& res) { transcriptions(req, res, false); });
+  http.Post("/v1/audio/translations",
+            [this](const httplib::Request& req, httplib::Response& res) { transcriptions(req, res, true); });
+  http.Post("/v1/audio/speech", [this](const httplib::Request& req, httplib::Response& res) { speech(req, res); });
   // The paths llama.cpp's server answers rerank requests on.
   for (const char* path : {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}) {
     http.Post(path, [this](const httplib::Request& req, httplib::Response& res) { rerank(req, res); });
@@ -595,6 +628,127 @@ void Server::Impl::rerank(const httplib::Request& req, httplib::Response& res) {
   prompt_tokens.inc(static_cast<uint64_t>(out->prompt_tokens));
   const std::string model = parsed->model.empty() ? opts.model_id : parsed->model;
   res.set_content(api::rerank_json(*parsed, model, out->scores, out->prompt_tokens), "application/json");
+}
+
+// OpenAI's audio API: multipart fields file (WAV), model, language, prompt,
+// response_format (json, text, verbose_json), temperature (only 0).
+void Server::Impl::transcriptions(const httplib::Request& req, httplib::Response& res, bool translate) {
+  if (opts.transcriber == nullptr) {
+    return send_error(res, 404, "no speech-to-text model loaded (start the server with --stt MODEL)");
+  }
+  requests_total.inc();
+  if (draining.load()) {
+    requests_rejected.inc();
+    res.set_header("Retry-After", "5");
+    return send_error(res, 503, "server is shutting down");
+  }
+  if (active.fetch_add(1) >= opts.max_active) {
+    active.fetch_sub(1);
+    requests_rejected.inc();
+    res.set_header("Retry-After", "1");
+    return send_error(res, 503, "server overloaded: too many concurrent requests");
+  }
+  struct SlotGuard {
+    std::atomic<int>& a;
+    ~SlotGuard() { a.fetch_sub(1); }
+  } guard{active};
+  auto fail = [&](int status, const std::string& msg) {
+    requests_failed.inc();
+    send_error(res, status, msg);
+  };
+  if (!req.form.has_file("file")) return fail(400, "missing the 'file' part (the audio)");
+  auto field = [&](const char* key) { return req.form.has_field(key) ? req.form.get_field(key) : std::string(); };
+  const std::string format = field("response_format").empty() ? "json" : field("response_format");
+  if (format != "json" && format != "text" && format != "verbose_json") {
+    return fail(400, "response_format must be json, text or verbose_json (srt and vtt are not supported yet)");
+  }
+  if (!field("prompt").empty()) return fail(400, "'prompt' is not supported yet");
+  if (const std::string t = field("temperature"); !t.empty() && std::atof(t.c_str()) != 0.0) {
+    return fail(400, "only temperature 0 (greedy decoding) is supported");
+  }
+  const std::string& data = req.form.get_file("file").content;
+  auto pcm = audio::load_wav_16k({reinterpret_cast<const uint8_t*>(data.data()), data.size()});
+  if (!pcm.ok()) return fail(400, pcm.status().message());
+  audio::TranscribeOptions to;
+  to.language = translate ? "auto" : (field("language").empty() ? "auto" : field("language"));
+  to.translate = translate;
+  const int64_t t0 = now_ns();
+  auto tr = opts.transcriber->transcribe(*pcm, to);
+  if (!tr.ok()) {
+    if (tr.status().code() != StatusCode::kInvalidArgument) LOG_WARN("transcription failed: {}", tr.status().to_string());
+    return fail(http_status_for(tr.status().code()), client_message(tr.status()));
+  }
+  e2e_ms.observe(static_cast<double>(now_ns() - t0) * 1e-6);
+  completion_tokens.inc(static_cast<uint64_t>(tr->tokens));
+  if (format == "text") return res.set_content(tr->text + "\n", "text/plain; charset=utf-8");
+  json::Value body = audio::transcript_json(*tr, format == "verbose_json");
+  if (format == "verbose_json" && translate) body.as_object()["task"] = "translate";
+  res.set_content(json::dump(body), "application/json");
+}
+
+// OpenAI's speech API: JSON {model, input, voice, response_format (wav or pcm:
+// 16-bit mono at the model's rate, 24 kHz for Kokoro), speed}. DynaLM extension:
+// "phonemes": true when input is already in the model's phoneme alphabet.
+void Server::Impl::speech(const httplib::Request& req, httplib::Response& res) {
+  if (opts.speaker == nullptr) {
+    return send_error(res, 404, "no text-to-speech model loaded (start the server with --tts MODEL)");
+  }
+  requests_total.inc();
+  if (draining.load()) {
+    requests_rejected.inc();
+    res.set_header("Retry-After", "5");
+    return send_error(res, 503, "server is shutting down");
+  }
+  if (active.fetch_add(1) >= opts.max_active) {
+    active.fetch_sub(1);
+    requests_rejected.inc();
+    res.set_header("Retry-After", "1");
+    return send_error(res, 503, "server overloaded: too many concurrent requests");
+  }
+  struct SlotGuard {
+    std::atomic<int>& a;
+    ~SlotGuard() { a.fetch_sub(1); }
+  } guard{active};
+  auto fail = [&](int status, const std::string& msg) {
+    requests_failed.inc();
+    send_error(res, status, msg);
+  };
+  auto body = json::parse(req.body);
+  if (!body.ok() || !body->is_object()) return fail(400, "the body must be a JSON object");
+  const json::Value* input = body->find("input");
+  if (input == nullptr || !input->is_string() || input->as_string().empty()) return fail(400, "'input' must be a non-empty string");
+  if (input->as_string().size() > 4096) return fail(400, "'input' is longer than 4096 characters");
+  audio::SpeechOptions so;
+  std::string format = "wav";
+  if (const json::Value* v = body->find("voice"); v != nullptr) {
+    if (!v->is_string()) return fail(400, "'voice' must be a string");
+    so.voice = v->as_string();
+  }
+  if (const json::Value* v = body->find("response_format"); v != nullptr) {
+    if (!v->is_string()) return fail(400, "'response_format' must be a string");
+    format = v->as_string();
+  }
+  if (format != "wav" && format != "pcm") return fail(400, "response_format must be wav or pcm (mp3, opus, aac and flac are not supported)");
+  if (const json::Value* v = body->find("speed"); v != nullptr) {
+    if (!v->is_number()) return fail(400, "'speed' must be a number");
+    so.speed = static_cast<float>(v->as_number());
+  }
+  if (const json::Value* v = body->find("phonemes"); v != nullptr) {
+    if (!v->is_bool()) return fail(400, "'phonemes' must be true or false");
+    so.phonemes = v->as_bool();
+  }
+  if (const json::Value* v = body->find("stream_format"); v != nullptr && !(v->is_string() && v->as_string() == "audio")) {
+    return fail(400, "only stream_format 'audio' (the whole file) is supported");
+  }
+  const int64_t t0 = now_ns();
+  auto out = opts.speaker->synthesize(input->as_string(), so);
+  if (!out.ok()) {
+    if (out.status().code() != StatusCode::kInvalidArgument) LOG_WARN("speech failed: {}", out.status().to_string());
+    return fail(http_status_for(out.status().code()), client_message(out.status()));
+  }
+  e2e_ms.observe(static_cast<double>(now_ns() - t0) * 1e-6);
+  if (format == "pcm") return res.set_content(audio::encode_pcm16(out->pcm), "audio/pcm");
+  res.set_content(audio::encode_wav16(out->pcm, out->sample_rate), "audio/wav");
 }
 
 std::string Server::Impl::render_metrics() const {
