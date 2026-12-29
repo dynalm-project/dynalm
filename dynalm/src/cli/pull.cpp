@@ -365,7 +365,7 @@ int check_saved(const fs::path& dest, bool found, const std::string& run_ref, st
 bool quant_unsupported(std::string_view quant) {
   std::string q(quant);
   if (q.starts_with("UD-")) q = q.substr(3);
-  for (std::string_view u : {"IQ1_M", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XS", "TQ1_0", "TQ2_0"}) {
+  for (std::string_view u : {"IQ1_M", "IQ3_XS", "TQ1_0", "TQ2_0"}) {
     if (q == u) return true;
   }
   return false;

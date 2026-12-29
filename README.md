@@ -192,10 +192,10 @@ dynalm models --available                                                       
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental).
 - **Embedding models** (`/v1/embeddings`, CPU): BERT / BGE, nomic-embed-text and EmbeddingGemma.
 - **File formats:** GGUF, Hugging Face SafeTensors, GPTQ and AWQ.
-- **Quantizations:** Q2_K to Q8_0, IQ1_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, F16, BF16
-  and F32.
+- **Quantizations:** Q2_K to Q8_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS,
+  MXFP4, F16, BF16 and F32.
   `Q4_K_M` is recommended.
-- **Not supported yet:** the other i-quants (IQ1_M, IQ2_XS, IQ2_S) and TQ1_0 / TQ2_0. Such a file is refused at load with the tensor and type named.
+- **Not supported yet:** IQ1_M and TQ1_0 / TQ2_0. Such a file is refused at load with the tensor and type named.
 
 **Mixture-of-experts models larger than RAM** (CPU, in development): `--experts-from-disk` keeps
 only the experts in use in a RAM cache and reads the rest from the model file. Measured on an

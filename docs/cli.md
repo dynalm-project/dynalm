@@ -135,8 +135,8 @@ qwen3:8b-ud-iq3_xxs UD-IQ3_XXS      3.4 GB      1  not benchmarked
 - **Split files** (`Q8_0/Model-Q8_0-00001-of-00002.gguf`, ...) are downloaded part by part into
   the model store and loaded from the first part.
 - **Errors.** When the repository has no such file, pull fails and lists the quantizations it
-  has. Quantizations DynaLM cannot run yet (IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XS,
-  TQ1_0, TQ2_0) are refused before the download; `--force` downloads them anyway.
+  has. Quantizations DynaLM cannot run yet (IQ1_M, IQ3_XS, TQ1_0,
+  TQ2_0) are refused before the download; `--force` downloads them anyway.
 - A name that is already in the registry wins: `qwen3:0.6b --quant q8_0` is the measured
   `qwen3:0.6b-q8_0`.
 - `dynalm models --quants <name> --json` prints the list as JSON (name, quant, repo, size,

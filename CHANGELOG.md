@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- IQ2_XS and IQ2_S weights on the CPU (bit-exact with ggml's dequantization). `dynalm pull`
+  no longer refuses IQ2_XS, IQ2_S and IQ2_M files (IQ2_M is mostly IQ2_S).
 - Other quantizations of a registry model (#79, step 1): `dynalm pull qwen3:8b --quant q8_0`, or
   the name `qwen3:8b-q8_0`, fetches that file from the same Hugging Face repository. `run` and
   `serve` accept the same names and `--quant`. Pull reads the repository's file list, handles the
