@@ -16,9 +16,12 @@
 #include <vector>
 
 #include "audio/mel.h"
+#include "audio/parakeet.h"
+#include "audio/speech_model.h"
 #include "audio/wav.h"
 #include "audio/whisper.h"
 #include "dynacore/tensor/fp16.h"
+#include "tests/tiny_parakeet.h"
 #include "tests/tiny_whisper.h"
 
 using namespace dynalm;
@@ -362,6 +365,212 @@ void test_tiny_whisper() {
   std::filesystem::remove(path);
 }
 
+
+// Float64 reference of transformers' ParakeetEncoder on the tiny model's weights.
+Mat ref_parakeet_encoder(const TinyParakeet& m, const std::vector<float>& feat, int frames, int64_t& T_out) {
+  auto W = [&](const std::string& n) { return Mat(m.w.at(n).begin(), m.w.at(n).end()); };
+  const int C = m.sub_ch;
+  // [C][H][Wd] layout, as PyTorch.
+  auto conv = [&](const Mat& x, int cin, int H, int Wd, const Mat& w, const Mat& b, bool depthwise, int& Ho, int& Wo) {
+    Ho = (H - 1) / 2 + 1;
+    Wo = (Wd - 1) / 2 + 1;
+    Mat y(static_cast<size_t>(C) * Ho * Wo);
+    for (int c = 0; c < C; ++c) {
+      for (int h = 0; h < Ho; ++h) {
+        for (int x0 = 0; x0 < Wo; ++x0) {
+          double acc = b[static_cast<size_t>(c)];
+          for (int ci = depthwise ? c : 0; ci < (depthwise ? c + 1 : cin); ++ci) {
+            for (int kh = 0; kh < 3; ++kh) {
+              for (int kw = 0; kw < 3; ++kw) {
+                const int ih = 2 * h + kh - 1, iw = 2 * x0 + kw - 1;
+                if (ih < 0 || ih >= H || iw < 0 || iw >= Wd) continue;
+                acc += w[static_cast<size_t>(((depthwise ? c : c * cin + ci)) * 9 + kh * 3 + kw)] *
+                       x[(static_cast<size_t>(ci) * H + ih) * Wd + iw];
+              }
+            }
+          }
+          y[(static_cast<size_t>(c) * Ho + h) * Wo + x0] = acc;
+        }
+      }
+    }
+    return y;
+  };
+  Mat x0(feat.begin(), feat.end());  // [1][frames][mels]
+  int H = 0, Wd = 0;
+  Mat a = conv(x0, 1, frames, m.mels, W("encoder.subsampling.layers.0.weight"), W("encoder.subsampling.layers.0.bias"), false, H, Wd);
+  for (double& v : a) v = std::max(v, 0.0);
+  for (int li : {2, 5}) {
+    int H2 = 0, W2 = 0;
+    Mat dw = conv(a, C, H, Wd, W("encoder.subsampling.layers." + std::to_string(li) + ".weight"),
+                  W("encoder.subsampling.layers." + std::to_string(li) + ".bias"), true, H2, W2);
+    const Mat pw = W("encoder.subsampling.layers." + std::to_string(li + 1) + ".weight");
+    const Mat pb = W("encoder.subsampling.layers." + std::to_string(li + 1) + ".bias");
+    a.assign(dw.size(), 0.0);
+    for (int c = 0; c < C; ++c) {
+      for (int i = 0; i < H2 * W2; ++i) {
+        double acc = pb[static_cast<size_t>(c)];
+        for (int ci = 0; ci < C; ++ci) acc += pw[static_cast<size_t>(c * C + ci)] * dw[static_cast<size_t>(ci) * H2 * W2 + i];
+        a[static_cast<size_t>(c) * H2 * W2 + i] = std::max(acc, 0.0);
+      }
+    }
+    H = H2;
+    Wd = W2;
+  }
+  const int64_t T = H, d = m.d, flat = static_cast<int64_t>(C) * Wd;
+  Mat fl(static_cast<size_t>(T * flat));
+  for (int64_t t = 0; t < T; ++t) {
+    for (int c = 0; c < C; ++c) {
+      for (int w = 0; w < Wd; ++w) fl[static_cast<size_t>(t * flat + c * Wd + w)] = a[(static_cast<size_t>(c) * H + t) * Wd + w];
+    }
+  }
+  Mat lb = W("encoder.subsampling.linear.bias");
+  Mat x = linear(fl, T, flat, W("encoder.subsampling.linear.weight"), d, &lb);
+  const int64_t P = 2 * T - 1, hd = d / m.heads;
+  Mat pos(static_cast<size_t>(P * d));
+  for (int64_t p = 0; p < P; ++p) {
+    for (int64_t i = 0; i < d / 2; ++i) {
+      const double f = static_cast<double>(T - 1 - p) / std::pow(10000.0, 2.0 * static_cast<double>(i) / static_cast<double>(d));
+      pos[static_cast<size_t>(p * d + 2 * i)] = std::sin(f);
+      pos[static_cast<size_t>(p * d + 2 * i + 1)] = std::cos(f);
+    }
+  }
+  auto silu = [](double v) { return v / (1 + std::exp(-v)); };
+  for (int l = 0; l < m.layers; ++l) {
+    const std::string p = "encoder.layers." + std::to_string(l) + ".";
+    auto ffn = [&](const std::string& f) {
+      Mat y = layer_norm(x, T, d, W(p + "norm_" + f + ".weight"), W(p + "norm_" + f + ".bias"));
+      Mat hdn = linear(y, T, d, W(p + f + ".linear1.weight"), m.ff, nullptr);
+      for (double& v : hdn) v = silu(v);
+      Mat o = linear(hdn, T, m.ff, W(p + f + ".linear2.weight"), d, nullptr);
+      for (size_t i = 0; i < x.size(); ++i) x[i] += 0.5 * o[i];
+    };
+    ffn("feed_forward1");
+    {
+      const Mat y = layer_norm(x, T, d, W(p + "norm_self_att.weight"), W(p + "norm_self_att.bias"));
+      const Mat q = linear(y, T, d, W(p + "self_attn.q_proj.weight"), d, nullptr);
+      const Mat k = linear(y, T, d, W(p + "self_attn.k_proj.weight"), d, nullptr);
+      const Mat v = linear(y, T, d, W(p + "self_attn.v_proj.weight"), d, nullptr);
+      const Mat rk = linear(pos, P, d, W(p + "self_attn.relative_k_proj.weight"), d, nullptr);
+      const Mat bu = W(p + "self_attn.bias_u"), bv = W(p + "self_attn.bias_v");
+      Mat o(static_cast<size_t>(T * d), 0.0);
+      for (int h = 0; h < m.heads; ++h) {
+        for (int64_t i = 0; i < T; ++i) {
+          std::vector<double> s(static_cast<size_t>(T));
+          double mx = -1e300;
+          for (int64_t j = 0; j < T; ++j) {
+            double ac = 0, bd = 0;
+            for (int64_t c = 0; c < hd; ++c) {
+              const double qi = q[static_cast<size_t>(i * d + h * hd + c)];
+              ac += (qi + bu[static_cast<size_t>(h * hd + c)]) * k[static_cast<size_t>(j * d + h * hd + c)];
+              bd += (qi + bv[static_cast<size_t>(h * hd + c)]) * rk[static_cast<size_t>((T - 1 - i + j) * d + h * hd + c)];
+            }
+            s[static_cast<size_t>(j)] = (ac + bd) / std::sqrt(static_cast<double>(hd));
+            mx = std::max(mx, s[static_cast<size_t>(j)]);
+          }
+          double sum = 0;
+          for (double& z : s) sum += (z = std::exp(z - mx));
+          for (int64_t j = 0; j < T; ++j) {
+            for (int64_t c = 0; c < hd; ++c) o[static_cast<size_t>(i * d + h * hd + c)] += s[static_cast<size_t>(j)] / sum * v[static_cast<size_t>(j * d + h * hd + c)];
+          }
+        }
+      }
+      add_to(x, linear(o, T, d, W(p + "self_attn.o_proj.weight"), d, nullptr));
+    }
+    {
+      const Mat y = layer_norm(x, T, d, W(p + "norm_conv.weight"), W(p + "norm_conv.bias"));
+      const Mat g2 = linear(y, T, d, W(p + "conv.pointwise_conv1.weight"), 2 * d, nullptr);
+      Mat g(static_cast<size_t>(T * d));
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < d; ++c) {
+          g[static_cast<size_t>(t * d + c)] = g2[static_cast<size_t>(t * 2 * d + c)] / (1 + std::exp(-g2[static_cast<size_t>(t * 2 * d + d + c)]));
+        }
+      }
+      const Mat dw = W(p + "conv.depthwise_conv.weight"), mu = W(p + "conv.norm.running_mean"), var = W(p + "conv.norm.running_var"),
+                ga = W(p + "conv.norm.weight"), be = W(p + "conv.norm.bias");
+      Mat z(g.size());
+      const int pad = (m.kernel - 1) / 2;
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < d; ++c) {
+          double acc = 0;
+          for (int kk = 0; kk < m.kernel; ++kk) {
+            const int64_t s = t + kk - pad;
+            if (s >= 0 && s < T) acc += dw[static_cast<size_t>(c * m.kernel + kk)] * g[static_cast<size_t>(s * d + c)];
+          }
+          const double bn = (acc - mu[static_cast<size_t>(c)]) / std::sqrt(var[static_cast<size_t>(c)] + 1e-5) * ga[static_cast<size_t>(c)] + be[static_cast<size_t>(c)];
+          z[static_cast<size_t>(t * d + c)] = silu(bn);
+        }
+      }
+      add_to(x, linear(z, T, d, W(p + "conv.pointwise_conv2.weight"), d, nullptr));
+    }
+    ffn("feed_forward2");
+    x = layer_norm(x, T, d, W(p + "norm_out.weight"), W(p + "norm_out.bias"));
+  }
+  T_out = T;
+  return x;
+}
+
+void test_tiny_parakeet() {
+  TinyParakeet m;
+  const auto dir = std::filesystem::temp_directory_path() / "dynalm_test_parakeet_tiny";
+  std::filesystem::remove_all(dir);
+  check(m.write(dir), "tiny Parakeet folder written");
+  check(audio::is_parakeet_path(dir.string()) && audio::is_parakeet_path((dir / "model.safetensors").string()),
+        "folder and its safetensors are recognized");
+  auto loaded = audio::load_speech_model(dir.string(), 2);
+  check(loaded.ok(), "tiny Parakeet loads: " + loaded.status().to_string());
+  if (!loaded.ok()) return;
+  auto* pk = dynamic_cast<audio::ParakeetModel*>(loaded->get());
+  check(pk != nullptr && (*loaded)->family() == "parakeet", "load_speech_model picks Parakeet");
+  if (pk == nullptr) return;
+
+  // Features: 1 s -> 100 frames, each bin normalized over the frames.
+  std::mt19937 rng(3);
+  std::normal_distribution<float> nd(0.0f, 0.2f);
+  std::vector<float> pcm(16000);
+  for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = 0.3f * std::sin(0.07f * static_cast<float>(i)) + nd(rng);
+  int frames = 0;
+  const std::vector<float> feat = pk->features(pcm, &frames);
+  check(frames == 100 && feat.size() == static_cast<size_t>(frames * m.mels), "features: 100 frames x 16 mels");
+  double worst_mean = 0, worst_sd = 0;
+  for (int b = 0; b < m.mels; ++b) {
+    double mean = 0, var = 0;
+    for (int f = 0; f < frames; ++f) mean += feat[static_cast<size_t>(f * m.mels + b)];
+    mean /= frames;
+    for (int f = 0; f < frames; ++f) var += std::pow(feat[static_cast<size_t>(f * m.mels + b)] - mean, 2);
+    worst_mean = std::max(worst_mean, std::fabs(mean));
+    worst_sd = std::max(worst_sd, std::fabs(std::sqrt(var / (frames - 1)) - 1.0));
+  }
+  check(worst_mean < 1e-4 && worst_sd < 1e-3, "features normalized per bin (mean 0, std 1)");
+
+  auto enc = pk->encode(feat, frames);
+  check(enc.ok(), "tiny Parakeet encodes");
+  if (enc.ok()) {
+    int64_t T = 0;
+    const Mat ref = ref_parakeet_encoder(m, feat, frames, T);
+    check(T == 13 && enc->size() == static_cast<size_t>(T * m.d), "encoder: 100 frames -> 13 (8x subsampling)");
+    if (enc->size() == ref.size()) {
+      double max_err = 0;
+      for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(ref[i] - (*enc)[i]));
+      const double c = cosine(ref, *enc);
+      check(c > 0.99999 && max_err < 1e-3,
+            "Parakeet encoder vs float64 reference: cosine " + std::to_string(c) + ", max error " + std::to_string(max_err));
+    }
+  }
+  auto tr = (*loaded)->transcribe(pcm, {});
+  check(tr.ok(), "tiny Parakeet transcribes: " + tr.status().to_string());
+  auto tr2 = (*loaded)->transcribe(pcm, {});
+  if (tr.ok() && tr2.ok()) {
+    check(tr->text == tr2->text && tr->tokens == tr2->tokens, "transcription is deterministic");
+    check(tr->tokens <= 10 * 13, "token count bounded by max_symbols_per_step x frames");
+    check(tr->text.find("<blank>") == std::string::npos && tr->text.find("<unk>") == std::string::npos,
+          "special tokens do not print");
+  }
+  audio::TranscribeOptions tro;
+  tro.translate = true;
+  check(!(*loaded)->transcribe(pcm, tro).ok(), "Parakeet refuses translation");
+  check(!(*loaded)->transcribe(std::vector<float>(100, 0.0f), {}).ok(), "too-short audio is an error");
+  std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main() {
@@ -369,6 +578,7 @@ int main() {
   test_resample();
   test_mel();
   test_tiny_whisper();
+  test_tiny_parakeet();
   if (failures != 0) {
     std::fprintf(stderr, "%d of %d audio checks failed\n", failures, checks);
     return 1;
