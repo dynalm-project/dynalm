@@ -268,6 +268,8 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions opts) {
 
 // Running sequences of a recurrent (DeltaNet) model: each keeps its own state.
 constexpr int32_t kRecurrentMaxRunning = 8;
+// Recurrent-state checkpoints kept for prefix reuse (each one state's size).
+constexpr int32_t kRecurrentCheckpoints = 8;
 
 Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   request_full_speed_process();  // DD-052
@@ -480,8 +482,10 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   }
   // Gated DeltaNet models keep a recurrent state per sequence that cannot be
   // shared between sequences, rolled back, or rebuilt from cached KV blocks:
-  // no prefix sharing, no speculative decoding, a bounded number of running
-  // sequences (each state: recurrent layers x v_heads x head_dim^2 floats).
+  // no speculative decoding, a bounded number of running sequences (each
+  // state: recurrent layers x v_heads x head_dim^2 floats), and a cached
+  // prefix is reused only up to a checkpoint of that state (the end of a
+  // prompt, the last block boundary of a finished reply).
   if (c.delta_net.enabled()) {
     if (!opts.draft_model_path.empty() || !opts.eagle_path.empty()) {
       return Unsupported("speculative decoding with a recurrent (DeltaNet) model is not supported yet");
@@ -491,14 +495,20 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     }
     if (opts.scheduler.spec_k > 0) LOG_INFO("Speculative decoding: off (recurrent layers cannot roll back)");
     opts.scheduler.spec_k = 0;
-    opts.scheduler.enable_prefix_cache = false;
     opts.scheduler.max_running = std::min(opts.scheduler.max_running, kRecurrentMaxRunning);
     e->transformer_->set_recurrent_slots(opts.scheduler.max_running);
+    if (opts.scheduler.enable_prefix_cache) e->transformer_->set_recurrent_checkpoints(kRecurrentCheckpoints);
     const DeltaNetConfig& d = c.delta_net;
     const int64_t state_bytes = static_cast<int64_t>(std::count(d.recurrent.begin(), d.recurrent.end(), true)) *
                                 d.v_heads * d.head_dim * d.head_dim * 4;
-    LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; no prefix cache", opts.scheduler.max_running,
-             state_bytes >> 20);
+    if (e->transformer_->recurrent_checkpoints()) {
+      LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; prefix reuse through up to {} state "
+               "checkpoints",
+               opts.scheduler.max_running, state_bytes >> 20, kRecurrentCheckpoints);
+    } else {
+      LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; no prefix cache", opts.scheduler.max_running,
+               state_bytes >> 20);
+    }
   }
   if (!opts.draft_model_path.empty()) {
     // The draft: same device, same KV dtype, its own KV pool sized like the target's.

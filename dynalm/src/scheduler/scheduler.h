@@ -362,6 +362,10 @@ class Scheduler {
     uint64_t last_step = 0;   // last step this sequence got decode rows (fairness)
     int64_t last_token_ns = 0;  // when it last produced a token (prefill bursts)
     int32_t cached_blocks = 0;  // full blocks already offered to the prefix cache
+    // Recurrent models: where its prompt's state is checkpointed (the last
+    // block boundary before the final prompt token, taken inside the pass
+    // that crosses it: SeqBatch::snapshot_at; 0 = none to take).
+    int32_t rec_ckpt_pos = 0;
     std::unique_ptr<Sampler> sampler;  // null: greedy
     std::shared_ptr<JsonConstraint> constraint;  // null: unconstrained
     int64_t admit_ns = 0;       // latest admission (prefill aging)
@@ -429,6 +433,9 @@ class Scheduler {
   std::vector<Entry*> batch_owner_;
   std::vector<float> logits_;
   std::unique_ptr<PrefixCache> prefix_cache_;
+  // Gated DeltaNet model with recurrent-state checkpoints: a cached prefix
+  // is reused only up to a checkpoint (Transformer::set_recurrent_checkpoints).
+  bool recurrent_ = false;
 };
 
 }  // namespace dynalm

@@ -446,6 +446,8 @@ void Transformer::nc_delta_product(const Layer& L, const TensorView& xn, std::sp
     float* cs = st.conv.data() + ri * (K - 1) * C;
     float* S = st.ssm.data() + ri * nh * hd * hd;
     const auto n = static_cast<int64_t>(seqs[si].tokens.size());
+    RecurrentState* snap = batch_snap_[si];  // prompt cache: the state after token snap_t
+    const int64_t snap_t = batch_snap_t_[si];
     // 1. In token order: the convolution, the normalization, beta and decay.
     for (int64_t t = 0; t < n; ++t) {
       const int64_t r = r0 + t;
@@ -461,6 +463,7 @@ void Transformer::nc_delta_product(const Layer& L, const TensorView& xn, std::sp
       if (K > 1) {
         std::copy(cs + C, cs + (K - 1) * C, cs);
         std::copy_n(xr, C, cs + (K - 2) * C);
+        if (snap != nullptr && t == snap_t) std::copy_n(cs, (K - 1) * C, snap->conv.data() + ri * (K - 1) * C);
       }
       for (int64_t h = 0; h < nh * (1 + R); ++h) l2_normalize(y + h * hd);  // q, then every k
       const float* bar = row_ptr(ba, r);
@@ -510,6 +513,7 @@ void Transformer::nc_delta_product(const Layer& L, const TensorView& xn, std::sp
           }
           const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(vh)) + eps);
           for (int64_t i = 0; i < vh; ++i) oh[i] = oh[i] * inv * L.ssm_norm[static_cast<size_t>(h * vh + i)];
+          if (snap != nullptr && t == snap_t) std::copy_n(Sh, hd * hd, snap->ssm.data() + (ri * nh + h) * hd * hd);
         }
       }
     });

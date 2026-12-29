@@ -1336,6 +1336,61 @@ void test_deepseek(const std::filesystem::path& dir) {
   }
 }
 
+// Recurrent (DeltaNet) models reuse a cached prefix through checkpoints of
+// their state: a second chat turn (the first turn's prompt and reply, then
+// more) reuses the first turn's tokens and gives the same text as an engine
+// without the prefix cache; so do a prompt that shares only the first one's
+// prompt (the checkpoint taken inside its prompt pass), the same with prompts
+// prefilled in chunks of 16, and a prompt repeated while another runs.
+void test_recurrent_prefix_reuse(const std::string& path, const char* name) {
+  auto open = [&](bool cache, int32_t batch = 0) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    o.scheduler.enable_prefix_cache = cache;
+    return Engine::create(o);
+  };
+  auto cached = open(true), fresh = open(false);
+  CHECK(cached.ok() && fresh.ok());
+  if (!cached.ok() || !fresh.ok()) return;
+  const std::string turn1 = kPrompts[3] + " " + kPrompts[0];
+  const Out a1 = gen(**cached, turn1, 24), b1 = gen(**fresh, turn1, 24);
+  CHECK(a1.text == b1.text);
+  const std::string turn2 = turn1 + a1.text + " " + kPrompts[1];
+  const Out a2 = gen(**cached, turn2, 16), b2 = gen(**fresh, turn2, 16);
+  const uint64_t hit = (*cached)->stats().prefix.hit_tokens;
+  if (a2.text != b2.text || hit == 0) {
+    std::fprintf(stderr, "%s prefix reuse: %llu tokens reused, text %s\n", name, static_cast<unsigned long long>(hit),
+                 a2.text == b2.text ? "same" : "differs");
+  }
+  CHECK(hit > 0);
+  CHECK(a2.text == b2.text && a2.finish == StreamFinish::kLength);
+  CHECK((*fresh)->stats().prefix.hit_tokens == 0);
+  // The same prompt twice at once, and once more after: all equal.
+  auto s1 = (*cached)->generate_text(turn2, false, greedy(16));
+  auto s2 = (*cached)->generate_text(turn2, false, greedy(16));
+  CHECK(s1.ok() && s2.ok());
+  if (s1.ok() && s2.ok()) {
+    const Out x = drain(*s1), y = drain(*s2);
+    CHECK(x.text == b2.text && y.text == b2.text);
+  }
+  CHECK(gen(**cached, turn2, 16).text == b2.text);
+  for (int32_t batch : {0, 16}) {
+    auto c = open(true, batch);
+    CHECK(c.ok());
+    if (!c.ok()) continue;
+    const std::string other = turn1 + " " + kPrompts[2];
+    CHECK(gen(**c, turn1, 8).text == gen(**fresh, turn1, 8).text);
+    const uint64_t before = (*c)->stats().prefix.hit_tokens;
+    CHECK(gen(**c, other, 16).text == gen(**fresh, other, 16).text);
+    CHECK((*c)->stats().prefix.hit_tokens > before);
+  }
+}
+
 // Qwen3-Next (Gated DeltaNet + gated attention + MoE): the tiny model runs on
 // the CPU; ssm_in and attn_qkv + attn_gate holding the same values give the
 // same text; a prompt prefilled in small chunks (the recurrent state carried
@@ -1376,6 +1431,7 @@ void test_qwen3next(const std::filesystem::path& dir) {
   // Concurrent requests (each with its own recurrent state) == alone, and more
   // requests than recurrent states (the rest wait for a free one).
   test_basic_and_isolation(**a, "qwen3next");
+  test_recurrent_prefix_reuse(legacy, "qwen3next");
   std::vector<std::shared_ptr<RequestStream>> streams;
   for (int i = 0; i < 11; ++i) {
     auto st = (*a)->generate_text("request " + std::to_string(i % 3), false, greedy(8));
@@ -1533,6 +1589,7 @@ void test_qwen4exp(const std::filesystem::path& dir) {
     CHECK(again.text == x.text);
   }
   test_basic_and_isolation(**a, "qwen4exp");
+  test_recurrent_prefix_reuse(q8, "qwen4exp");
   if (ggml_cpu_usable()) {
     auto g = open(q8, DeviceKind::kGgmlCpu, 0);
     CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
@@ -1774,6 +1831,7 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
     CHECK(x.finish == StreamFinish::kLength && z.text == x.text && again.text == x.text);
   }
   test_basic_and_isolation(**a, "qwen4exp-ple");
+  test_recurrent_prefix_reuse(q8, "qwen4exp-ple");
 }
 
 // NemoChonk (static hyper-connections + gated delta product + NoPE MQA with
@@ -1886,6 +1944,7 @@ void test_nemochonk(const std::filesystem::path& dir) {
     CHECK(z.text == x.text && again.text == x.text);
   }
   test_basic_and_isolation(**a, "nemochonk");
+  test_recurrent_prefix_reuse(path, "nemochonk");
   if (ggml_cpu_usable()) {
     auto g = open(DeviceKind::kGgmlCpu, 0);
     CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
@@ -2598,6 +2657,8 @@ void test_prompt_cache_disk(const std::filesystem::path& dir) {
   CHECK((*third)->stats().prefix.disk_loaded_blocks == 0);
 }
 
+void test_radix_insert_full(KvBlockPool& pool);
+
 // KV spilled to disk (#13): with a KV pool too small for 4 concurrent
 // requests, the scheduler preempts; a preempted request's full blocks (prompt
 // and generated) were saved by the prompt cache, so on resuming they come
@@ -2695,6 +2756,39 @@ void test_kv_spill_disk(const std::filesystem::path& dir) {
   }
   CHECK(cache->stats().disk_loaded_blocks == 3);
   for (int32_t b : m.blocks) pool.release(b);
+  cache.reset();
+  test_radix_insert_full(pool);
+}
+
+// A full radix cache never evicts the node a new block hangs under: here
+// another sequence cached the first two blocks and released them, so the
+// second one is an unreferenced leaf when a longer copy of the same tokens
+// adds a third block below it.
+void test_radix_insert_full(KvBlockPool& pool) {
+  auto cache = make_radix_prefix_cache(pool, 2);
+  std::vector<TokenId> toks;
+  for (int i = 0; i < 48; ++i) toks.push_back(static_cast<TokenId>((i * 7 + 3) % 256));
+  auto take = [&](int n) {
+    std::vector<int32_t> v;
+    for (int i = 0; i < n; ++i) {
+      auto blk = pool.allocate();
+      CHECK(blk.ok());
+      v.push_back(*blk);
+    }
+    return v;
+  };
+  const std::vector<int32_t> a = take(2);
+  cache->insert(toks, a, 0, 2);
+  for (int32_t blk : a) pool.release(blk);
+  const std::vector<int32_t> b = take(3);
+  cache->insert(toks, b, 0, 3);
+  CHECK(cache->stats().cached_blocks == 2);
+  const PrefixCache::Match m = cache->lookup(toks, 47);
+  CHECK(m.tokens == 32 && m.blocks == a);
+  for (int32_t blk : m.blocks) pool.release(blk);
+  for (int32_t blk : b) pool.release(blk);
+  CHECK(cache->evict(100) == 2);
+  CHECK(pool.free_blocks() == pool.num_blocks());
 }
 
 // A tiny EAGLE-3 head in safetensors (F32 weights, I64 d2t) for the tiny

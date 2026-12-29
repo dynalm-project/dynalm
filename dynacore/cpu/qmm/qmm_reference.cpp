@@ -355,6 +355,33 @@ void panel_q8_0(const std::byte* const rows[4], int64_t k, float* panel, int c) 
     }
   }
 }
+
+// 4 MXFP4 rows (original layout) into panel columns [c, c + 4): the E2M1
+// codes through the doubled-level table, then as panel_q8_0 with the halved
+// E8M0 scale (Fmt<kMXFP4>: s * q, exact).
+void panel_mxfp4(const std::byte* const rows[4], int64_t k, float* panel, int c) {
+  const int8x16_t lut = vld1q_s8(quant::kMXFP4Values);
+  const uint8x16_t m4 = vdupq_n_u8(0x0F);
+  for (int64_t b = 0; b < k / 32; ++b) {
+    uint8x16_t q[4];
+    float d[4];
+    for (int r = 0; r < 4; ++r) {
+      const quant::BlockMXFP4& blk = reinterpret_cast<const quant::BlockMXFP4*>(rows[r])[b];
+      q[r] = vld1q_u8(blk.qs);
+      d[r] = quant::e8m0_to_fp32_half(blk.e);
+    }
+    const float32x4_t dv = vld1q_f32(d);
+    for (int h = 0; h < 2; ++h) {  // h 0: values 0..15 (low nibbles), h 1: 16..31 (high)
+      int8x16_t v[4];
+      for (int r = 0; r < 4; ++r) v[r] = vqtbl1q_s8(lut, h == 0 ? vandq_u8(q[r], m4) : vshrq_n_u8(q[r], 4));
+      const int16x8_t a0 = vreinterpretq_s16_s8(vzip1q_s8(v[0], v[1])), a1 = vreinterpretq_s16_s8(vzip2q_s8(v[0], v[1]));
+      const int16x8_t b0 = vreinterpretq_s16_s8(vzip1q_s8(v[2], v[3])), b1 = vreinterpretq_s16_s8(vzip2q_s8(v[2], v[3]));
+      const int8x16_t t[4] = {vreinterpretq_s8_s16(vzip1q_s16(a0, b0)), vreinterpretq_s8_s16(vzip2q_s16(a0, b0)),
+                              vreinterpretq_s8_s16(vzip1q_s16(a1, b1)), vreinterpretq_s8_s16(vzip2q_s16(a1, b1))};
+      for (int qq = 0; qq < 4; ++qq) store4x4_s8(t[qq], dv, panel + (b * 32 + 16 * h + 4 * qq) * kSmePanel + c);
+    }
+  }
+}
 #endif
 
 template <DType T>
@@ -395,11 +422,15 @@ void panel_rows(const void* w, int64_t w_row_bytes, const void* packed, int64_t 
         }
       }
     }
-  } else if constexpr (T == DType::kQ8_0) {
+  } else if constexpr (T == DType::kQ8_0 || T == DType::kMXFP4) {
     for (; j0 + 4 <= kSmePanel && n0 + j0 + 4 <= n; j0 += 4) {
       const std::byte* rows[4];
       for (int r = 0; r < 4; ++r) rows[r] = static_cast<const std::byte*>(w) + (n0 + j0 + r) * w_row_bytes;
-      panel_q8_0(rows, k, panel, j0);
+      if constexpr (T == DType::kQ8_0) {
+        panel_q8_0(rows, k, panel, j0);
+      } else {
+        panel_mxfp4(rows, k, panel, j0);
+      }
     }
   }
 #endif
