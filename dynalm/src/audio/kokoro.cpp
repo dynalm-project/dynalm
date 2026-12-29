@@ -45,6 +45,22 @@ Result<std::string> read_text(const fs::path& p) {
 }
 
 float leaky(float x, float slope) { return x >= 0 ? x : x * slope; }
+
+// sin(x) for |x| < 125: reduction by pi in three parts and Sleef's xsinf_u35
+// polynomial (3.5 ulp), written so the compiler vectorizes the Snake loop.
+inline float sin_small(float d) {
+  const float q = std::nearbyint(d * 0.318309886183790671537767526745f);
+  d = q * -3.1414794921875f + d;
+  d = q * -0.00011315941810607910156f + d;
+  d = q * -1.9841872589410058936e-09f + d;
+  const float s = d * d;
+  float u = 2.6083159809786593541503e-06f;
+  u = u * s - 0.0001981069071916863322258f;
+  u = u * s + 0.00833307858556509017944336f;
+  u = u * s - 0.166666597127914428710938f;
+  const float r = s * (u * d) + d;
+  return (static_cast<int>(q) & 1) ? -r : r;
+}
 float sigmoidf(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 // Decodes one UTF-8 code point at s[i], advancing i. Invalid bytes become U+FFFD.
@@ -320,16 +336,22 @@ struct KokoroModel::Impl {
       // im2col straight into k-major SME panels: panel[(j * cin + ch) * 32 + i].
       constexpr int64_t P = 32;
       auto fill = [&](int64_t pi, float* panel) {
-        std::memset(panel, 0, sizeof(float) * static_cast<size_t>(P * kc));
         const int64_t rows = std::min(P, t_out - pi * P);
-        for (int64_t i = 0; i < rows; ++i) {
-          const int64_t base = (pi * P + i) * c.stride - c.pad;
-          for (int j = 0; j < c.k; ++j) {
-            const int64_t src = base + static_cast<int64_t>(j) * c.dil;
-            if (src < 0 || src >= t) continue;
-            const float* xr = x.data() + src * c.cin;
-            float* p = panel + static_cast<int64_t>(j) * c.cin * P + i;
-            for (int ch = 0; ch < c.cin; ++ch) p[ch * P] = xr[ch];
+        for (int j = 0; j < c.k; ++j) {
+          float* pj = panel + static_cast<int64_t>(j) * c.cin * P;
+          // Channel blocks of 8, so the 8 panel lines being written stay in cache.
+          for (int cb = 0; cb < c.cin; cb += 8) {
+            const int nq = std::min(8, c.cin - cb);
+            for (int64_t i = 0; i < P; ++i) {
+              const int64_t src = (pi * P + i) * c.stride - c.pad + static_cast<int64_t>(j) * c.dil;
+              float* p = pj + static_cast<int64_t>(cb) * P + i;
+              if (i >= rows || src < 0 || src >= t) {
+                for (int q = 0; q < nq; ++q) p[q * P] = 0.0f;
+                continue;
+              }
+              const float* xr = x.data() + src * c.cin + cb;
+              for (int q = 0; q < nq; ++q) p[q * P] = xr[q];
+            }
           }
         }
       };
@@ -558,7 +580,8 @@ struct KokoroModel::Impl {
         float* xr = x.data() + r * static_cast<size_t>(c);
         for (int ch = 0; ch < c; ++ch) {
           const float al = a[static_cast<size_t>(ch)];
-          const float sn = std::sin(al * xr[ch]);
+          const float arg = al * xr[ch];
+          const float sn = std::fabs(arg) < 125.0f ? sin_small(arg) : std::sin(arg);
           xr[ch] = xr[ch] + (1.0f / al) * (sn * sn);
         }
       }
