@@ -157,7 +157,12 @@ struct CohereTranscribeModel::Impl {
 
   Status load(const std::string& path, int threads);
   void encode(std::vector<float> feat, int frames, std::vector<float>& out, int& t_out);
-  Result<std::string> transcribe_chunk(std::span<const float> pcm, const std::string& lang, Transcript& tr);
+  std::vector<float> subsample(std::vector<float> feat, int frames, int64_t& T_out);
+  void encode_rows(std::vector<float>& x, const std::vector<int64_t>& seg);
+  std::vector<std::string> transcribe_chunks(std::span<const float> pcm, const std::vector<std::pair<int64_t, int64_t>>& parts,
+                                             const std::string& lang, Transcript& tr);
+  std::string decode_chunk(const std::vector<std::vector<float>>& ck, const std::vector<std::vector<float>>& cvv, int64_t off,
+                           int64_t T, const std::string& lang, Transcript& tr);
   std::vector<std::pair<int64_t, int64_t>> split(std::span<const float> pcm) const;
   std::string detokenize(const std::vector<int32_t>& ids) const;
   void attention(const float* q, const float* k, const float* v, int64_t nq, int64_t nk, int heads, int kv_heads, int hd,
@@ -443,7 +448,7 @@ void CohereTranscribeModel::Impl::attention(const float* q, const float* k, cons
   });
 }
 
-void CohereTranscribeModel::Impl::encode(std::vector<float> feat, int frames, std::vector<float>& out, int& t_out) {
+std::vector<float> CohereTranscribeModel::Impl::subsample(std::vector<float> feat, int frames, int64_t& T_out) {
   // Subsampling, channels last: [time][freq][channel], SiLU activations.
   int H = frames, W = n_mels;
   auto down = [](int n) { return (n - 1) / 2 + 1; };  // 3x3, stride 2, padding 1
@@ -509,7 +514,17 @@ void CohereTranscribeModel::Impl::encode(std::vector<float> feat, int frames, st
   }
   std::vector<float> x(static_cast<size_t>(T * d));
   sub_linear.apply(fl.data(), T, x.data(), *dev, *pool);
+  T_out = T;
+  return x;
+}
 
+void CohereTranscribeModel::Impl::encode_rows(std::vector<float>& x, const std::vector<int64_t>& seg) {
+  // Rows of several chunks back to back (chunk c: rows [seg[c], seg[c + 1])):
+  // the linears run on all of them at once, attention and the depthwise
+  // convolution within each chunk. Each row's result does not depend on the
+  // others in the batch.
+  const int64_t T = seg.back();
+  const size_t chunks = seg.size() - 1;
   const int hd = d / heads;
   std::vector<float> h(x.size()), y(x.size()), g1(static_cast<size_t>(T * std::max(ff, 2 * d))), g2(static_cast<size_t>(T * ff)),
       q(x.size()), k(x.size()), v(x.size()), o(x.size()), cv(x.size());
@@ -531,35 +546,36 @@ void CohereTranscribeModel::Impl::encode(std::vector<float> feat, int frames, st
     B.v.apply(h.data(), T, v.data(), *dev, *pool);
     B.q_norm.apply(q.data(), T * heads, hd, q.data());
     B.k_norm.apply(k.data(), T * heads, hd, k.data());
-    rope(q.data(), T, heads, hd, 0, enc_inv_freq);
-    rope(k.data(), T, heads, hd, 0, enc_inv_freq);
-    {
+    for (size_t ci = 0; ci < chunks; ++ci) {
+      const int64_t r0 = seg[ci], n = seg[ci + 1] - seg[ci];
+      rope(q.data() + r0 * d, n, heads, hd, 0, enc_inv_freq);
+      rope(k.data() + r0 * d, n, heads, hd, 0, enc_inv_freq);
       // Per head as GEMMs: S = Q K^T, softmax, O = S V.
-      std::vector<float> qh(static_cast<size_t>(T * hd)), kh(qh.size()), vt(qh.size()), oh(qh.size()), s(static_cast<size_t>(T * T));
+      std::vector<float> qh(static_cast<size_t>(n * hd)), kh(qh.size()), vt(qh.size()), oh(qh.size()), s(static_cast<size_t>(n * n));
       const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
       for (int hh = 0; hh < heads; ++hh) {
-        for (int64_t r = 0; r < T; ++r) {
+        for (int64_t r = 0; r < n; ++r) {
           for (int c = 0; c < hd; ++c) {
-            const size_t src = static_cast<size_t>((r * heads + hh) * hd + c);
+            const size_t src = static_cast<size_t>(((r0 + r) * heads + hh) * hd + c);
             qh[static_cast<size_t>(r * hd + c)] = q[src] * scale;
             kh[static_cast<size_t>(r * hd + c)] = k[src];
-            vt[static_cast<size_t>(c * T + r)] = v[src];
+            vt[static_cast<size_t>(c * n + r)] = v[src];
           }
         }
-        gemm_f32(qh.data(), kh.data(), s.data(), T, T, hd, *dev, *pool);
-        pool->parallel_for(static_cast<size_t>(T), 8, [&](size_t r0, size_t r1) {
-          for (auto r = static_cast<int64_t>(r0); r < static_cast<int64_t>(r1); ++r) {
-            float* row = s.data() + r * T;
+        gemm_f32(qh.data(), kh.data(), s.data(), n, n, hd, *dev, *pool);
+        pool->parallel_for(static_cast<size_t>(n), 8, [&](size_t a0, size_t a1) {
+          for (auto r = static_cast<int64_t>(a0); r < static_cast<int64_t>(a1); ++r) {
+            float* row = s.data() + r * n;
             float mx = row[0];
-            for (int64_t j = 1; j < T; ++j) mx = std::max(mx, row[j]);
+            for (int64_t j = 1; j < n; ++j) mx = std::max(mx, row[j]);
             float sum = 0;
-            for (int64_t j = 0; j < T; ++j) sum += (row[j] = std::exp(row[j] - mx));
+            for (int64_t j = 0; j < n; ++j) sum += (row[j] = std::exp(row[j] - mx));
             const float inv = 1.0f / sum;
-            for (int64_t j = 0; j < T; ++j) row[j] *= inv;
+            for (int64_t j = 0; j < n; ++j) row[j] *= inv;
           }
         });
-        gemm_f32(s.data(), vt.data(), oh.data(), T, hd, T, *dev, *pool);
-        for (int64_t r = 0; r < T; ++r) std::memcpy(o.data() + r * d + hh * hd, oh.data() + r * hd, static_cast<size_t>(hd) * 4);
+        gemm_f32(s.data(), vt.data(), oh.data(), n, hd, n, *dev, *pool);
+        for (int64_t r = 0; r < n; ++r) std::memcpy(o.data() + (r0 + r) * d + hh * hd, oh.data() + r * hd, static_cast<size_t>(hd) * 4);
       }
     }
     B.o.apply(o.data(), T, y.data(), *dev, *pool);
@@ -572,12 +588,14 @@ void CohereTranscribeModel::Impl::encode(std::vector<float> feat, int frames, st
       for (int c = 0; c < d; ++c) cv[static_cast<size_t>(t * d + c)] = r[c] * sigmoid(r[d + c]);
     }
     pool->parallel_for(static_cast<size_t>(T), 16, [&](size_t t0, size_t t1) {
+      size_t ci = 0;
       for (auto t = static_cast<int64_t>(t0); t < static_cast<int64_t>(t1); ++t) {
+        while (t >= seg[ci + 1]) ++ci;
         float* dst = h.data() + t * d;
         for (int c = 0; c < d; ++c) dst[c] = B.dw_b[static_cast<size_t>(c)];
         for (int kk = 0; kk < kernel; ++kk) {
           const int64_t s = t + kk - pad;
-          if (s < 0 || s >= T) continue;
+          if (s < seg[ci] || s >= seg[ci + 1]) continue;
           const float* src = cv.data() + s * d;
           for (int c = 0; c < d; ++c) dst[c] += B.dw[static_cast<size_t>(c * kernel + kk)] * src[c];
         }
@@ -588,8 +606,13 @@ void CohereTranscribeModel::Impl::encode(std::vector<float> feat, int frames, st
     for (size_t i = 0; i < x.size(); ++i) x[i] += y[i];
     ffn(B.n_ff2, B.ff2_gate, B.ff2_up, B.ff2_down);
   }
-  enc_out_norm.apply(x.data(), T, d, h.data());
-  out = std::move(h);
+  enc_out_norm.apply(x.data(), T, d, x.data());
+}
+
+void CohereTranscribeModel::Impl::encode(std::vector<float> feat, int frames, std::vector<float>& out, int& t_out) {
+  int64_t T = 0;
+  out = subsample(std::move(feat), frames, T);
+  encode_rows(out, {0, T});
   t_out = static_cast<int>(T);
 }
 
@@ -660,31 +683,59 @@ std::string CohereTranscribeModel::Impl::detokenize(const std::vector<int32_t>& 
   return s.substr(a, b - a + 1);
 }
 
-Result<std::string> CohereTranscribeModel::Impl::transcribe_chunk(std::span<const float> pcm, const std::string& lang,
-                                                                 Transcript& tr) {
+std::vector<std::string> CohereTranscribeModel::Impl::transcribe_chunks(std::span<const float> pcm,
+                                                                        const std::vector<std::pair<int64_t, int64_t>>& parts,
+                                                                        const std::string& lang, Transcript& tr) {
+  // Features and subsampling per chunk, then the encoder blocks, the bridge
+  // and the cross-attention keys / values for all chunks at once.
   auto t0 = std::chrono::steady_clock::now();
-  int frames = 0;
-  std::vector<float> feat = mel.compute(pcm, dither, *pool, frames);
+  std::vector<std::vector<float>> feats;
+  std::vector<int> frames;
+  for (const auto& [a, b] : parts) {
+    int f = 0;
+    feats.push_back(mel.compute(pcm.subspan(static_cast<size_t>(a), static_cast<size_t>(b - a)), dither, *pool, f));
+    frames.push_back(f);
+  }
   tr.mel_ms += ms_since(t0);
-  if (frames < 2) return std::string();
   t0 = std::chrono::steady_clock::now();
-  std::vector<float> enc_out;
-  int T = 0;
-  encode(std::move(feat), frames, enc_out, T);
-  std::vector<float> mem(static_cast<size_t>(T) * dd);
-  bridge.apply(enc_out.data(), T, mem.data(), *dev, *pool);
-  // Cross-attention keys (k_norm) and values per layer.
+  std::vector<int64_t> seg = {0};
+  std::vector<float> x;
+  for (size_t c = 0; c < parts.size(); ++c) {
+    int64_t T = 0;
+    if (frames[c] >= 2) {
+      const std::vector<float> xs = subsample(std::move(feats[c]), frames[c], T);
+      x.insert(x.end(), xs.begin(), xs.end());
+    }
+    seg.push_back(seg.back() + T);
+  }
+  std::vector<std::string> texts(parts.size());
+  const int64_t rows = seg.back();
+  if (rows == 0) return texts;
+  encode_rows(x, seg);
+  std::vector<float> mem(static_cast<size_t>(rows) * dd);
+  bridge.apply(x.data(), rows, mem.data(), *dev, *pool);
+  const int64_t cross_dim = static_cast<int64_t>(dheads) * dhd;
   std::vector<std::vector<float>> ck(dec.size()), cvv(dec.size());
   for (size_t l = 0; l < dec.size(); ++l) {
-    ck[l].resize(static_cast<size_t>(T) * dheads * dhd);
+    ck[l].resize(static_cast<size_t>(rows * cross_dim));
     cvv[l].resize(ck[l].size());
-    dec[l].ck.apply(mem.data(), T, ck[l].data(), *dev, *pool);
-    dec[l].cv.apply(mem.data(), T, cvv[l].data(), *dev, *pool);
-    dec[l].ck_norm.apply(ck[l].data(), static_cast<int64_t>(T) * dheads, dhd, ck[l].data());
+    dec[l].ck.apply(mem.data(), rows, ck[l].data(), *dev, *pool);
+    dec[l].cv.apply(mem.data(), rows, cvv[l].data(), *dev, *pool);
+    dec[l].ck_norm.apply(ck[l].data(), rows * dheads, dhd, ck[l].data());
   }
   tr.encode_ms += ms_since(t0);
+  for (size_t c = 0; c < parts.size(); ++c) {
+    const int64_t T = seg[c + 1] - seg[c];
+    if (T == 0) continue;
+    texts[c] = decode_chunk(ck, cvv, seg[c] * cross_dim, T, lang, tr);
+  }
+  return texts;
+}
 
-  t0 = std::chrono::steady_clock::now();
+std::string CohereTranscribeModel::Impl::decode_chunk(const std::vector<std::vector<float>>& ck,
+                                                      const std::vector<std::vector<float>>& cvv, int64_t off, int64_t T,
+                                                      const std::string& lang, Transcript& tr) {
+  const auto t0 = std::chrono::steady_clock::now();
   std::vector<int32_t> seq = {special_ids.at("\xE2\x96\x81"), special_ids.at("<|startofcontext|>"),
                               special_ids.at("<|startoftranscript|>"), special_ids.at("<|pnc|>"),
                               special_ids.at("<|verbatim|>"), special_ids.at(lang == "auto" ? "<|unklang|>" : "<|" + lang + "|>")};
@@ -720,7 +771,7 @@ Result<std::string> CohereTranscribeModel::Impl::transcribe_chunk(std::span<cons
       B.n_cross.apply(x.data(), n, dd, hb.data());
       B.cq.apply(hb.data(), n, qb.data(), *dev, *pool);
       B.cq_norm.apply(qb.data(), n * dheads, dhd, qb.data());
-      attention(qb.data(), ck[l].data(), cvv[l].data(), n, T, dheads, dheads, dhd, false, 0, ob.data());
+      attention(qb.data(), ck[l].data() + off, cvv[l].data() + off, n, T, dheads, dheads, dhd, false, 0, ob.data());
       B.co.apply(ob.data(), n, yb.data(), *dev, *pool);
       for (size_t i = 0; i < x.size(); ++i) x[i] += yb[i];
       B.n_ffn.apply(x.data(), n, dd, hb.data());
@@ -768,11 +819,12 @@ Result<Transcript> CohereTranscribeModel::transcribe(std::span<const float> pcm1
   Transcript tr;
   tr.audio_seconds = static_cast<double>(pcm16k.size()) / kSampleRate;
   tr.language = lang;
-  std::vector<std::string> texts;
-  for (const auto& [a, b] : impl_->split(pcm16k)) {
-    ENGINE_ASSIGN_OR_RETURN(std::string text, impl_->transcribe_chunk(pcm16k.subspan(static_cast<size_t>(a), static_cast<size_t>(b - a)), lang, tr));
-    if (!text.empty()) tr.segments.push_back({static_cast<double>(a) / kSampleRate, static_cast<double>(b) / kSampleRate, text});
-    texts.push_back(std::move(text));
+  const std::vector<std::pair<int64_t, int64_t>> parts = impl_->split(pcm16k);
+  std::vector<std::string> texts = impl_->transcribe_chunks(pcm16k, parts, lang, tr);
+  for (size_t c = 0; c < parts.size(); ++c) {
+    if (!texts[c].empty()) {
+      tr.segments.push_back({static_cast<double>(parts[c].first) / kSampleRate, static_cast<double>(parts[c].second) / kSampleRate, texts[c]});
+    }
   }
   // CohereAsrV2Processor.decode: chunk texts joined with " " ("" for Chinese and
   // Japanese, or when the language was detected and the text is mostly CJK).
