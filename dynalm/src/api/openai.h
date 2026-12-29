@@ -11,7 +11,7 @@
 // repetition_penalty, repeat_last_n and ignore_eos (DD-043). The default
 // temperature is the server's (1.0, as in the OpenAI API). Unsupported
 // features (tools, n > 1, logprobs,
-// non-text content parts) are rejected with a clear error instead of being
+// content parts other than text and data-URL image_url) are rejected with a clear error instead of being
 // silently ignored.
 
 #include <string>

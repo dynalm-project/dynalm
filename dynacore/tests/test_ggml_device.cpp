@@ -308,7 +308,31 @@ void test_rope(Env& e) {
       }
     }
   }
-  std::printf("  rope: half-split, interleaved, partial dims + frequency factors, linear scaling, YaRN, attention factor\n");
+  // M-RoPE (Qwen-VL): 4 positions per row, section-major; plain and
+  // interleaved (Qwen3-VL) sector rules, against ggml_rope_multi.
+  for (const bool inter : {false, true}) {
+    RopeConfig rc;
+    rc.style = RopeStyle::kHalfSplit;
+    rc.dim = hd;
+    rc.freq_base = 1000000.0f;
+    const int32_t sec[4] = {12, 10, 8, 0};  // 30 sectors for 32 pairs
+    for (int i = 0; i < 4; ++i) rc.mrope_sections[i] = sec[i];
+    rc.mrope_interleaved = inter;
+    std::vector<int32_t> pos4(static_cast<size_t>(4 * m));
+    for (int64_t r = 0; r < m; ++r) {
+      pos4[static_cast<size_t>(r)] = pos[static_cast<size_t>(r)];
+      pos4[static_cast<size_t>(m + r)] = 3 * static_cast<int32_t>(r);
+      pos4[static_cast<size_t>(2 * m + r)] = 5 + static_cast<int32_t>(r);
+      pos4[static_cast<size_t>(3 * m + r)] = static_cast<int32_t>(r % 2);
+    }
+    auto x = randv(static_cast<size_t>(m * heads * hd));
+    auto [xc, xg] = e.act(m, heads * hd, &x);
+    e.cpu.rope(xc, heads, hd, pos4, rc, nullptr);
+    e.rec->rope(xg, heads, hd, pos4, rc, nullptr);
+    expect_close("mrope", host_rows(xc), e.download(xg), 2e-4);
+  }
+  std::printf("  rope: half-split, interleaved, partial dims + frequency factors, linear scaling, YaRN, attention factor, "
+              "M-RoPE (plain, interleaved)\n");
 }
 
 void test_embedding_gather(Env& e) {

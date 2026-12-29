@@ -250,7 +250,8 @@ Result<Type> infer_type(OpKind kind, std::span<const Type> in, const Attrs& attr
       ENGINE_RETURN_IF_ERROR(need(2, 2));
       ENGINE_RETURN_IF_ERROR(expect_rank(name, in[0], 2, "x"));
       ENGINE_RETURN_IF_ERROR(expect_kind(name, in[1], ValueKind::kIndex, "positions"));
-      ENGINE_RETURN_IF_ERROR(expect_rows(name, in[0], in[1], "positions"));
+      // M-RoPE (attr "mrope"): 4 positions per row, section-major.
+      if (attr_int(attrs, "mrope", 0) == 0) ENGINE_RETURN_IF_ERROR(expect_rows(name, in[0], in[1], "positions"));
       const int64_t heads = attr_int(attrs, "heads", 0), hd = attr_int(attrs, "head_dim", 0);
       if (heads <= 0 || hd <= 0) return shape_error(name, "needs heads and head_dim");
       if (in[0].shape[1].known() && in[0].shape[1].size != heads * hd) {

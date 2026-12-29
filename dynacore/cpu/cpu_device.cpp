@@ -1259,13 +1259,24 @@ void CpuDevice::rope(const TensorView& x, int32_t num_heads, int32_t head_dim, s
   const float pos_scale = rope.scaling == RopeScaling::kLinear ? 1.0f / rope.scaling_factor : 1.0f;
   const bool interleaved = rope.style == RopeStyle::kInterleaved;
   const float* freqs = inv_freq.data();
+  // M-RoPE: 4 positions per row (section-major), one stream per rotated pair.
+  const bool multi = rope.mrope();
+  const size_t nrows = multi ? positions.size() / 4 : positions.size();
+  thread_local std::vector<int32_t> stream;
+  if (multi) {
+    stream.resize(static_cast<size_t>(half));
+    for (int32_t i = 0; i < half; ++i) stream[static_cast<size_t>(i)] = rope.mrope_stream(i);
+  }
+  const int32_t* streams = stream.data();  // the pool's threads see the caller's thread_local
 
-  pool_.parallel_for(positions.size(), 1, [&](size_t begin, size_t end) {
+  pool_.parallel_for(nrows, 1, [&](size_t begin, size_t end) {
     for (size_t r = begin; r < end; ++r) {
       float* xr = row_ptr<float>(x, static_cast<int64_t>(r));
       const float p = static_cast<float>(positions[r]) * pos_scale;
       for (int32_t i = 0; i < half; ++i) {
-        const float theta = p * freqs[i];
+        const float theta =
+            (multi ? static_cast<float>(positions[static_cast<size_t>(streams[i]) * nrows + r]) * pos_scale : p) *
+            freqs[i];
         const float c = std::cos(theta) * mscale, s = std::sin(theta) * mscale;
         for (int32_t h = 0; h < num_heads; ++h) {
           float* hx = xr + static_cast<int64_t>(h) * head_dim;

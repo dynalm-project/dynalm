@@ -70,6 +70,11 @@ struct Request {
   // Structured output: only tokens that keep the output valid JSON (and the
   // schema) are chosen; such streams do not draft speculatively.
   std::shared_ptr<JsonConstraint> constraint;
+  // Image rows of the prompt (null = text only). Such a prompt never uses or
+  // fills the prefix cache, takes no recurrent checkpoints and does not
+  // draft speculatively: the cache keys on token ids, which do not tell
+  // images apart.
+  std::shared_ptr<const MediaInput> media;
 };
 
 // Per-step work limits. Decode rows (one per generating sequence) are cheap
@@ -368,6 +373,7 @@ class Scheduler {
     int32_t rec_ckpt_pos = 0;
     std::unique_ptr<Sampler> sampler;  // null: greedy
     std::shared_ptr<JsonConstraint> constraint;  // null: unconstrained
+    std::shared_ptr<const MediaInput> media;     // null: text only (Request::media)
     int64_t admit_ns = 0;       // latest admission (prefill aging)
     RequestTrace trace;         // filled only with SchedulerConfig::trace
     // Speculative decoding (SchedulerConfig::spec_k): this step's decode
