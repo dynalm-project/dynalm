@@ -832,6 +832,7 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
   backend_.matmul(xn, L.idx_k, nullptr, kr);
   const TensorView pool = rows_of(idx_pool_, m);
   idx_pool_pos_.clear();
+  idx_pool_media_.clear();
   bool need = false;
   int64_t r0 = 0, n_new = 0;
   for (size_t si = 0; si < seqs.size(); ++si) {
@@ -854,6 +855,7 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
         out[d] = sum * (1.0f / static_cast<float>(kp));
       }
       idx_pool_pos_.push_back(static_cast<int32_t>(b * kp));  // rotated to the block's first position
+      if (rope.mrope()) idx_pool_media_.push_back(sb.media);
     }
     for (int64_t i = 0; i < n; ++i) need = need || (sb.start_pos + i + 1) / kp > top;
     r0 += n;
@@ -861,7 +863,20 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
   if (n_new > 0) {
     const TensorView fresh = rows_of(idx_pool_, n_new);
     backend_.rms_norm(fresh, L.idx_k_norm, c.norm_eps, fresh);
-    backend_.rope(fresh, 1, static_cast<int32_t>(hd), idx_pool_pos_, rope, freq_factors);
+    if (rope.mrope()) {
+      // M-RoPE: the block's first token's (t, h, w) position, as llama.cpp's
+      // pooled keys (an image row's own position, text (p, p, p)).
+      const size_t nb = idx_pool_pos_.size();
+      std::vector<int32_t> p4(4 * nb);
+      for (size_t i = 0; i < nb; ++i) {
+        int32_t q[4];
+        MediaInput::rope_position(idx_pool_media_[i], idx_pool_pos_[i], q);
+        for (size_t s = 0; s < 4; ++s) p4[s * nb + i] = q[s];
+      }
+      backend_.rope(fresh, 1, static_cast<int32_t>(hd), p4, rope, freq_factors);
+    } else {
+      backend_.rope(fresh, 1, static_cast<int32_t>(hd), idx_pool_pos_, rope, freq_factors);
+    }
     int64_t j = 0;
     for (size_t si = 0; si < seqs.size(); ++si) {
       std::vector<float>& pk = batch_rec_[si]->idx_pool[qi];
@@ -879,7 +894,8 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
   backend_.matmul(xn, L.idx_q, nullptr, qv);
   const TensorView qh = view2d(qv.data(), m * nh, hd, hd * 4);
   backend_.rms_norm(qh, L.idx_q_norm, c.norm_eps, qh);
-  backend_.rope(qv, static_cast<int32_t>(nh), static_cast<int32_t>(hd), positions, rope, freq_factors);
+  backend_.rope(qv, static_cast<int32_t>(nh), static_cast<int32_t>(hd),
+                rope.mrope() ? std::span<const int32_t>(batch_rope_pos_) : positions, rope, freq_factors);
 
   int32_t longest = 0;
   for (int32_t p : positions) longest = std::max(longest, p + 1);

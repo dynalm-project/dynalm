@@ -297,6 +297,7 @@ class Transformer {
   // the new block keys [rows, head_dim] and their positions; the keep mask.
   Tensor idx_q_, idx_k_, idx_pool_;
   std::vector<int32_t> idx_pool_pos_;
+  std::vector<const MediaInput*> idx_pool_media_;  // M-RoPE: each new block's sequence media
   std::vector<uint8_t> qsa_keep_;
   int64_t qsa_stride_ = 0;
   int32_t num_qsa_ = 0;
