@@ -848,6 +848,95 @@ inline std::vector<uint8_t> tiny_deepseek_gguf(const TinyDeepSeekSpec& m = {}) {
   return w.bytes();
 }
 
+// A tiny synthetic LFM3 GGUF (arch lfm3): 4 layers (short convolution,
+// sliding-window attention, short convolution, full attention), hidden 128,
+// 4 query heads / 2 KV heads of 32, short convolution l_cache 4, window 8
+// (RoPE base 10k; full layers: base 1e6 times rope_freqs), per-head output
+// gates, sandwich norms, FFN 192, tied output. `f32_weights`: every matrix f32,
+// else Q8_0. The byte vocabulary with ChatML. tools/ref_lfm3.py runs it in fp64.
+inline std::vector<uint8_t> tiny_lfm3_gguf(uint32_t seed = 11, bool f32_weights = true) {
+  constexpr uint64_t L = 4, H = 128, NH = 4, NKV = 2, HD = 32, FF = 192, LC = 4;
+  GgufWriter w;
+  const std::string a = "lfm3";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-lfm3-test");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_u32(a + ".feed_forward_length", FF);
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_i32s(a + ".attention.head_count_kv", {0, static_cast<int32_t>(NKV), 0, static_cast<int32_t>(NKV)});
+  w.kv_u32(a + ".attention.key_length", HD);
+  w.kv_u32(a + ".attention.value_length", HD);
+  w.kv_u32(a + ".attention.sliding_window", 8);
+  w.kv_bools(a + ".attention.sliding_window_pattern", {false, true, false, false});
+  w.kv_f32(a + ".rope.freq_base", 1000000.0f);
+  w.kv_f32(a + ".rope.freq_base_swa", 10000.0f);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-5f);
+  w.kv_u32(a + ".shortconv.l_cache", LC);
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<|startoftext|>", "<|im_start|>", "<|im_end|>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto V = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "lfm2");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(V - 3));
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(V - 1));
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);
+  w.kv_str("tokenizer.chat_template",
+           "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
+           "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
+
+  Rng rng{seed};
+  const uint32_t mt = f32_weights ? 0 : 8;
+  auto mat = [&](const std::vector<float>& v) { return f32_weights ? f32_bytes(v) : q8_0_bytes(v); };
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("token_embd.weight", mt, {H, V}, mat(rnd(H * V, 1.0f)));
+  w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  std::vector<float> freqs(HD / 2);
+  for (float& x : freqs) x = 2.0f + 1.5f * rng.next();
+  w.tensor("rope_freqs.weight", 0, {HD / 2}, f32_bytes(freqs));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    if (l % 2 == 0) {
+      w.tensor(p + "shortconv.in_proj.weight", mt, {H, 3 * H}, mat(rnd(3 * H * H, 0.15f)));
+      w.tensor(p + "shortconv.conv.weight", 0, {LC, H}, f32_bytes(rnd(LC * H, 0.5f)));
+      w.tensor(p + "shortconv.out_proj.weight", mt, {H, H}, mat(rnd(H * H, 0.15f)));
+    } else {
+      w.tensor(p + "attn_q.weight", mt, {H, NH * HD}, mat(rnd(NH * HD * H, 0.15f)));
+      w.tensor(p + "attn_k.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_v.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_output.weight", mt, {NH * HD, H}, mat(rnd(NH * HD * H, 0.1f)));
+      w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_gate.weight", mt, {H, NH}, mat(rnd(NH * H, 0.3f)));
+    }
+    w.tensor(p + "post_attention_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_gate.weight", mt, {H, FF}, mat(rnd(FF * H, 0.12f)));
+    w.tensor(p + "ffn_up.weight", mt, {H, FF}, mat(rnd(FF * H, 0.12f)));
+    w.tensor(p + "ffn_down.weight", mt, {FF, H}, mat(rnd(H * FF, 0.08f)));
+    w.tensor(p + "post_ffw_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  }
+  return w.bytes();
+}
+
 // A tiny synthetic Qwen3-Next GGUF (arch qwen3next): 4 layers (3 Gated
 // DeltaNet, then 1 gated full attention), hidden 128, 4 query heads / 2 KV
 // heads of 64 (RoPE 16), DeltaNet heads of 32 (2 Q/K heads, 4 V heads, conv

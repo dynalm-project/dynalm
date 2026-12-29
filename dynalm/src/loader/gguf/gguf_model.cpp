@@ -157,7 +157,20 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t hidden, arch_int(f, arch, "embedding_length"));
   ENGINE_ASSIGN_OR_RETURN(int64_t layers, arch_int(f, arch, "block_count"));
   ENGINE_ASSIGN_OR_RETURN(int64_t heads, arch_int(f, arch, "attention.head_count"));
-  ENGINE_ASSIGN_OR_RETURN(int64_t kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
+  // LFM2/LFM3 store head_count_kv per layer: 0 marks a short convolution layer.
+  std::vector<int64_t> kv_per_layer;
+  if (const auto* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
+    ENGINE_ASSIGN_OR_RETURN(kv_per_layer, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
+  }
+  int64_t kv_heads = 0;
+  if (kv_per_layer.empty()) {
+    ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
+  } else {
+    for (int64_t n : kv_per_layer) {
+      if (n != 0 && kv_heads != 0 && n != kv_heads) return Unsupported("attention.head_count_kv varies across layers");
+      if (n != 0) kv_heads = n;
+    }
+  }
   ENGINE_ASSIGN_OR_RETURN(int64_t ffn, arch_int_or(f, arch, "feed_forward_length", 0));
   ENGINE_ASSIGN_OR_RETURN(int64_t ctx, arch_int_or(f, arch, "context_length", 2048));
   if (heads <= 0) return Corrupt("attention.head_count must be > 0");
@@ -225,6 +238,18 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   ENGINE_ASSIGN_OR_RETURN(int64_t window, arch_int_or(f, arch, "attention.sliding_window", 0));
   c.sliding_window = static_cast<int32_t>(window);
+  // An explicit per-layer pattern (true: sliding window), and its RoPE base.
+  ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> swa_pattern, arch_ints_or_empty(f, arch, "attention.sliding_window_pattern"));
+  if (window > 0 && !swa_pattern.empty()) {
+    if (swa_pattern.size() < static_cast<size_t>(c.num_layers)) return Corrupt("attention.sliding_window_pattern is too short");
+    c.sliding_layers.assign(static_cast<size_t>(c.num_layers), false);
+    for (int32_t l = 0; l < c.num_layers; ++l) c.sliding_layers[static_cast<size_t>(l)] = swa_pattern[static_cast<size_t>(l)] != 0;
+  }
+  if (auto swa_base = f.get_float(arch + ".rope.freq_base_swa"); swa_base.ok() && window > 0) {
+    c.has_rope_local = true;
+    c.rope_local = c.rope;
+    c.rope_local.freq_base = static_cast<float>(*swa_base);
+  }
   ENGINE_ASSIGN_OR_RETURN(double attn_cap, arch_float_or(f, arch, "attn_logit_softcapping", 0.0));
   ENGINE_ASSIGN_OR_RETURN(double final_cap, arch_float_or(f, arch, "final_logit_softcapping", 0.0));
   c.attn_logit_softcap = static_cast<float>(attn_cap);
@@ -332,6 +357,16 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
       d.ba_concat = true;
       d.gate_sigmoid = true;
     }
+  }
+
+  // LFM2/LFM3 short convolutions: the layers without KV heads.
+  if (!kv_per_layer.empty()) {
+    ENGINE_ASSIGN_OR_RETURN(int64_t l_cache, arch_int_or(f, arch, "shortconv.l_cache", 0));
+    if (kv_per_layer.size() < static_cast<size_t>(c.num_layers)) return Corrupt("attention.head_count_kv is too short");
+    if (l_cache < 2 || l_cache > 64) return Corrupt(arch + ": invalid shortconv.l_cache");
+    c.shortconv.l_cache = static_cast<int32_t>(l_cache);
+    c.shortconv.layers.resize(static_cast<size_t>(c.num_layers));
+    for (int32_t l = 0; l < c.num_layers; ++l) c.shortconv.layers[static_cast<size_t>(l)] = kv_per_layer[static_cast<size_t>(l)] == 0;
   }
 
   // Granite multipliers (absent elsewhere: identity).
@@ -477,6 +512,10 @@ constexpr NameRole kLayer[] = {
     {"ssm_beta.weight", TensorRole::kSsmBeta},
     {"ssm_alpha.weight", TensorRole::kSsmAlpha},
     {"ssm_beta_alpha.weight", TensorRole::kSsmBetaAlphaCat},
+    // LFM2/LFM3 short convolutions use the recurrent-layer roles.
+    {"shortconv.in_proj.weight", TensorRole::kSsmIn},
+    {"shortconv.conv.weight", TensorRole::kSsmConv1d},
+    {"shortconv.out_proj.weight", TensorRole::kSsmOut},
     {"hc_attn_norm.weight", TensorRole::kHcAttnNorm},
     {"hc_attn_down.weight", TensorRole::kHcAttnDown},
     {"hc_attn_up.weight", TensorRole::kHcAttnUp},

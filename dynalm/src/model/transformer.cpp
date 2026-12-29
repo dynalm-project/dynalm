@@ -48,10 +48,10 @@ Result<std::unique_ptr<Transformer>> Transformer::create(const ModelConfig& conf
   if ((config.mla.enabled() || config.moe.sigmoid_gating) && (!backend.host_accessible() || backend.supports_moe_ffn())) {
     return Unsupported("multi-head latent attention and DeepSeek-V3 routing run on DynaLM's CPU kernels only (--cpu)");
   }
-  if ((config.delta_net.enabled() || config.attn_output_gate || config.hyper.enabled()) &&
+  if ((config.has_recurrent() || config.attn_output_gate || config.attn_head_gate || config.hyper.enabled()) &&
       (!backend.host_accessible() || backend.supports_moe_ffn())) {
-    return Unsupported("Gated DeltaNet, gated attention and hyper-connections (Qwen3-Next, qwen4exp) run on DynaLM's "
-                       "CPU kernels only (--cpu)");
+    return Unsupported("recurrent layers, gated attention and hyper-connections (Qwen3-Next, qwen4exp, LFM3) run on "
+                       "DynaLM's CPU kernels only (--cpu)");
   }
   std::unique_ptr<Transformer> t(new Transformer(config, backend));
   t->context_tokens_ = context_tokens;
@@ -215,7 +215,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   }
   if (c.ple.enabled()) {
     // The n-gram table: rows are read at random, a few per token, so no read-ahead.
-    if (!c.hyper.enabled() || !c.delta_net.enabled()) {
+    if (!c.hyper.enabled() || !c.has_recurrent()) {
       return InvalidArgument("PLE needs hyper-connections and a recurrent model");
     }
     const Tensor* t = w.find(TensorRole::kPerLayerTokenEmbd);
@@ -239,7 +239,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   int32_t kv_layers = 0;
   for (int l = 0; l < c.num_layers; ++l) {
     Layer& L = layers_[static_cast<size_t>(l)];
-    if (!c.delta_net.is_recurrent(l)) L.kv_index = kv_layers++;
+    if (!c.is_recurrent_layer(l)) L.kv_index = kv_layers++;
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNorm, l, L.attn_norm));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kAttnNormBias, l, L.attn_norm_b));
     ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnQ, l, L.wq));
@@ -269,6 +269,21 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnUpBias, l, L.b_up));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnDownBias, l, L.b_down));
     ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm, l, L.post_ffn_norm));
+    if (c.shortconv.on(l)) {
+      L.rec_index = num_recurrent_++;
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmIn, l, L.ssm_in));
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kSsmOut, l, L.ssm_out));
+      const Tensor* cw = w.find(TensorRole::kSsmConv1d, l);
+      const int64_t n = c.hidden_size * c.shortconv.l_cache;
+      L.conv_w.resize(static_cast<size_t>(n));
+      if (cw == nullptr || cw->numel() != n || !dequantize_row(cw->dtype(), cw->data(), L.conv_w.data(), n) ||
+          !present(L.ssm_in) || !present(L.ssm_out)) {
+        return InvalidArgument("short convolution layer " + std::to_string(l) + " is missing or has misshaped weights");
+      }
+    } else if (c.attn_head_gate) {
+      ENGINE_RETURN_IF_ERROR(weight(TensorRole::kAttnGate, l, L.attn_gate));
+      if (!present(L.attn_gate)) return InvalidArgument("attention layer " + std::to_string(l) + " has no attn_gate");
+    }
     if (c.delta_net.is_recurrent(l)) {
       // Recurrent layers: attn_qkv is the DeltaNet [Q | K | V] projection.
       const DeltaNetConfig& d = c.delta_net;
@@ -304,7 +319,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
       }
     }
     if (c.qsa.on(l)) {
-      if (c.delta_net.is_recurrent(l)) return InvalidArgument("sparse attention on recurrent layer " + std::to_string(l));
+      if (c.is_recurrent_layer(l)) return InvalidArgument("sparse attention on recurrent layer " + std::to_string(l));
       L.qsa_index = num_qsa_++;
       ENGINE_RETURN_IF_ERROR(weight(TensorRole::kIdxQProj, l, L.idx_q));
       ENGINE_RETURN_IF_ERROR(weight(TensorRole::kIdxKProj, l, L.idx_k));
@@ -439,6 +454,8 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     if (q_sep_.data() == nullptr) return InvalidArgument("gated attention needs separate Q/K weights and Q/K norms");
     ENGINE_RETURN_IF_ERROR(scratch(2 * q_dim, qg_));
   }
+  if (c.attn_head_gate) ENGINE_RETURN_IF_ERROR(scratch(c.num_heads, hg_));
+  if (c.shortconv.enabled()) ENGINE_RETURN_IF_ERROR(scratch(3 * c.hidden_size, sc_proj_));
   if (num_qsa_ > 0) {
     ENGINE_RETURN_IF_ERROR(scratch(static_cast<int64_t>(c.qsa.heads) * c.qsa.head_dim, idx_q_));
     ENGINE_RETURN_IF_ERROR(scratch(c.qsa.head_dim, idx_k_));
@@ -951,10 +968,12 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
   batch_snap_.clear();
   batch_snap_t_.clear();
   batch_snap_pos_.clear();
-  const int64_t K = d.conv_kernel;
-  const auto conv_n = static_cast<size_t>(num_recurrent_ * (K - 1) * d.conv_channels());
-  const auto ssm_n = static_cast<size_t>(num_recurrent_) * static_cast<size_t>(d.v_heads) *
-                     static_cast<size_t>(d.head_dim) * static_cast<size_t>(d.head_dim);
+  const bool sc = config_.shortconv.enabled();
+  const int64_t K = sc ? config_.shortconv.l_cache : d.conv_kernel;
+  const auto conv_n = static_cast<size_t>(num_recurrent_ * (K - 1) * (sc ? config_.hidden_size : d.conv_channels()));
+  const auto ssm_n = sc ? size_t{0}
+                        : static_cast<size_t>(num_recurrent_) * static_cast<size_t>(d.v_heads) *
+                              static_cast<size_t>(d.head_dim) * static_cast<size_t>(d.head_dim);
   ++rec_clock_;
   for (const SeqBatch& sb : seqs) {
     const uint64_t key = sb.seq_id != 0 ? sb.seq_id
@@ -975,7 +994,7 @@ Status Transformer::bind_recurrent_states(std::span<const SeqBatch> seqs) {
                            0.0f);
       }
     } else if (it == rec_states_.end() || it->second.next_pos != sb.start_pos) {
-      return InvalidArgument("recurrent (DeltaNet) state of a sequence is not at position " +
+      return InvalidArgument("recurrent state of a sequence is not at position " +
                                 std::to_string(sb.start_pos) +
                                 ": hybrid models cannot share prompt prefixes, roll back or evict their state");
     }
@@ -1121,6 +1140,46 @@ void Transformer::release_recurrent(uint64_t seq_id) {
 // qwen4exp (llama.cpp's qwen4exp graph) differs in four places: one merged
 // [Q | K | V | z] projection, V head h reads K/Q head h % k_heads, beta|alpha
 // is all beta then all alpha, and the gate is sigmoid(z_h).
+void Transformer::short_conv(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out,
+                             int64_t m) {
+  const int64_t H = config_.hidden_size, K = config_.shortconv.l_cache;
+  const auto row = [](const TensorView& t, int64_t r) {
+    return reinterpret_cast<float*>(static_cast<std::byte*>(t.data()) + r * t.stride(0));
+  };
+  const TensorView p = rows_of(sc_proj_, m);
+  backend_.matmul(xn, L.ssm_in, nullptr, p);
+  backend_.synchronize();
+  mark(ForwardOp::kQkv);
+  // In place: row [b | c | x] becomes [b * x | c | y], y = c * conv(b * x);
+  // the kept inputs (oldest first) are the last K - 1 values of b * x.
+  const int64_t ri = L.rec_index;
+  int64_t r0 = 0;
+  for (size_t si = 0; si < seqs.size(); ++si) {
+    RecurrentState& st = *batch_rec_[si];
+    float* cs = st.conv.data() + ri * (K - 1) * H;
+    const auto n = static_cast<int64_t>(seqs[si].tokens.size());
+    RecurrentState* snap = batch_snap_[si];
+    const int64_t snap_t = batch_snap_t_[si];
+    for (int64_t t = 0; t < n; ++t) {
+      float* pr = row(p, r0 + t);
+      float *b = pr, *cg = pr + H, *x = pr + 2 * H;
+      for (int64_t ch = 0; ch < H; ++ch) b[ch] *= x[ch];
+      for (int64_t ch = 0; ch < H; ++ch) {
+        const float* wc = L.conv_w.data() + ch * K;
+        float acc = 0.0f;
+        for (int64_t k = 0; k + 1 < K; ++k) acc += cs[k * H + ch] * wc[k];
+        acc += b[ch] * wc[K - 1];
+        x[ch] = cg[ch] * acc;
+      }
+      std::copy(cs + H, cs + (K - 1) * H, cs);
+      std::copy_n(b, H, cs + (K - 2) * H);
+      if (snap != nullptr && t == snap_t) std::copy_n(cs, (K - 1) * H, snap->conv.data() + ri * (K - 1) * H);
+    }
+    r0 += n;
+  }
+  backend_.matmul(cols_of(p, 2 * H, H), L.ssm_out, nullptr, out);
+}
+
 void Transformer::delta_net(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out,
                             int64_t m) {
   const DeltaNetConfig& d = config_.delta_net;
@@ -1645,7 +1704,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       }
     }
   }
-  if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
+  if (c.has_recurrent()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
   if (c.ple.enabled()) ple_hash(seqs);
   if (!do_embed && logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
     return InvalidArgument("forward: logits buffer must hold " + std::to_string(logit_rows_.size()) + " rows");
@@ -1777,7 +1836,12 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       mark(ForwardOp::kNorm);
     }
     if (L.rec_index >= 0) {
-      delta_net(L, attn_in, seqs, o, m);
+      if (c.shortconv.enabled()) {
+        short_conv(L, attn_in, seqs, o, m);
+      } else {
+        delta_net(L, attn_in, seqs, o, m);
+      }
+      if (present(L.post_attn_norm)) backend_.rms_norm(o, L.post_attn_norm, c.norm_eps, o);
       residual_add(o);
       mark(ForwardOp::kAttnOut);
     } else if (c.mla.enabled()) {
@@ -1825,8 +1889,9 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       const RopeConfig& rope = c.layer_rope(l);
       if (rope.style != RopeStyle::kNone) {
         const std::span<const int32_t> rope_pos = rope.mrope() ? std::span<const int32_t>(batch_rope_pos_) : positions;
-        backend_.rope(q, c.num_heads, c.head_dim, rope_pos, rope, freq_factors);
-        backend_.rope(k, c.num_kv_heads, c.head_dim, rope_pos, rope, freq_factors);
+        const float* layer_ff = c.rope_freqs_global_only && c.layer_uses_sliding_window(l) ? nullptr : freq_factors;
+        backend_.rope(q, c.num_heads, c.head_dim, rope_pos, rope, layer_ff);
+        backend_.rope(k, c.num_kv_heads, c.head_dim, rope_pos, rope, layer_ff);
       }
       mark(ForwardOp::kRope);
 
@@ -1871,6 +1936,20 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
         }
       }
 
+      if (c.attn_head_gate) {
+        // attn *= sigmoid(attn_gate x), one gate per head.
+        const TensorView hg = rows_of(hg_, m);
+        backend_.matmul(attn_in, L.attn_gate, nullptr, hg);
+        backend_.synchronize();
+        for (int64_t r = 0; r < m; ++r) {
+          const auto* g = reinterpret_cast<const float*>(static_cast<const std::byte*>(hg.data()) + r * hg.stride(0));
+          auto* a = reinterpret_cast<float*>(static_cast<std::byte*>(attn.data()) + r * attn.stride(0));
+          for (int32_t h = 0; h < c.num_heads; ++h) {
+            const float s = 1.0f / (1.0f + std::exp(-g[h]));
+            for (int32_t i = 0; i < c.head_dim; ++i) a[h * c.head_dim + i] *= s;
+          }
+        }
+      }
       backend_.matmul(attn, L.wo, present(L.bo) ? &L.bo : nullptr, o);
       if (present(L.post_attn_norm)) backend_.rms_norm(o, L.post_attn_norm, c.norm_eps, o);
       if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);

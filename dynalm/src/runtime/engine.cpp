@@ -369,8 +369,8 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   // DeepSeek-V2/V3 attention and V3 routing read their inputs on the host
   // between ops, which the recorder has no form for: they run op by op.
   if (!segment_device && opts.execution == ExecutionMode::kCompiled &&
-      (c.mla.enabled() || c.moe.sigmoid_gating || c.delta_net.enabled() || c.attn_output_gate)) {
-    LOG_INFO("Execution: reference (MLA, DeepSeek-V3 routing and DeltaNet layers run op by op)");
+      (c.mla.enabled() || c.moe.sigmoid_gating || c.has_recurrent() || c.attn_output_gate || c.attn_head_gate)) {
+    LOG_INFO("Execution: reference (MLA, DeepSeek-V3 routing and recurrent layers run op by op)");
     opts.execution = ExecutionMode::kReference;
   }
   // Device defaults (explicit settings always win). Solo-prefill steps carry
@@ -502,12 +502,12 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   // state: recurrent layers x v_heads x head_dim^2 floats), and a cached
   // prefix is reused only up to a checkpoint of that state (the end of a
   // prompt, the last block boundary of a finished reply).
-  if (c.delta_net.enabled()) {
+  if (c.has_recurrent()) {
     if (!opts.draft_model_path.empty() || !opts.eagle_path.empty()) {
-      return Unsupported("speculative decoding with a recurrent (DeltaNet) model is not supported yet");
+      return Unsupported("speculative decoding with a recurrent (DeltaNet, short convolution) model is not supported yet");
     }
     if (!opts.scheduler.prompt_cache_dir.empty()) {
-      return Unsupported("the prompt cache with a recurrent (DeltaNet) model is not supported yet");
+      return Unsupported("the prompt cache with a recurrent (DeltaNet, short convolution) model is not supported yet");
     }
     if (opts.scheduler.spec_k > 0) LOG_INFO("Speculative decoding: off (recurrent layers cannot roll back)");
     opts.scheduler.spec_k = 0;
@@ -515,15 +515,19 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     e->transformer_->set_recurrent_slots(opts.scheduler.max_running);
     if (opts.scheduler.enable_prefix_cache) e->transformer_->set_recurrent_checkpoints(kRecurrentCheckpoints);
     const DeltaNetConfig& d = c.delta_net;
-    const int64_t state_bytes = static_cast<int64_t>(std::count(d.recurrent.begin(), d.recurrent.end(), true)) *
-                                d.v_heads * d.head_dim * d.head_dim * 4;
+    const int64_t state_bytes =
+        c.shortconv.enabled()
+            ? static_cast<int64_t>(std::count(c.shortconv.layers.begin(), c.shortconv.layers.end(), true)) *
+                  (c.shortconv.l_cache - 1) * c.hidden_size * 4
+            : static_cast<int64_t>(std::count(d.recurrent.begin(), d.recurrent.end(), true)) * d.v_heads * d.head_dim *
+                  d.head_dim * 4;
     if (e->transformer_->recurrent_checkpoints()) {
-      LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; prefix reuse through up to {} state "
+      LOG_INFO("Recurrent layers: up to {} sequences, {} KiB of state each; prefix reuse through up to {} state "
                "checkpoints",
-               opts.scheduler.max_running, state_bytes >> 20, kRecurrentCheckpoints);
+               opts.scheduler.max_running, state_bytes >> 10, kRecurrentCheckpoints);
     } else {
-      LOG_INFO("Recurrent layers: up to {} sequences, {} MiB of state each; no prefix cache", opts.scheduler.max_running,
-               state_bytes >> 20);
+      LOG_INFO("Recurrent layers: up to {} sequences, {} KiB of state each; no prefix cache", opts.scheduler.max_running,
+               state_bytes >> 10);
     }
   }
   if (!opts.draft_model_path.empty()) {

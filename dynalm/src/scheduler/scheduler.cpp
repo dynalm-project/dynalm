@@ -150,7 +150,7 @@ Scheduler::Scheduler(Transformer& model, KvBlockPool& kv, const Tokenizer& token
   mixed_prefill_budget_ = config_.prefill_token_budget;
   batch_.reserve(static_cast<size_t>(config_.max_running));
   batch_owner_.reserve(static_cast<size_t>(config_.max_running));
-  recurrent_ = model_.config().delta_net.enabled();
+  recurrent_ = model_.config().has_recurrent();
   if (recurrent_ && !model_.recurrent_checkpoints()) config_.enable_prefix_cache = false;
   if (config_.enable_prefix_cache) {
     prefix_cache_ = config_.prefix_cache_kind == PrefixCacheKind::kRadix

@@ -12,9 +12,9 @@ int64_t ModelConfig::kv_bytes_per_token(DType kv) const {
 }
 
 int32_t ModelConfig::kv_layers() const {
-  if (!delta_net.enabled()) return num_layers;
+  if (!has_recurrent()) return num_layers;
   int32_t n = 0;
-  for (int l = 0; l < num_layers; ++l) n += delta_net.is_recurrent(l) ? 0 : 1;
+  for (int l = 0; l < num_layers; ++l) n += is_recurrent_layer(l) ? 0 : 1;
   return n;
 }
 
@@ -36,6 +36,7 @@ Status ModelConfig::check_limits() const {
       {"context_length", context_length, int64_t{1} << 24}, {"num_experts", moe.num_experts, 4096},
       {"ssm.state_size", delta_net.head_dim, 1024}, {"ssm.group_count", delta_net.k_heads, 1024},
       {"ssm.time_step_rank", delta_net.v_heads, 1024}, {"ssm.conv_kernel", delta_net.conv_kernel, 16},
+      {"shortconv.l_cache", shortconv.l_cache, 64},
       {"hyper_connection.count", hyper.streams, 64}, {"hyper_connection.low_rank", hyper.low_rank, int64_t{1} << 16},
   };
   for (const Limit& l : limits) {
@@ -48,6 +49,10 @@ Status ModelConfig::check_limits() const {
       (delta_net.head_dim <= 0 || delta_net.k_heads <= 0 || delta_net.v_heads % std::max(1, delta_net.k_heads) != 0 ||
        delta_net.recurrent.size() != static_cast<size_t>(num_layers))) {
     return bad("invalid DeltaNet dimensions");
+  }
+  if (shortconv.enabled() &&
+      (shortconv.l_cache < 2 || delta_net.enabled() || shortconv.layers.size() != static_cast<size_t>(num_layers))) {
+    return bad("invalid short convolution layers");
   }
   if (hyper.enabled() && (hyper.streams < 2 || hyper.low_rank <= 0)) return bad("invalid hyper-connection dimensions");
   return Status::Ok();
