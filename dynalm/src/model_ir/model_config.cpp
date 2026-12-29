@@ -136,6 +136,7 @@ std::string_view pooling_type_name(PoolingType p) {
     case PoolingType::kMean: return "mean";
     case PoolingType::kCls: return "cls";
     case PoolingType::kLast: return "last";
+    case PoolingType::kRank: return "rank";
   }
   return "?";
 }

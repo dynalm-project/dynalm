@@ -168,6 +168,7 @@ Result<std::unique_ptr<LoadedModel>> load_gguf(const std::string& path, const st
   ENGINE_RETURN_IF_ERROR(attach_engram(*m, path, engram_path, parts));
   ENGINE_ASSIGN_OR_RETURN(TokenizerData tok_data, gguf::read_tokenizer_data(*file));
   ENGINE_RETURN_IF_ERROR(finish(*m, std::move(tok_data), gguf::read_chat_template(*file)));
+  m->rerank_template = gguf::read_rerank_template(*file);
   return m;
 }
 

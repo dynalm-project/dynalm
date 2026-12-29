@@ -1484,6 +1484,89 @@ void test_qwen3vl_image_rows(const std::filesystem::path& dir) {
   for (float v : one) CHECK(std::isfinite(v));
 }
 
+// qwen4exp with image rows (interleaved M-RoPE, hyper-connections, PLE): 1 x 1
+// rows equal to the token embeddings give bit-identical logits to the text
+// (same token ids, so the PLE hashes agree); a 3 x 2 image prefilled in chunks
+// == one pass (to rounding); and the image positions matter (a 6 x 1 grid of
+// the same rows gives other logits).
+void test_qwen4exp_image_rows(const std::filesystem::path& dir) {
+  test::TinyQwen4ExpSpec spec;
+  spec.ple = true;
+  const std::string path = (dir / "tiny-q4x-img.gguf").string();
+  CHECK(test::write_file(path, test::tiny_qwen4exp_gguf(spec)));
+  auto mdl = load_model(path);
+  CHECK(mdl.ok());
+  const ModelConfig& mc = (*mdl)->config;
+  CHECK(mc.rope.mrope() && mc.rope.mrope_interleaved && mc.input_embedding_width() == mc.hidden_size);
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto t = Transformer::create(mc, (*mdl)->weights, **dev, 64, 512);
+  CHECK(t.ok());
+  KernelPlan base = KernelPlan::defaults();
+  base.int8_decode_max_rows = 0;
+  (*t)->set_kernel_base(base);
+  auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 64), **dev);
+  CHECK(kv.ok());
+  const int64_t H = mc.hidden_size, V = mc.vocab_size;
+  std::vector<TokenId> prompt;
+  for (int i = 0; i < 24; ++i) prompt.push_back(static_cast<TokenId>(3 + (i * 7) % 40));
+  uint64_t seq = 100;
+  auto forward = [&](const MediaInput* media, size_t chunk) {
+    KvBlockTable table(**kv);
+    CHECK(table.reserve(static_cast<int64_t>(prompt.size())).ok());
+    std::vector<float> logits(static_cast<size_t>(V));
+    ++seq;
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      SeqBatch sb{std::span(prompt).subspan(b, n), static_cast<int32_t>(b), table.block_table(), true, 1};
+      sb.media = media;
+      sb.seq_id = seq;
+      CHECK((*t)->forward_batch({&sb, 1}, **kv, logits).ok());
+    }
+    (*t)->release_recurrent(seq);
+    return logits;
+  };
+  const TensorView& te = (*t)->token_embedding();
+  auto embed_row = [&](TokenId id, float* out) {
+    CHECK(dequantize_row(te.dtype(), static_cast<const std::byte*>(te.data()) + id * dtype_row_bytes(te.dtype(), H),
+                         out, H));
+  };
+  const std::vector<float> text = forward(nullptr, prompt.size());
+  MediaInput same;
+  same.width = H;
+  for (int32_t p : {3, 11}) {
+    MediaSegment s;
+    s.start = p;
+    s.grid_w = s.grid_h = 1;
+    s.embd.resize(static_cast<size_t>(H));
+    embed_row(prompt[static_cast<size_t>(p)], s.embd.data());
+    same.segments.push_back(std::move(s));
+  }
+  CHECK(forward(&same, prompt.size()) == text);
+  MediaInput img;
+  img.width = H;
+  MediaSegment s;
+  s.start = 5;
+  s.grid_w = 3;
+  s.grid_h = 2;
+  s.embd.resize(static_cast<size_t>(6 * H));
+  for (size_t i = 0; i < s.embd.size(); ++i) s.embd[i] = 0.4f * std::cos(0.07f * static_cast<float>(i));
+  img.segments.push_back(s);
+  const std::vector<float> one = forward(&img, prompt.size());
+  const auto [lo, hi] = std::minmax_element(one.begin(), one.end());
+  for (size_t chunk : {size_t{4}, size_t{7}}) {
+    const std::vector<float> c = forward(&img, chunk);
+    float worst = 0;
+    for (size_t i = 0; i < c.size(); ++i) worst = std::max(worst, std::abs(c[i] - one[i]));
+    CHECK(worst <= 1e-4f * (*hi - *lo));
+  }
+  MediaInput flat = img;
+  flat.segments[0].grid_w = 6;
+  flat.segments[0].grid_h = 1;
+  CHECK(forward(&flat, prompt.size()) != one);
+}
+
 // Image input end to end: a tiny qwen3vl model with a tiny qwen3vl_merger
 // mmproj. The vision rows match tools/ref_qwen3vl.py (an fp64 NumPy port of
 // llama.cpp's qwen3vl mtmd graph) on fixed pixels; a chat request with a BMP
@@ -2314,6 +2397,63 @@ void test_deepseek_pretokenizers() {
       CHECK(ids == std::vector<TokenId>({256, 'c'}));
     }
   }
+}
+
+// BERT WordPiece normalizer, as llama.cpp's llm_tokenizer_wpm_session::preprocess: strip
+// accents (a code point's first NFD code point, then marks dropped), skip control
+// characters, and split on punctuation and ASCII symbols only ('€' stays in the word).
+void test_wpm_normalizer() {
+  const std::string P = "\xE2\x96\x81";
+  auto make = [&](bool lowercase) {
+    TokenizerData d;
+    d.model = TokenizerData::Model::kWpm;
+    d.tokens = {"[PAD]", "[UNK]", "[CLS]", "[SEP]", P + "uber", P + "cafe", P + "a\xE2\x82\xAC" "b", P + "!",
+                P + "\xE3\x81\xA6", "\xE3\x81\x99"};
+    d.types = {TokenType::kControl, TokenType::kControl, TokenType::kControl, TokenType::kControl,
+               TokenType::kNormal, TokenType::kNormal, TokenType::kNormal, TokenType::kNormal,
+               TokenType::kNormal, TokenType::kNormal};
+    d.unk = 1;
+    d.lowercase = lowercase;
+    d.strip_accents = lowercase;
+    auto tk = Tokenizer::create(std::move(d));
+    CHECK(tk.ok());
+    return std::move(*tk);
+  };
+  auto tk = make(true);
+  using V = std::vector<TokenId>;
+  CHECK(tk->encode("\xC3\x9C" "ber", false, false) == V({4}));             // Über
+  CHECK(tk->encode("CAF\xC3\x89!", false, false) == V({5, 7}));            // CAFÉ!
+  CHECK(tk->encode("ca\x07" "fe", false, false) == V({5}));                // BEL is dropped
+  CHECK(tk->encode("a\xE2\x82\xAC" "b", false, false) == V({6}));          // a€b is one word
+  CHECK(tk->encode("\xE3\x81\xA7\xE3\x81\x99", false, false) == V({8, 9}));  // です: で -> て
+  auto cased = make(false);
+  CHECK(cased->encode("\xC3\xBC" "ber", false, false) == V({1}));          // über, accents kept: [UNK]
+}
+
+// SentencePiece unigram (llama.cpp UGM): the best-scoring segmentation, a space prefix,
+// merged extra whitespace, one [UNK] per unknown run, user-defined tokens whole.
+void test_ugm_tokenizer() {
+  const std::string P = "\xE2\x96\x81";
+  TokenizerData d;
+  d.model = TokenizerData::Model::kUgm;
+  d.tokens = {"<pad>", "</s>", "<unk>", P, P + "ab", "a", "b", P + "a", "c", "<sep2>"};
+  d.scores = {0, 0, 0, -2, -1, -3, -3, -1.5f, -2, 0};
+  d.types = {TokenType::kControl, TokenType::kControl, TokenType::kUnknown, TokenType::kNormal,
+             TokenType::kNormal, TokenType::kNormal, TokenType::kNormal, TokenType::kNormal,
+             TokenType::kNormal, TokenType::kUserDefined};
+  d.unk = 2;
+  d.eos = 1;
+  d.add_eos = true;
+  d.add_space_prefix = true;
+  d.remove_extra_whitespaces = true;
+  auto tk = Tokenizer::create(std::move(d));
+  CHECK(tk.ok());
+  using V = std::vector<TokenId>;
+  CHECK((*tk)->encode("ab", false, false) == V({4}));           // ▁ab (-1) beats ▁a b (-4.5)
+  CHECK((*tk)->encode("  ab   c ", false, false) == V({4, 3, 8}));
+  CHECK((*tk)->encode("abxx", false, false) == V({4, 2}));      // one [UNK] for "xx"
+  CHECK((*tk)->encode("ab<sep2>c", true, false) == V({4, 9, 3, 8, 1}));
+  CHECK((*tk)->decode(V({4, 3, 8})) == " ab c");
 }
 
 // BOS when the GGUF has no add_bos_token key: as llama.cpp, the Llama 3
@@ -3366,6 +3506,8 @@ int main() {
               "Qwen4 think control tokens and reply prefix\n");
   test_gpt4o_pretokenizer();
   test_deepseek_pretokenizers();
+  test_wpm_normalizer();
+  test_ugm_tokenizer();
   test_bos_default(dir);
   test_doctor(dir);
   test_tokenizer_support(dir);
@@ -3424,8 +3566,9 @@ int main() {
     test_image_preprocessing();
     test_qwen3vl_image_rows(dir);
     test_vision_engine(dir);
+    test_qwen4exp_image_rows(dir);
     std::printf("  image input (Qwen3-VL): M-RoPE kernel == formula, image positions, sizing and resize, image rows "
-                "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs\n");
+                "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_gemma4(dir);
     std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
                 "chunked == one pass, isolation\n");

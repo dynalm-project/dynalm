@@ -21,7 +21,10 @@ constexpr int64_t kMB = 1000 * 1000;
 // (family:size) are the files measured in the December 2026 CPU sweep
 // (docs/perf/cpu-model-sweep-2026-12.md) or, from 10B up, the 6–16 GB sweep
 // (docs/perf/cpu-model-sweep-2026-12-6-16gb.md), except gemma3:270m and
-// gemma3:1b; a -q8_0 suffix is the 8-bit file the name gave before. Sorted by name.
+// gemma3:1b; a -q8_0 suffix is the 8-bit file the name gave before. The embedding
+// and reranker names (all-minilm, bge-m3, qwen3-embedding, qwen3-reranker) are not
+// speed-benchmarked: their vectors and scores were checked against llama.cpp
+// (docs/perf/embed-rerank-2026-12.md). Sorted by name.
 constexpr RegistryEntry kEntries[] = {
     {"aceinstruct:1.5b", "qwen2", "Q4_K_M",
      "https://huggingface.co/lmstudio-community/AceInstruct-1.5B-GGUF/resolve/main/"
@@ -35,10 +38,17 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/lmstudio-community/AceReason-Nemotron-1.1-7B-GGUF/resolve/main/"
      "AceReason-Nemotron-1.1-7B-Q4_K_M.gguf",
      4683 * kMB, "AceReason Nemotron 1.1 7B"},
+    {"all-minilm:22m", "bert", "Q8_0",
+     "https://huggingface.co/second-state/All-MiniLM-L6-v2-Embedding-GGUF/resolve/main/"
+     "all-MiniLM-L6-v2-Q8_0.gguf",
+     25 * kMB, "all-MiniLM-L6-v2 (embeddings, 384 dims)"},
     {"bespoke-stratos:7b", "qwen2", "Q4_K_M",
      "https://huggingface.co/mradermacher/Bespoke-Stratos-7B-i1-GGUF/resolve/main/"
      "Bespoke-Stratos-7B.i1-Q4_K_M.gguf",
      4683 * kMB, "Bespoke Stratos 7B"},
+    {"bge-m3:567m", "bert", "Q8_0",
+     "https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF/resolve/main/bge-m3-q8_0.gguf",
+     635 * kMB, "BGE-M3 (multilingual embeddings, 1024 dims)"},
     {"codegemma:2b-code", "gemma", "Q4_K_M",
      "https://huggingface.co/bartowski/codegemma-2b-GGUF/resolve/main/codegemma-2b-Q4_K_M.gguf",
      1630 * kMB, "CodeGemma 2B"},
@@ -439,6 +449,18 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/bartowski/Qwen2-7B-Instruct-GGUF/resolve/main/"
      "Qwen2-7B-Instruct-Q4_K_M.gguf",
      4683 * kMB, "Qwen2 7B Instruct"},
+    {"qwen3-embedding:0.6b", "qwen3", "Q8_0",
+     "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/"
+     "Qwen3-Embedding-0.6B-Q8_0.gguf",
+     639 * kMB, "Qwen3 Embedding 0.6B (embeddings, 1024 dims)"},
+    {"qwen3-reranker:0.6b", "qwen3", "Q8_0",
+     "https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/"
+     "qwen3-reranker-0.6b-q8_0.gguf",
+     639 * kMB, "Qwen3 Reranker 0.6B (reranker, /v1/rerank)"},
+    {"qwen3-reranker:4b", "qwen3", "Q8_0",
+     "https://huggingface.co/Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp/resolve/main/"
+     "Qwen3-Reranker-4B.Q8_0.gguf",
+     4280 * kMB, "Qwen3 Reranker 4B (reranker, /v1/rerank)"},
     {"qwen3:0.6b", "qwen3", "Q4_K_M",
      "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
      397 * kMB, "Qwen3 0.6B"},
@@ -570,6 +592,11 @@ constexpr std::pair<std::string_view, std::string_view> kAliases[] = {
     {"granite3.1-moe", "granite3.1-moe:1b"},
     {"phi3.5", "phi3.5:3.8b"},
     {"phi", "phi3.5:3.8b"},
+    // Embedding models and rerankers, by their Ollama names where Ollama has them.
+    {"all-minilm", "all-minilm:22m"},
+    {"bge-m3", "bge-m3:567m"},
+    {"qwen3-embedding", "qwen3-embedding:0.6b"},
+    {"qwen3-reranker", "qwen3-reranker:0.6b"},
 };
 
 std::string lower(std::string_view s) {

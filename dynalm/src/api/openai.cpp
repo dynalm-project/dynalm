@@ -1,6 +1,7 @@
 #include "api/openai.h"
 #include "sampling/json_constraint.h"
 
+#include <algorithm>
 #include <cmath>
 #include "common/core.h"
 
@@ -427,6 +428,83 @@ std::string embedding_json(const std::string& model, const std::vector<std::vect
   o["data"] = std::move(data);
   o["model"] = model;
   o["usage"] = std::move(usage);
+  return json::dump(o);
+}
+
+Result<RerankRequest> parse_rerank_request(const json::Value& body) {
+  if (!body.is_object()) return bad("request body must be a JSON object");
+  RerankRequest r;
+  if (const json::Value* m = body.find("model"); m && !m->is_null()) {
+    if (!m->is_string()) return bad("'model' must be a string");
+    r.model = m->as_string();
+  }
+  // A query or document is a string, or {"text": string} (llama.cpp also takes images there).
+  auto text_of = [](const json::Value& v, std::string& out) -> bool {
+    if (v.is_string()) {
+      out = v.as_string();
+      return true;
+    }
+    if (v.is_object()) {
+      const json::Value* t = v.find("text");
+      if (t && t->is_string() && v.as_object().size() == 1) {
+        out = t->as_string();
+        return true;
+      }
+    }
+    return false;
+  };
+  const json::Value* q = body.find("query");
+  if (!q) return bad("missing required field 'query'");
+  if (!text_of(*q, r.query)) return bad("'query' must be a string or {\"text\": string}");
+  r.tei = body.find("texts") != nullptr;
+  const json::Value* docs = body.find("documents");
+  if (!docs) docs = body.find("texts");
+  if (!docs || !docs->is_array() || docs->as_array().empty()) {
+    return bad("'documents' must be a non-empty array of strings");
+  }
+  for (const json::Value& d : docs->as_array()) {
+    std::string s;
+    if (!text_of(d, s)) return bad("'documents' entries must be strings or {\"text\": string}");
+    r.documents.push_back(std::move(s));
+  }
+  if (const json::Value* n = body.find("top_n"); n && !n->is_null()) {
+    if (!n->is_number() || n->as_number() != std::floor(n->as_number()) || n->as_number() < 0 ||
+        n->as_number() > 1e7) {
+      return bad("'top_n' must be an integer >= 0");
+    }
+    r.top_n = static_cast<int32_t>(n->as_number());
+  }
+  if (const json::Value* rt = body.find("return_text"); rt && !rt->is_null()) {
+    if (!rt->is_bool()) return bad("'return_text' must be a boolean");
+    r.return_text = r.tei && rt->as_bool();
+  }
+  return r;
+}
+
+std::string rerank_json(const RerankRequest& req, const std::string& model, const std::vector<float>& scores,
+                        int32_t prompt_tokens) {
+  std::vector<size_t> order(scores.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+  if (req.top_n >= 0 && static_cast<size_t>(req.top_n) < order.size()) order.resize(static_cast<size_t>(req.top_n));
+  json::Array results;
+  results.reserve(order.size());
+  for (size_t i : order) {
+    json::Object item;
+    item["index"] = static_cast<int64_t>(i);
+    item[req.tei ? "score" : "relevance_score"] = static_cast<double>(scores[i]);
+    if (req.return_text) item["text"] = req.documents[i];
+    results.emplace_back(std::move(item));
+  }
+  if (req.tei) return json::dump(json::Value(std::move(results)));
+  json::Object usage;
+  usage["prompt_tokens"] = static_cast<int64_t>(prompt_tokens);
+  usage["total_tokens"] = static_cast<int64_t>(prompt_tokens);
+  json::Object o;
+  o["model"] = model;
+  o["object"] = "list";
+  o["usage"] = std::move(usage);
+  o["results"] = std::move(results);
   return json::dump(o);
 }
 

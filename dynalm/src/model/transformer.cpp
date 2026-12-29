@@ -161,6 +161,7 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
   if (!present(lm_head_)) lm_head_ = tok_embd_;  // tied embeddings
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense2Out, -1, dense2_out_));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kDense3Out, -1, dense3_out_));
+  if (c.is_rerank()) ENGINE_RETURN_IF_ERROR(load_cls_head(w));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kTokenTypes, -1, token_types_));
   ENGINE_RETURN_IF_ERROR(weight(TensorRole::kPositionEmbedding, -1, pos_embd_));
   ENGINE_RETURN_IF_ERROR(vec(TensorRole::kTokenEmbdNorm, -1, token_embd_norm_));
@@ -1556,8 +1557,47 @@ Status Transformer::forward_batch(std::span<const SeqBatch> seqs, KvBlockPool& c
   return forward_impl(seqs, cache, logits, {}, plan);
 }
 
+Status Transformer::load_cls_head(const TensorRegistry& w) {
+  const ModelConfig& c = config_;
+  auto host = [](const Tensor& t, std::vector<float>& out) -> Status {
+    out.resize(static_cast<size_t>(t.numel()));
+    if (!dequantize_row(t.dtype(), t.data(), out.data(), t.numel())) {
+      return Unsupported("classifier head dtype " + std::string(dtype_name(t.dtype())));
+    }
+    return Status::Ok();
+  };
+  int64_t in = c.hidden_size;
+  if (const Tensor* d = w.find(TensorRole::kClsDense)) {
+    if (d->shape().rank() != 2 || d->shape()[1] != in) {
+      return InvalidArgument("weight cls_dense has shape " + d->shape().to_string() + ", expected [n, " +
+                             std::to_string(in) + "]");
+    }
+    ENGINE_RETURN_IF_ERROR(host(*d, cls_w_));
+    in = d->shape()[0];
+    if (const Tensor* b = w.find(TensorRole::kClsDenseBias)) {
+      if (b->numel() != in) return InvalidArgument("weight cls_dense_bias has shape " + b->shape().to_string());
+      ENGINE_RETURN_IF_ERROR(host(*b, cls_b_));
+    }
+  }
+  cls_hidden_ = in;
+  const Tensor* o = w.find(TensorRole::kClsOut);
+  if (o == nullptr) return NotFound("reranker without a classifier head (cls.output.weight)");
+  // [labels, in], or [in] for a single label (ms-marco-MiniLM).
+  if (o->numel() != static_cast<int64_t>(c.cls_out_count) * in || o->shape()[o->shape().rank() - 1] != in) {
+    return InvalidArgument("weight cls_out has shape " + o->shape().to_string() + ", expected [" +
+                           std::to_string(c.cls_out_count) + ", " + std::to_string(in) + "]");
+  }
+  ENGINE_RETURN_IF_ERROR(host(*o, cls_out_w_));
+  if (const Tensor* b = w.find(TensorRole::kClsOutBias)) {
+    if (b->numel() != c.cls_out_count) return InvalidArgument("weight cls_out_bias has shape " + b->shape().to_string());
+    ENGINE_RETURN_IF_ERROR(host(*b, cls_out_b_));
+  }
+  return Status::Ok();
+}
+
 Status Transformer::forward_embed(std::span<const TokenId> tokens, KvBlockPool& cache,
-                                  std::span<const int32_t> block_table, std::span<float> out) {
+                                  std::span<const int32_t> block_table, std::span<float> out,
+                                  std::span<const int32_t> token_types) {
   if (!config_.is_embedding()) {
     return Unsupported("model is not an embedding model (no pooling_type configured)");
   }
@@ -1566,8 +1606,17 @@ Status Transformer::forward_embed(std::span<const TokenId> tokens, KvBlockPool& 
   if (out.size() != dim) {
     return InvalidArgument("embed: output buffer must have length " + std::to_string(dim));
   }
+  if (!token_types.empty()) {
+    if (token_types.size() != tokens.size()) return InvalidArgument("embed: one token type per token");
+    for (int32_t t : token_types) {
+      if (t < 0 || t >= token_type_count()) return InvalidArgument("embed: token type out of range");
+    }
+  }
   const SeqBatch one{tokens, 0, block_table, /*want_logits=*/false};
-  return forward_impl({&one, 1}, cache, {}, out, nullptr);
+  embed_token_types_ = token_types;
+  Status st = forward_impl({&one, 1}, cache, {}, out, nullptr);
+  embed_token_types_ = {};
+  return st;
 }
 
 Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
@@ -1687,7 +1736,11 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   backend_.embedding(tok_embd_, tokens, x);
   if (c.embedding_scale != 1.0f) backend_.scale(x, c.embedding_scale);
   if (present(token_types_)) {
-    token_type_zeros_.assign(static_cast<size_t>(m), 0);
+    if (embed_token_types_.size() == static_cast<size_t>(m)) {
+      token_type_zeros_.assign(embed_token_types_.begin(), embed_token_types_.end());
+    } else {
+      token_type_zeros_.assign(static_cast<size_t>(m), 0);
+    }
     backend_.embedding(token_types_, token_type_zeros_, xn);
     backend_.add(x, xn, x);
   }
@@ -2005,6 +2058,38 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       backend_.download(final_v, embed_host_);
     }
 
+    // Reranker: the classifier head on one row, as llama.cpp's build_pooling (RANK): the first
+    // token, or the last for a causal model; no L2 normalization.
+    if (c.is_rerank()) {
+      const float* row = embed_host_.data() + (c.causal_attention ? m - 1 : 0) * h;
+      std::vector<float> hid(row, row + h);
+      if (!cls_w_.empty()) {
+        std::vector<float> y(static_cast<size_t>(cls_hidden_));
+        for (int64_t j = 0; j < cls_hidden_; ++j) {
+          double acc = cls_b_.empty() ? 0.0 : cls_b_[static_cast<size_t>(j)];
+          const float* wr = cls_w_.data() + j * h;
+          for (int64_t i = 0; i < h; ++i) acc += static_cast<double>(wr[i]) * hid[static_cast<size_t>(i)];
+          y[static_cast<size_t>(j)] = std::tanh(static_cast<float>(acc));
+        }
+        hid = std::move(y);
+      }
+      const int64_t in = cls_hidden_;
+      for (int32_t j = 0; j < c.cls_out_count; ++j) {
+        double acc = cls_out_b_.empty() ? 0.0 : cls_out_b_[static_cast<size_t>(j)];
+        const float* wr = cls_out_w_.data() + j * in;
+        for (int64_t i = 0; i < in; ++i) acc += static_cast<double>(wr[i]) * hid[static_cast<size_t>(i)];
+        embed_out[static_cast<size_t>(j)] = static_cast<float>(acc);
+      }
+      if (c.cls_softmax) {
+        const float mx = *std::max_element(embed_out.begin(), embed_out.end());
+        double sum = 0.0;
+        for (float& e : embed_out) sum += (e = std::exp(e - mx));
+        for (float& e : embed_out) e = static_cast<float>(e / sum);
+      }
+      batch_rec_.clear();
+      return Status::Ok();
+    }
+
     // Pool into the first `h` floats (either embed_out directly or temp buffer for dense heads).
     const bool has_dense = present(dense2_out_);
     std::vector<float> pooled_tmp;
@@ -2033,6 +2118,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
         std::copy_n(embed_host_.data() + (m - 1) * h, h, pooled);
         break;
       case PoolingType::kNone:
+      case PoolingType::kRank:
         return Internal("embed called with PoolingType::kNone");
     }
 
