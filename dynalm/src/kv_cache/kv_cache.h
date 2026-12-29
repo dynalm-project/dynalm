@@ -29,12 +29,19 @@
 
 namespace dynalm {
 
+// The K/V shape of one KV layer when layers differ (Gemma 4 head sizes,
+// EmbeddingGemma-2 KV head counts).
+struct KvLayerShape {
+  int32_t head_dim = 0;
+  int32_t kv_heads = 0;
+};
+
 class KvBlockPool {
  public:
-  // `layer_head_dims`: a K/V head size per layer (Gemma 4: sliding-window
-  // layers are narrower); empty = geom.head_dim / head_dim_v for all.
+  // `layers`: a K/V shape per layer (Gemma 4: narrower sliding-window
+  // heads); empty = geom's head sizes and KV heads for all.
   static Result<std::unique_ptr<KvBlockPool>> create(const KvGeometry& geom, Device& backend,
-                                                     std::span<const int32_t> layer_head_dims = {});
+                                                     std::span<const KvLayerShape> layers = {});
 
   const KvGeometry& geometry() const { return geom_; }
   int32_t num_blocks() const { return geom_.num_blocks; }

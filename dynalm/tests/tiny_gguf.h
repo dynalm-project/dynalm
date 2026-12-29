@@ -394,9 +394,12 @@ inline std::vector<std::string> tiny_gemma4_tokens() {
   for (const char* s : {"\xE2\x96\x81", "a", "b", "c", "ab", "\xE2\x96\x81" "ab", "\n", "\n\n", "x", "y", "z"}) toks.emplace_back(s);
   return toks;
 }
-inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
+// embedding2: the EmbeddingGemma-2 variant (gemma-embedding2): bidirectional,
+// mean pooling, KV heads 2 on the sliding layers and 1 on the global ones, no
+// KV sharing, per-layer inputs without a token table, `output` [48, hidden].
+inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2 = false) {
   GgufWriter w;
-  const std::string a = "gemma4";
+  const std::string a = embedding2 ? "gemma-embedding2" : "gemma4";
   constexpr uint64_t L = 4, H = 64, NH = 2, NKV = 1, HDG = 32, HDL = 16, PD = 8;
   const std::vector<uint64_t> ffn = {64, 96, 64, 96};
   w.kv_str("general.architecture", a);
@@ -406,7 +409,13 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
   w.kv_u32(a + ".embedding_length", H);
   w.kv_i32s(a + ".feed_forward_length", {64, 96, 64, 96});
   w.kv_u32(a + ".attention.head_count", NH);
-  w.kv_u32(a + ".attention.head_count_kv", NKV);
+  if (embedding2) {
+    w.kv_i32s(a + ".attention.head_count_kv", {2, 1, 2, 1});
+    w.kv_bool(a + ".attention.causal", false);
+    w.kv_u32(a + ".pooling_type", 1);
+  } else {
+    w.kv_u32(a + ".attention.head_count_kv", NKV);
+  }
   w.kv_f32(a + ".rope.freq_base", 1000000.0f);
   w.kv_f32(a + ".rope.freq_base_swa", 10000.0f);
   w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
@@ -418,7 +427,7 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
   w.kv_u32(a + ".rope.dimension_count_swa", HDL);
   w.kv_f32(a + ".final_logit_softcapping", 30.0f);
   w.kv_u32(a + ".attention.sliding_window", 8);
-  w.kv_u32(a + ".attention.shared_kv_layers", 2);
+  w.kv_u32(a + ".attention.shared_kv_layers", embedding2 ? 0 : 2);
   w.kv_u32(a + ".embedding_length_per_layer_input", PD);
   w.kv_bools(a + ".attention.sliding_window_pattern", {true, false, true, false});
   const std::vector<std::string> toks = tiny_gemma4_tokens();
@@ -451,18 +460,20 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31) {
   std::vector<float> rf(HDG / 2);
   for (size_t i = 0; i < rf.size(); ++i) rf[i] = i < 4 ? 1.0f : 1e30f;  // proportional RoPE: only the first pairs turn
   w.tensor("rope_freqs.weight", 0, {HDG / 2}, f32_bytes(rf));
-  w.tensor("per_layer_token_embd.weight", 8, {PD * L, V}, q8_0_bytes(rnd(PD * L * V, 0.5f)));
+  if (!embedding2) w.tensor("per_layer_token_embd.weight", 8, {PD * L, V}, q8_0_bytes(rnd(PD * L * V, 0.5f)));
+  if (embedding2) w.tensor("output.weight", 0, {H, 48}, f32_bytes(rnd(H * 48, 0.2f)));
   w.tensor("per_layer_model_proj.weight", 0, {H, PD * L}, f32_bytes(rnd(H * PD * L, 0.1f)));
   w.tensor("per_layer_proj_norm.weight", 0, {PD}, f32_bytes(ones(PD)));
   for (uint64_t l = 0; l < L; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
-    const bool swa = l % 2 == 0, own = l < 2;
+    const bool swa = l % 2 == 0, own = embedding2 || l < 2;
     const uint64_t hd = swa ? HDL : HDG, F = ffn[l];
+    const uint64_t nkv = embedding2 ? (swa ? 2 : 1) : NKV;
     w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
     w.tensor(p + "attn_q.weight", 0, {H, NH * hd}, f32_bytes(rnd(H * NH * hd, 0.2f)));
     if (own) {
-      w.tensor(p + "attn_k.weight", 0, {H, NKV * hd}, f32_bytes(rnd(H * NKV * hd, 0.2f)));
-      if (l == 0) w.tensor(p + "attn_v.weight", 0, {H, NKV * hd}, f32_bytes(rnd(H * NKV * hd, 0.2f)));  // layer 1: V = K
+      w.tensor(p + "attn_k.weight", 0, {H, nkv * hd}, f32_bytes(rnd(H * nkv * hd, 0.2f)));
+      if (l == 0 || embedding2) w.tensor(p + "attn_v.weight", 0, {H, nkv * hd}, f32_bytes(rnd(H * nkv * hd, 0.2f)));  // layer 1: V = K
       w.tensor(p + "attn_k_norm.weight", 0, {hd}, f32_bytes(ones(hd)));
     }
     w.tensor(p + "attn_q_norm.weight", 0, {hd}, f32_bytes(ones(hd)));

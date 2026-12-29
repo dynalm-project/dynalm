@@ -11,7 +11,7 @@ namespace dynalm {
 // KvBlockPool
 
 Result<std::unique_ptr<KvBlockPool>> KvBlockPool::create(const KvGeometry& geom, Device& backend,
-                                                         std::span<const int32_t> layer_head_dims) {
+                                                         std::span<const KvLayerShape> layers) {
   if (geom.num_layers <= 0 || geom.num_kv_heads <= 0 || geom.head_dim <= 0 || geom.head_dim_v <= 0 ||
       geom.block_size <= 0 || geom.num_blocks <= 0) {
     return InvalidArgument("KvBlockPool: invalid geometry");
@@ -29,14 +29,17 @@ Result<std::unique_ptr<KvBlockPool>> KvBlockPool::create(const KvGeometry& geom,
   auto pool = std::unique_ptr<KvBlockPool>(new KvBlockPool());
   pool->geom_ = geom;
   pool->backend_ = &backend;
-  if (!layer_head_dims.empty()) {
-    if (static_cast<int32_t>(layer_head_dims.size()) != geom.num_layers) {
-      return InvalidArgument("KvBlockPool: one head size per layer expected");
+  if (!layers.empty()) {
+    if (static_cast<int32_t>(layers.size()) != geom.num_layers) {
+      return InvalidArgument("KvBlockPool: one shape per layer expected");
     }
-    for (int32_t d : layer_head_dims) {
-      if (d <= 0 || (geom.dtype == DType::kQ8_0 && d % 32 != 0)) return InvalidArgument("KvBlockPool: invalid layer head size");
+    for (const KvLayerShape& s : layers) {
+      if (s.head_dim <= 0 || s.kv_heads <= 0 || (geom.dtype == DType::kQ8_0 && s.head_dim % 32 != 0)) {
+        return InvalidArgument("KvBlockPool: invalid layer shape");
+      }
       KvGeometry g = geom;
-      g.head_dim = g.head_dim_v = d;
+      g.head_dim = g.head_dim_v = s.head_dim;
+      g.num_kv_heads = s.kv_heads;
       pool->layer_geoms_.push_back(g);
     }
   }

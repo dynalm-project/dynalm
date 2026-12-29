@@ -240,6 +240,15 @@ struct ModelConfig {
   bool v_norm = false;
   bool rope_freqs_global_only = false;
   int32_t per_layer_input_dim = 0;
+  // Per-layer KV head counts (EmbeddingGemma-2: head_count_kv per layer);
+  // empty = num_kv_heads, which is then their maximum.
+  std::vector<int32_t> layer_kv_heads;
+  int32_t layer_num_kv_heads(int layer) const {
+    return layer_kv_heads.empty() ? num_kv_heads : layer_kv_heads[static_cast<size_t>(layer)];
+  }
+  // Per-layer inputs from the embedding's projection only (EmbeddingGemma-2:
+  // no per_layer_token_embd table; RMS norm of proj(x) / sqrt(hidden)).
+  bool per_layer_input_no_table = false;
   int32_t layer_head_dim(int layer) const {
     return head_dim_local > 0 && layer_uses_sliding_window(layer) ? head_dim_local : head_dim;
   }

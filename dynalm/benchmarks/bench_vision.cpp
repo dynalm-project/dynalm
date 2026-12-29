@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
     if (Status s = (*tf)->enable_expert_cache(eo); !s.ok()) return fail(s);
   }
   KvGeometry geo = kv_geometry_for(c, DType::kF16, 16, ctx);
-  auto kv = KvBlockPool::create(geo, dev, kv_layer_head_dims(c));
+  auto kv = KvBlockPool::create(geo, dev, kv_layer_shapes(c));
   if (!kv.ok()) return fail(kv.status());
   KvBlockTable table(**kv);
   if (Status s = table.reserve(ctx); !s.ok()) return fail(s);

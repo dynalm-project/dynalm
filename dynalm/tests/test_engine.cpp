@@ -1735,7 +1735,7 @@ void test_gemma4(const std::filesystem::path& dir) {
   ThreadPool pool(1);
   auto dev = create_device(DeviceKind::kCpu, pool);
   CHECK(dev.ok());
-  auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev, kv_layer_head_dims(c));
+  auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev, kv_layer_shapes(c));
   CHECK(kv.ok() && (*kv)->layer_geom(0).head_dim == 16 && (*kv)->layer_geom(1).head_dim == 32);
 
   auto ct = ChatTemplate::from_jinja("{{ '<|turn>' }}x{{ '<turn|>' }}");
@@ -1821,6 +1821,49 @@ void test_gemma4_vision(const std::filesystem::path& dir) {
   CHECK(sa.ok() && sb.ok());
   const Out a = drain(*sa), b = drain(*sb);
   CHECK(a.error.ok() && a.text == b.text);
+}
+
+// EmbeddingGemma-2 (tiny gemma-embedding2): per-layer KV head counts (2 on
+// the sliding layers, 1 on the global ones) in the config and the KV pool,
+// `output` as the projection head (48 values), unit-norm embeddings that
+// repeat and differ between texts.
+void test_embedding_gemma2(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-embgemma2.gguf").string();
+  CHECK(test::write_file(path, test::tiny_gemma4_gguf(31, true)));
+  auto mdl = load_model(path);
+  if (!mdl.ok()) std::fprintf(stderr, "gemma-embedding2: %s\n", mdl.status().to_string().c_str());
+  CHECK(mdl.ok());
+  const ModelConfig& c = (*mdl)->config;
+  CHECK(c.is_embedding() && !c.causal_attention && c.embedding_dim() == 48 && c.per_layer_input_no_table);
+  CHECK(c.layer_num_kv_heads(0) == 2 && c.layer_num_kv_heads(1) == 1 && c.num_kv_heads == 2 && c.kv_shared_from == 0);
+  CHECK(c.sliding_window == 8 / 2 + 1);
+  const std::vector<KvLayerShape> shapes = kv_layer_shapes(c);
+  CHECK(shapes.size() == 4 && shapes[0].kv_heads == 2 && shapes[0].head_dim == 16 && shapes[1].kv_heads == 1 &&
+        shapes[1].head_dim == 32);
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto e = open(0);
+  if (!e.ok()) std::fprintf(stderr, "gemma-embedding2 engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok());
+  const std::vector<std::string> in = {"ab ab c", "xyz zyx abc abc abc ab c x y z"};
+  auto r = (*e)->embed(in);
+  auto again = (*e)->embed(in);
+  CHECK(r.ok() && again.ok() && r->embeddings.size() == 2 && r->embeddings[0].size() == 48);
+  double n0 = 0, dot = 0;
+  for (size_t i = 0; i < 48; ++i) {
+    n0 += r->embeddings[0][i] * r->embeddings[0][i];
+    dot += r->embeddings[0][i] * r->embeddings[1][i];
+  }
+  CHECK(std::abs(n0 - 1.0) < 1e-4 && std::abs(dot) < 0.999);
+  CHECK(r->embeddings == again->embeddings);
 }
 
 // DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
@@ -3628,8 +3671,9 @@ int main() {
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_gemma4(dir);
     test_gemma4_vision(dir);
+    test_embedding_gemma2(dir);
     std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
-                "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image\n");
+                "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image; EmbeddingGemma-2\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);
