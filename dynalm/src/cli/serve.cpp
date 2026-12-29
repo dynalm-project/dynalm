@@ -62,7 +62,7 @@ void usage() {
                "                          model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
                "  --engram FILE           qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
                "                          the one *engram* file beside the model)\n"
-               "  --mmproj FILE           the model's vision encoder (an mmproj GGUF: Qwen3-VL; CPU): chat\n"
+               "  --mmproj FILE           the model's vision encoder (mmproj: Qwen3-VL, Qwen4, Gemma 4; CPU): chat\n"
                "                          requests may then send image_url parts with data:image/... URLs\n"
                "  --int8-decode N         native CPU: int8 activations for matmuls of <= N rows (default 4, 64 on ARM; 0 = off;\n"
                "                          off makes outputs independent of batching, DD-053)\n"

@@ -99,10 +99,20 @@ def encode(path, px, merge):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mmproj")
-    ap.add_argument("--pixels", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--pixels")
+    ap.add_argument("--out")
+    ap.add_argument("--tiny", action="store_true", help="the fixed 24 x 24 pixels of test_gemma4_vision")
     ap.add_argument("--merge", type=int, default=3)
     a = ap.parse_args()
+    if a.tiny:
+        i = np.arange(3 * 24 * 24, dtype=np.float32)
+        px = ((np.sin(np.float32(0.05) * i).astype(np.float32) + np.float32(1)) * np.float32(0.5)).reshape(3, 24, 24)
+        rows = encode(a.mmproj, px.astype(np.float64), a.merge)
+        flat = rows.reshape(-1)
+        idx = [0, 1, 2, 3, 64, 100, 200, 255]
+        print("    const std::pair<size_t, float> kRef[] = {" + ", ".join(f"{{{j}, {flat[j]:.6f}f}}" for j in idx) + "};")
+        print(f"    const double kRefSum = {flat.sum():.6f};")
+        return
     hdr = np.fromfile(a.pixels, dtype=np.int32, count=2)
     px = np.fromfile(a.pixels, dtype=np.float32, offset=8).reshape(3, int(hdr[0]) // 3, int(hdr[1])).astype(np.float64)
     rows = encode(a.mmproj, px, a.merge).astype(np.float32)

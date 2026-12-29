@@ -75,7 +75,7 @@ class VisionModel {
   Status bind(const gguf::GgufFile& f);
   Status bind_gemma4v(const gguf::GgufFile& f);
   Result<MediaSegment> encode_gemma4v(std::span<const float> planar, int32_t width, int32_t height);
-  // Gemma 4 clamped linear: y = clamp(clamp(x) W^T); x is clamped in place.
+  // Gemma 4 clamped linear: y = clamp(clamp(x) W^T) (x unchanged).
   struct Linear {
     TensorView w;
     float in_min = -3.4e38f, in_max = 3.4e38f, out_min = -3.4e38f, out_max = 3.4e38f;
@@ -86,6 +86,7 @@ class VisionModel {
     Linear q, k, v, o, gate, up, down;
   };
   std::vector<G4Layer> g4_;
+  std::vector<float> clamp_buf_;
   Linear g4_proj_;
   void merger(const Merger& mg, const TensorView& in, int64_t rows, const TensorView& out, std::vector<float>& tmp);
 

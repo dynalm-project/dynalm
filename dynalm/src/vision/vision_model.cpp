@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "dynacore/device/device_registry.h"
+#include "dynacore/kernel/kernel_plan.h"
 #include "dynacore/quantization/dequant.h"
 
 namespace dynalm::vision {
@@ -123,6 +124,11 @@ Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj
   const int n = threads > 0 ? threads : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   m->pool_ = std::make_unique<ThreadPool>(n);
   ENGINE_ASSIGN_OR_RETURN(m->cpu_, create_device(DeviceKind::kCpu, *m->pool_));
+  // fp32 activations at every row count: a small image's few rows would
+  // otherwise take the int8 decode kernels.
+  KernelPlan plan = KernelPlan::defaults();
+  plan.int8_decode_max_rows = 0;
+  m->cpu_->set_kernel_plan(plan);
   return m;
 }
 
@@ -523,8 +529,16 @@ void VisionModel::clamped(const Linear& lin, const TensorView& x, const TensorVi
       }
     });
   };
-  if (clamp_in) clamp_rows(x, lin.in_min, lin.in_max);
-  d.matmul(x, lin.w, nullptr, y);
+  if (clamp_in) {
+    // On a copy: the same input feeds other linears with other clamps.
+    clamp_buf_.resize(static_cast<size_t>(x.dim(0) * x.dim(1)));
+    const TensorView xc = view2d(clamp_buf_.data(), x.dim(0), x.dim(1), x.dim(1) * 4);
+    for (int64_t r = 0; r < x.dim(0); ++r) std::copy_n(row_ptr(x, r), x.dim(1), row_ptr(xc, r));
+    clamp_rows(xc, lin.in_min, lin.in_max);
+    d.matmul(xc, lin.w, nullptr, y);
+  } else {
+    d.matmul(x, lin.w, nullptr, y);
+  }
   if (clamp_out) clamp_rows(y, lin.out_min, lin.out_max);
 }
 
@@ -586,17 +600,17 @@ Result<MediaSegment> VisionModel::encode_gemma4v(std::span<const float> planar, 
   ENGINE_ASSIGN_OR_RETURN(Tensor tmp, f32_tensor(n, H));
   ENGINE_ASSIGN_OR_RETURN(Tensor g, f32_tensor(n, F));
   ENGINE_ASSIGN_OR_RETURN(Tensor u, f32_tensor(n, F));
-  ENGINE_ASSIGN_OR_RETURN(Tensor ones, f32_tensor(1, hd));
-  std::fill_n(ones.data_as<float>(), hd, 1.0f);
-  const TensorView ones_v = view2d(ones.data(), 1, hd, hd * 4);
-  const TensorView one_row = TensorView(ones.data(), [&] {
+  // Unit weights for the RMS norms without a weight (V, the pre-projection norm).
+  ENGINE_ASSIGN_OR_RETURN(Tensor ones, f32_tensor(1, std::max<int64_t>(hd, H)));
+  std::fill_n(ones.data_as<float>(), std::max<int64_t>(hd, H), 1.0f);
+  const auto unit = [&](int64_t len) {
     TensorLayout l;
     l.dtype = DType::kF32;
-    l.shape = TensorShape{hd};
+    l.shape = TensorShape{len};
     l.strides = {4, 0, 0, 0};
-    return l;
-  }());
-  (void)ones_v;
+    return TensorView(ones.data(), l);
+  };
+  const TensorView one_row = unit(hd);
   KvGeometry kv_geo;
   kv_geo.num_layers = 1;
   kv_geo.num_kv_heads = nh;
@@ -683,13 +697,7 @@ Result<MediaSegment> VisionModel::encode_gemma4v(std::span<const float> planar, 
     for (int64_t i = 0; i < H; ++i) out[i] *= scale;
   }
   // Pre-projection RMS norm (no weight), then the projection.
-  ENGINE_ASSIGN_OR_RETURN(Tensor hones, f32_tensor(1, H));
-  std::fill_n(hones.data_as<float>(), H, 1.0f);
-  TensorLayout hl;
-  hl.dtype = DType::kF32;
-  hl.shape = TensorShape{H};
-  hl.strides = {4, 0, 0, 0};
-  d.rms_norm(pooled.view(), TensorView(hones.data(), hl), c.eps, pooled.view());
+  d.rms_norm(pooled.view(), unit(H), c.eps, pooled.view());
   MediaSegment seg;
   seg.grid_w = static_cast<int32_t>(ox);
   seg.grid_h = static_cast<int32_t>(oy);

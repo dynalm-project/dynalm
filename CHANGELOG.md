@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Added
+- Image input for Gemma 4 (CPU): the `gemma4v` mmproj encoder (RMS-norm ViT with per-head Q/K
+  norms, V norm, 2-D NeoX RoPE, clamped linears, x / y position tables, 3 x 3 average pooling and
+  the projection), images as `<|image>` rows `<image|>`, and their per-layer inputs from the padding
+  token, as llama.cpp. On gemma-4-E2B-it (Q8_0 text, BF16 mmproj): the image rows match an fp64
+  NumPy port of llama.cpp's graph (`tools/ref_gemma4v.py`) to a relative error of 4e-6; against
+  llama.cpp b13759 the rows have per-row cosine >= 0.9969 (llama.cpp rounds activations to BF16),
+  and the logits after the image mean KL 0.0032 with the same top token at 13 of 13 positions.
 - Gemma 4 text models (`gemma4`, dense: E2B / E4B / 12B / 31B; CPU), checked on gemma-4-E2B-it Q8_0:
   the `gemma4` tokenizer (SentencePiece-style BPE; the same ids as llama-tokenize on a 2772-token
   mixed text), sliding-window layers with their own head size, RoPE and base, per-layer FFN widths,
