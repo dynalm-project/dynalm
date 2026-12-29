@@ -76,6 +76,9 @@ Status read_qwen4exp(const GgufFile& f, const std::string& arch, ModelConfig& c)
       const bool text = (s % 3 == 0 && s < 3 * sec[0]) || (s % 3 == 1 && s < 3 * sec[1]) || (s % 3 == 2 && s < 3 * sec[2]);
       if (!text) return Unsupported("qwen4exp: rope.dimension_sections with a fourth (vision) section");
     }
+    // Image rows (vision input) take distinct (t, h, w) positions: interleaved M-RoPE.
+    for (size_t i = 0; total > 0 && i < 4; ++i) c.rope.mrope_sections[i] = static_cast<int32_t>(sec[i]);
+    c.rope.mrope_interleaved = total > 0;
   }
 
   ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> ple_layers, arch_ints_or_empty(f, arch, "ple.layers"));

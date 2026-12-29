@@ -10,6 +10,8 @@
 // token ids), and prints the greedy continuation's ids. The arithmetic is the
 // fp32 reference (no int8 activations).
 //   BENCH_VISION_INT8=<rows>: int8 activations up to that many rows, as the engine.
+//   BENCH_VISION_CHUNK=<rows>: the prompt in passes of that many rows.
+//   BENCH_VISION_EXPERT_CACHE=<MiB>: MoE experts read into a RAM cache of that size.
 
 #include <chrono>
 #include <cstdio>
@@ -108,6 +110,12 @@ int main(int argc, char** argv) {
   KernelPlan base = KernelPlan::defaults();
   base.int8_decode_max_rows = std::getenv("BENCH_VISION_INT8") ? std::atoi(std::getenv("BENCH_VISION_INT8")) : 0;
   (*tf)->set_kernel_base(base);
+  // BENCH_VISION_EXPERT_CACHE=<MiB>: MoE experts from the file into a RAM cache (--experts-from-disk).
+  if (const char* ec = std::getenv("BENCH_VISION_EXPERT_CACHE")) {
+    ExpertCache::Options eo;
+    eo.budget_bytes = static_cast<int64_t>(std::atoll(ec)) << 20;
+    if (Status s = (*tf)->enable_expert_cache(eo); !s.ok()) return fail(s);
+  }
   KvGeometry geo = kv_geometry_for(c, DType::kF16, 16, ctx);
   auto kv = KvBlockPool::create(geo, dev);
   if (!kv.ok()) return fail(kv.status());
