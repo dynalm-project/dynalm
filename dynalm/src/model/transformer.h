@@ -297,6 +297,7 @@ class Transformer {
   // the new block keys [rows, head_dim] and their positions; the keep mask.
   Tensor idx_q_, idx_k_, idx_pool_;
   std::vector<int32_t> idx_pool_pos_;
+  std::vector<const MediaInput*> idx_pool_media_;  // M-RoPE: each new block's sequence media
   std::vector<uint8_t> qsa_keep_;
   int64_t qsa_stride_ = 0;
   int32_t num_qsa_ = 0;
@@ -370,6 +371,10 @@ class Transformer {
   // Per-call batch metadata (reused, capacity max_batch).
   std::vector<TokenId> batch_tokens_;
   std::vector<int32_t> batch_pos_, batch_seq_, batch_seq_len_, logit_rows_;
+  // M-RoPE models: 4 RoPE positions per row, section-major (RopeConfig::mrope_sections).
+  std::vector<int32_t> batch_rope_pos_;
+  // Rows of the batch that take an image row (SeqBatch::media), and its values.
+  std::vector<std::pair<int64_t, const float*>> media_rows_;
   std::vector<KvLayerView> kv_views_;
 
   void mark(ForwardOp op);

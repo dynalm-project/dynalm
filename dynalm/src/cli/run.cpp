@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -59,6 +61,9 @@ void usage() {
                "                        model.safetensors; CPU); --spec-k sets the drafts (default 4)\n"
                "  --engram FILE         qwen4exp: the PLE (engram) table file (default: the model's own, or\n"
                "                        the one *engram* file beside the model)\n"
+               "  --mmproj FILE         the model's vision encoder (an mmproj GGUF: Qwen3-VL); CPU\n"
+               "  --image FILE          an image for the prompt (repeatable; PNG, JPEG, BMP, GIF, TGA; needs\n"
+               "                        --mmproj). Goes where the prompt has <__media__>, else before it\n"
                "  --int8-decode N       --mode exact on the CPU: int8 activations for matmuls of <= N rows (default 4, 64 on ARM; 0 = off)\n"
                "  --gpu                 use the GPU (the default when it can run the model)\n"
                "  --cpu                 use the CPU\n"
@@ -231,7 +236,7 @@ int run_speculative(const std::string& path, const std::string& spec, int k, boo
 constexpr OptionSpec kRunConfigOptions[] = {
     {"model"}, {"threads"}, {"ctx"}, {"batch"}, {"kv"}, {"backend"}, {"cpu", false}, {"gpu", false}, {"execution"}, {"int8-decode"}, {"temperature"},
     {"max-tokens"}, {"mode"}, {"experts-from-disk", false}, {"expert-cache"}, {"prompt-cache"}, {"prompt-cache-size"},
-    {"spec-eagle"}, {"engram"},
+    {"spec-eagle"}, {"engram"}, {"mmproj"},
 };
 
 int cmd_run(std::span<const std::string_view> raw_args) {
@@ -247,6 +252,7 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   int max_tokens = 128, threads = 0, ctx = 4096, batch = 0;  // batch 0 = the device default
   bool chat = true, stream = true;
   std::string spec;
+  std::vector<std::string> image_paths;
   int spec_k = 4;
   bool spec_fixed = false;
   EngineOptions opts;
@@ -272,6 +278,8 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     else if (a == "--expert-cache") ok = cli::parse_byte_size(value(), opts.expert_cache_bytes);
     else if (a == "--spec-eagle") ok = !(opts.eagle_path = std::string(value())).empty();
     else if (a == "--engram") ok = !(opts.engram_path = std::string(value())).empty();
+    else if (a == "--mmproj") ok = !(opts.mmproj_path = std::string(value())).empty();
+    else if (a == "--image") ok = !image_paths.emplace_back(value()).empty();
     else if (a == "--prompt-cache") ok = !(opts.scheduler.prompt_cache_dir = std::string(value())).empty();
     else if (a == "--prompt-cache-size") ok = cli::parse_byte_size(value(), opts.scheduler.prompt_cache_max_bytes);
     else if (a == "--chat") chat = true;
@@ -334,6 +342,26 @@ int cmd_run(std::span<const std::string_view> raw_args) {
   if (ctx == 0) ctx = 4096;               // auto
   if (batch == 0) batch = 256;            // auto
   const bool interactive = prompt.empty();
+  // Images: read now, so a bad path fails before the model loads.
+  std::vector<std::string> images;
+  if (!image_paths.empty()) {
+    if (opts.mmproj_path.empty()) {
+      std::fprintf(stderr, "run: --image needs the model's vision encoder: --mmproj FILE\n");
+      return 2;
+    }
+    if (interactive) {
+      std::fprintf(stderr, "run: --image needs a prompt (-p)\n");
+      return 2;
+    }
+    for (const std::string& ip : image_paths) {
+      std::ifstream in(ip, std::ios::binary);
+      if (!in) {
+        std::fprintf(stderr, "run: cannot open image %s\n", ip.c_str());
+        return 1;
+      }
+      images.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+  }
   if (interactive && (!chat || !spec.empty())) {
     std::fprintf(stderr, "run: interactive chat needs chat mode (no --raw, no --spec); pass -p for one prompt\n");
     return 1;
@@ -439,6 +467,14 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     } else {
       prompt_tokens = static_cast<int32_t>(lm.tokenizer->encode(prompt, true, false).size());
     }
+    if (!images.empty()) {
+      auto n = e.image_tokens(images);
+      if (!n.ok()) {
+        std::fprintf(stderr, "run: %s\n", n.status().message().c_str());
+        return 1;
+      }
+      prompt_tokens += *n;
+    }
     const auto context = static_cast<int32_t>(std::min<int64_t>(ctx, cfg.context_length));
     if (prompt_tokens >= context) {
       std::fprintf(stderr, "run: the prompt (%d tokens) does not fit the %d-token context (raise it with -c)\n",
@@ -453,7 +489,19 @@ int cmd_run(std::span<const std::string_view> raw_args) {
     std::vector<ChatMessage> msgs;
     if (!system.empty()) msgs.push_back({"system", system});
     msgs.push_back({"user", prompt});
+    if (!images.empty()) {
+      // One marker per image; before the prompt when it has none (as llama.cpp's mtmd-cli).
+      std::string& content = msgs.back().content;
+      if (content.find(kMediaMarker) == std::string::npos) {
+        std::string markers;
+        for (size_t k = 0; k < images.size(); ++k) markers += kMediaMarker;
+        content = markers + content;
+      }
+      msgs.back().images = images;
+    }
     s = e.generate_chat(msgs, params);
+  } else if (!images.empty()) {
+    s = e.generate_text_with_images(prompt, images, params);
   } else {
     s = e.generate_text(prompt, /*parse_special=*/false, params);
   }

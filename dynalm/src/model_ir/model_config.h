@@ -226,6 +226,12 @@ struct ModelConfig {
   HyperConnConfig hyper;
   PleConfig ple;
   QsaConfig qsa;
+  // Qwen3-VL deepstack: an image row is (1 + deepstack_layers) * hidden_size
+  // values; slice i + 1 is added to the residual after layer i (i <
+  // deepstack_layers). Text rows have zeros there. 0 = none.
+  int32_t deepstack_layers = 0;
+  // Width of one input embedding row (image rows from a vision encoder).
+  int64_t input_embedding_width() const { return (1 + static_cast<int64_t>(deepstack_layers)) * hidden_size; }
   // Multi-token prediction layers stored after the trunk (nextn_predict_layers):
   // blk.<num_layers ...> in the file, not run.
   int32_t nextn_layers = 0;
