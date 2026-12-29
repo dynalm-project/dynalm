@@ -43,6 +43,8 @@ Tensor random_weights(DType t, int64_t n, int64_t k) {
   const uint16_t h = fp32_to_fp16(0.01f);
   for (int64_t b = 0; b < n * k / be; ++b) {
     for (int f : fields) std::memcpy(p + b * bb + f, &h, 2);
+    // MXFP4's E8M0 scale byte: 2^-10 .. 2^-2 (random bytes reach 2^127).
+    if (t == DType::kMXFP4) p[b * bb] = static_cast<uint8_t>(118 + g_rng() % 9);
   }
   return std::move(*w);
 }
@@ -75,6 +77,7 @@ int main(int argc, char** argv) {
       {"1.5B gate/up", DType::kQ4_K, 8960, 1536, false}, {"1.5B down q4", DType::kQ4_K, 1536, 8960, true},
       {"1.5B down q6", DType::kQ6_K, 1536, 8960, true},  {"1.5B attn_o", DType::kQ4_K, 1536, 1536, false},
       {"1.5B lm_head", DType::kQ6_K, 151936, 1536, false}, {"8B gate q8", DType::kQ8_0, 14336, 4096, false},
+      {"8B gate mxfp4", DType::kMXFP4, 14336, 4096, false},
       {"q5_K gate", DType::kQ5_K, 8960, 1536, false},    {"q4_0 gate", DType::kQ4_0, 8960, 1536, false},
   };
   if (std::getenv("BENCH_QMM_STEP") != nullptr) {

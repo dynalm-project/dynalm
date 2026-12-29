@@ -45,6 +45,9 @@
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
 ### Fixed
+- CPU: MXFP4 prompts are about 30% faster on Apple M4 (SME). The weight panels for the SME
+  prefill gemm are now unpacked with NEON (as for Q8_0), not one value at a time; the values are
+  the same bit for bit.
 - Metal: MoE decode is faster. The routed-expert graph is now built in the order ggml-metal fuses
   (top-k routing in one kernel, the weighted expert sum in one kernel), and paged attention reads
   only the KV cells from the lowest to the highest block in use, not every cell from the start of
