@@ -319,11 +319,14 @@ count; it is resampled to 16 kHz mono.
 |---|---|
 | `--language CODE` | `en`, `de`, ... or `auto` (default: detect from the first 30 s) |
 | `--translate` | translate to English |
+| `--no-fallback` | greedy only: do not decode failed windows again at higher temperatures (`whisper-cli -nf`) |
 | `--format FORMAT` | `text` (default), `json` or `verbose_json` (segments with times) |
 | `--threads N` | CPU threads (default: the performance cores) |
 
-Decoding matches whisper.cpp's greedy path without timestamps (`whisper-cli -nt -bs 1 -bo 1 -nf`):
-30 s windows, the previous windows' text as the prompt, the same token filters. The timing line
+Decoding follows whisper.cpp without timestamps and beam search (`whisper-cli -nt -bs 1`): 30 s
+windows, the previous windows' text as the prompt, the same token filters, and the same temperature
+fallback (a window that loops or is unlikely is decoded again at 0.2 ... 1.0, best of 5). Use q8_0
+or q5_0 files: f16 weights run on DynaCore's generic kernels, about 4x slower. The timing line
 on stderr gives the real-time factor (processing time / audio length; below 1 is faster than
 real time). `dynalm serve --whisper FILE` serves the same model at
 `POST /v1/audio/transcriptions` ([api.md](api.md)).

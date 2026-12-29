@@ -252,7 +252,8 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
   (`language`, `duration` and one segment per 30 s window).
 - `POST /v1/audio/translations` takes the same form and returns English.
 
-**Current limits:** decoding is greedy (temperature 0) without timestamps, as `whisper-cli -nt`;
+**Current limits:** decoding runs without timestamps or beam search, as `whisper-cli -nt -bs 1`
+(greedy, with temperature fallback);
 `prompt`, `temperature` above 0 and the `srt` / `vtt` formats return `400`. One transcription
 runs at a time; others wait. The Whisper model runs on the CPU.
 
