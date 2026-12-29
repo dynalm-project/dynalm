@@ -12,6 +12,8 @@
   4.3x to 13x sooner (for example 14.1 s to 2.1 s). The text is the same as without the cache with
   `--int8-decode 0`. With int8 decode, later turns can differ, as batching already makes them
   (DD-053). Details: [docs/perf/qwen4-prompt-cache-2026-12.md](docs/perf/qwen4-prompt-cache-2026-12.md).
+- IQ2_XS and IQ2_S weights on the CPU (bit-exact with ggml's dequantization). `dynalm pull`
+  no longer refuses IQ2_XS, IQ2_S and IQ2_M files (IQ2_M is mostly IQ2_S).
 - Other quantizations of a registry model (#79, step 1): `dynalm pull qwen3:8b --quant q8_0`, or
   the name `qwen3:8b-q8_0`, fetches that file from the same Hugging Face repository. `run` and
   `serve` accept the same names and `--quant`. Pull reads the repository's file list, handles the
@@ -57,6 +59,9 @@
 - Radix prefix cache: when the cache was full, adding a block could evict the node it was being
   added under (another request had cached the same tokens and released them), and then use the
   freed node.
+- CPU: MXFP4 prompts are about 30% faster on Apple M4 (SME). The weight panels for the SME
+  prefill gemm are now unpacked with NEON (as for Q8_0), not one value at a time; the values are
+  the same bit for bit.
 - Metal: MoE decode is faster. The routed-expert graph is now built in the order ggml-metal fuses
   (top-k routing in one kernel, the weighted expert sum in one kernel), and paged attention reads
   only the KV cells from the lowest to the highest block in use, not every cell from the start of

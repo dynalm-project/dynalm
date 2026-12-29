@@ -159,6 +159,7 @@ With `auto`, DynaLM tries the GPUs in this order: CUDA, then Metal, then Vulkan.
 | Gemma 3 (checked on Gemma 3 1B) | ✅ | GPU |
 | Llama 3.1 / 3.2 (GGUF) | ✅ | GPU |
 | Mixture-of-experts: Granite-MoE, Mixtral, Qwen3-MoE, Qwen2-MoE (checked on Granite 3.1 MoE 1B) | ✅ Metal and Vulkan; CUDA coming soon | GPU |
+| Qwen3-Next, Qwen4 (`qwen4exp`) | ❌ not yet ([why, and what it needs](perf/qwen4-metal-2026-12.md)) | CPU |
 
 **KV cache types on the GPU:** `f16` (default), `f32` and `q8_0`. `--kv q8_0` halves the KV
 memory.

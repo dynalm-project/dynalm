@@ -412,6 +412,8 @@ void register_generic_kernels(CpuKernels& k) {
   set(DType::kIQ1_S, vec_dot_chunked<DType::kIQ1_S>, dequant_ref<DType::kIQ1_S>);
   set(DType::kIQ3_XXS, vec_dot_chunked<DType::kIQ3_XXS>, dequant_ref<DType::kIQ3_XXS>);
   set(DType::kMXFP4, vec_dot_chunked<DType::kMXFP4>, dequant_ref<DType::kMXFP4>);
+  set(DType::kIQ2_XS, vec_dot_chunked<DType::kIQ2_XS>, dequant_ref<DType::kIQ2_XS>);
+  set(DType::kIQ2_S, vec_dot_chunked<DType::kIQ2_S>, dequant_ref<DType::kIQ2_S>);
   k.dot_q8_rows[static_cast<size_t>(DType::kMXFP4)] = dot_rows_mxfp4;
 }
 
