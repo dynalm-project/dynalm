@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Added
+- Gemma 4 text models (`gemma4`, dense: E2B / E4B / 12B / 31B; CPU), checked on gemma-4-E2B-it Q8_0:
+  the `gemma4` tokenizer (SentencePiece-style BPE; the same ids as llama-tokenize on a 2772-token
+  mixed text), sliding-window layers with their own head size, RoPE and base, per-layer FFN widths,
+  KV sharing (the last layers read an earlier layer's KV; the KV pool keeps a head size per layer),
+  per-layer token embeddings, V norm, layer output scales and the Gemma 4 chat format. Against
+  llama.cpp b13759 (wikitext-2, 60 KB, context 1024): perplexity 139.19 vs 138.88 (+0.22%), mean
+  KL 0.0060 with the same top token at 97.3% of positions (llama.cpp's CPU path rounds activations
+  to 8 bits for Q8_0 weights). DynaLM's int8 activations against its fp32 reference: mean KL
+  0.000047, perplexity -0.003%. The 26B-A4B mixture-of-experts model is refused with an error.
 - Image input for Qwen3-VL (CPU): `--mmproj FILE` loads the model's vision encoder (an mmproj
   GGUF with the `qwen3vl_merger` projector); `dynalm run --image FILE` and `image_url` parts with
   `data:image/...;base64` URLs in `/v1/chat/completions` put images in the prompt. New: interleaved
