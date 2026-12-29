@@ -15,12 +15,15 @@
 #include <string>
 #include <vector>
 
+#include "audio/cohere.h"
 #include "audio/mel.h"
+#include "audio/nemo_features.h"
 #include "audio/parakeet.h"
 #include "audio/speech_model.h"
 #include "audio/wav.h"
 #include "audio/whisper.h"
 #include "dynacore/tensor/fp16.h"
+#include "tests/tiny_cohere.h"
 #include "tests/tiny_parakeet.h"
 #include "tests/tiny_whisper.h"
 
@@ -571,14 +574,227 @@ void test_tiny_parakeet() {
   check(!(*loaded)->transcribe(std::vector<float>(100, 0.0f), {}).ok(), "too-short audio is an error");
   std::filesystem::remove_all(dir);
 }
+
+// Values from PyTorch 2.16: torch.randn(n, generator=torch.Generator().manual_seed(n)).
+void test_torch_randn() {
+  struct Case {
+    uint64_t n;
+    float first[3], last[3];
+  };
+  const Case cases[] = {
+      {1000, {-0.530559003f, -1.12997079f, -0.673383474f}, {1.62402606f, 2.40617418f, 1.17847562f}},
+      {16000, {0.663022876f, 1.33666277f, -1.31385195f}, {-0.837384641f, 1.61252224f, -0.209181935f}},
+      {37, {-0.0938475206f, -0.495990664f, 0.962138414f}, {0.808045447f, 2.52630162f, 2.52774739f}},
+  };
+  for (const Case& c : cases) {
+    const std::vector<float> v = audio::torch_randn(c.n, c.n);
+    double err = 0;
+    for (int i = 0; i < 3; ++i) {
+      err = std::max(err, static_cast<double>(std::fabs(v[static_cast<size_t>(i)] - c.first[i])));
+      err = std::max(err, static_cast<double>(std::fabs(v[c.n - 3 + static_cast<size_t>(i)] - c.last[i])));
+    }
+    check(err < 1e-6, "torch.randn(" + std::to_string(c.n) + ") reproduced (max difference " + std::to_string(err) + ")");
+  }
+}
+
+// Float64 reference of transformers' CohereAsrV2Encoder on the tiny model's weights.
+Mat ref_cohere_encoder(const TinyCohere& m, const std::vector<float>& feat, int frames, int64_t& T_out) {
+  auto W = [&](const std::string& n) { return Mat(m.w.at(n).begin(), m.w.at(n).end()); };
+  auto silu = [](double v) { return v / (1 + std::exp(-v)); };
+  auto rms = [](const Mat& x, int64_t rows, int64_t n, const Mat& w, double eps) {
+    Mat y(x.size());
+    for (int64_t r = 0; r < rows; ++r) {
+      double ss = 0;
+      for (int64_t i = 0; i < n; ++i) ss += x[static_cast<size_t>(r * n + i)] * x[static_cast<size_t>(r * n + i)];
+      const double inv = 1 / std::sqrt(ss / static_cast<double>(n) + eps);
+      for (int64_t i = 0; i < n; ++i) y[static_cast<size_t>(r * n + i)] = w[static_cast<size_t>(i)] * x[static_cast<size_t>(r * n + i)] * inv;
+    }
+    return y;
+  };
+  const int C = m.sub_ch;
+  auto conv = [&](const Mat& x, int cin, int H, int Wd, const Mat& w, const Mat& b, bool depthwise, int& Ho, int& Wo) {
+    Ho = (H - 1) / 2 + 1;
+    Wo = (Wd - 1) / 2 + 1;
+    Mat y(static_cast<size_t>(C) * Ho * Wo);
+    for (int c = 0; c < C; ++c) {
+      for (int h = 0; h < Ho; ++h) {
+        for (int x0 = 0; x0 < Wo; ++x0) {
+          double acc = b[static_cast<size_t>(c)];
+          for (int ci = depthwise ? c : 0; ci < (depthwise ? c + 1 : cin); ++ci) {
+            for (int kh = 0; kh < 3; ++kh) {
+              for (int kw = 0; kw < 3; ++kw) {
+                const int ih = 2 * h + kh - 1, iw = 2 * x0 + kw - 1;
+                if (ih < 0 || ih >= H || iw < 0 || iw >= Wd) continue;
+                acc += w[static_cast<size_t>((depthwise ? c : c * cin + ci) * 9 + kh * 3 + kw)] * x[(static_cast<size_t>(ci) * H + ih) * Wd + iw];
+              }
+            }
+          }
+          y[(static_cast<size_t>(c) * Ho + h) * Wo + x0] = acc;
+        }
+      }
+    }
+    return y;
+  };
+  const std::string sp = "encoder.pre_encode.conv.";
+  int H = 0, Wd = 0;
+  Mat a = conv(Mat(feat.begin(), feat.end()), 1, frames, m.mels, W(sp + "0.weight"), W(sp + "0.bias"), false, H, Wd);
+  for (double& v : a) v = silu(v);
+  for (int li : {2, 5}) {
+    int H2 = 0, W2 = 0;
+    Mat dw = conv(a, C, H, Wd, W(sp + std::to_string(li) + ".weight"), W(sp + std::to_string(li) + ".bias"), true, H2, W2);
+    const Mat pw = W(sp + std::to_string(li + 1) + ".weight"), pb = W(sp + std::to_string(li + 1) + ".bias");
+    a.assign(dw.size(), 0.0);
+    for (int c = 0; c < C; ++c) {
+      for (int i = 0; i < H2 * W2; ++i) {
+        double acc = pb[static_cast<size_t>(c)];
+        for (int ci = 0; ci < C; ++ci) acc += pw[static_cast<size_t>(c * C + ci)] * dw[static_cast<size_t>(ci) * H2 * W2 + i];
+        a[static_cast<size_t>(c) * H2 * W2 + i] = silu(acc);
+      }
+    }
+    H = H2;
+    Wd = W2;
+  }
+  const int64_t T = H, d = m.d, flat = static_cast<int64_t>(C) * Wd, hd = d / m.heads;
+  Mat fl(static_cast<size_t>(T * flat));
+  for (int64_t t = 0; t < T; ++t) {
+    for (int c = 0; c < C; ++c) {
+      for (int w = 0; w < Wd; ++w) fl[static_cast<size_t>(t * flat + c * Wd + w)] = a[(static_cast<size_t>(c) * H + t) * Wd + w];
+    }
+  }
+  Mat ob = W("encoder.pre_encode.out.bias");
+  Mat x = linear(fl, T, flat, W("encoder.pre_encode.out.weight"), d, &ob);
+  auto rope = [&](Mat& v) {
+    for (int64_t t = 0; t < T; ++t) {
+      for (int h = 0; h < m.heads; ++h) {
+        for (int64_t i = 0; i < hd / 2; ++i) {
+          const double f = static_cast<double>(t) / std::pow(10000.0, 2.0 * static_cast<double>(i) / static_cast<double>(hd));
+          double& x1 = v[static_cast<size_t>((t * m.heads + h) * hd + i)];
+          double& x2 = v[static_cast<size_t>((t * m.heads + h) * hd + i + hd / 2)];
+          const double a1 = x1, a2 = x2;
+          x1 = a1 * std::cos(f) - a2 * std::sin(f);
+          x2 = a2 * std::cos(f) + a1 * std::sin(f);
+        }
+      }
+    }
+  };
+  for (int l = 0; l < m.layers; ++l) {
+    const std::string p = "encoder.layers." + std::to_string(l) + ".";
+    auto ffn = [&](const std::string& f) {
+      const Mat y = rms(x, T, d, W(p + "norm_" + f + ".weight"), 1e-6);
+      Mat gb = W(p + f + ".gate_proj.bias"), ub = W(p + f + ".up_proj.bias"), db = W(p + f + ".down_proj.bias");
+      Mat g = linear(y, T, d, W(p + f + ".gate_proj.weight"), m.ff, &gb);
+      const Mat up = linear(y, T, d, W(p + f + ".up_proj.weight"), m.ff, &ub);
+      for (size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * up[i];
+      const Mat o = linear(g, T, m.ff, W(p + f + ".down_proj.weight"), d, &db);
+      for (size_t i = 0; i < x.size(); ++i) x[i] += 0.5 * o[i];
+    };
+    ffn("feed_forward1");
+    {
+      const Mat y = rms(x, T, d, W(p + "norm_self_att.weight"), 1e-6);
+      Mat q = rms(linear(y, T, d, W(p + "self_attn.linear_q.weight"), d, nullptr), T * m.heads, hd, W(p + "self_attn.q_norm.weight"), 1e-6);
+      Mat k = rms(linear(y, T, d, W(p + "self_attn.linear_k.weight"), d, nullptr), T * m.heads, hd, W(p + "self_attn.k_norm.weight"), 1e-6);
+      const Mat v = linear(y, T, d, W(p + "self_attn.linear_v.weight"), d, nullptr);
+      rope(q);
+      rope(k);
+      Mat lob = W(p + "self_attn.linear_out.bias");
+      add_to(x, linear(attention(q, T, k, v, T, d, m.heads, false), T, d, W(p + "self_attn.linear_out.weight"), d, &lob));
+    }
+    {
+      const Mat y = rms(x, T, d, W(p + "norm_conv.weight"), 1e-6);
+      Mat b1 = W(p + "conv.pointwise_conv1.bias"), b2 = W(p + "conv.pointwise_conv2.bias");
+      const Mat g2 = linear(y, T, d, W(p + "conv.pointwise_conv1.weight"), 2 * d, &b1);
+      Mat g(static_cast<size_t>(T * d));
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < d; ++c) g[static_cast<size_t>(t * d + c)] = g2[static_cast<size_t>(t * 2 * d + c)] / (1 + std::exp(-g2[static_cast<size_t>(t * 2 * d + d + c)]));
+      }
+      const Mat dw = W(p + "conv.depthwise_conv.weight"), dwb = W(p + "conv.depthwise_conv.bias"), mu = W(p + "conv.batch_norm.running_mean"),
+                var = W(p + "conv.batch_norm.running_var"), ga = W(p + "conv.batch_norm.weight"), be = W(p + "conv.batch_norm.bias");
+      Mat z(g.size());
+      const int pad = (m.kernel - 1) / 2;
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < d; ++c) {
+          double acc = dwb[static_cast<size_t>(c)];
+          for (int kk = 0; kk < m.kernel; ++kk) {
+            const int64_t s = t + kk - pad;
+            if (s >= 0 && s < T) acc += dw[static_cast<size_t>(c * m.kernel + kk)] * g[static_cast<size_t>(s * d + c)];
+          }
+          z[static_cast<size_t>(t * d + c)] = silu((acc - mu[static_cast<size_t>(c)]) / std::sqrt(var[static_cast<size_t>(c)] + 1e-5) * ga[static_cast<size_t>(c)] + be[static_cast<size_t>(c)]);
+        }
+      }
+      add_to(x, linear(z, T, d, W(p + "conv.pointwise_conv2.weight"), d, &b2));
+    }
+    ffn("feed_forward2");
+  }
+  T_out = T;
+  return rms(x, T, d, W("encoder.final_norm.weight"), 1e-6);
+}
+
+void test_tiny_cohere() {
+  TinyCohere m;
+  const auto dir = std::filesystem::temp_directory_path() / "dynalm_test_cohere_tiny";
+  std::filesystem::remove_all(dir);
+  check(m.write(dir), "tiny Cohere Transcribe folder written");
+  check(audio::is_cohere_transcribe_path(dir.string()), "folder recognized as Cohere Transcribe");
+  auto loaded = audio::load_speech_model(dir.string(), 2);
+  check(loaded.ok(), "tiny Cohere Transcribe loads: " + loaded.status().to_string());
+  if (!loaded.ok()) return;
+  auto* co = dynamic_cast<audio::CohereTranscribeModel*>(loaded->get());
+  check(co != nullptr && (*loaded)->family() == "cohere-transcribe" && (*loaded)->weight_type() == "bf16", "load_speech_model picks Cohere");
+  if (co == nullptr) return;
+  std::mt19937 rng(5);
+  std::normal_distribution<float> nd(0.0f, 0.2f);
+  std::vector<float> pcm(16000);
+  for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = 0.3f * std::sin(0.05f * static_cast<float>(i)) + nd(rng);
+  int frames = 0;
+  const std::vector<float> feat = co->features(pcm, &frames);
+  check(frames == 100, "features: 100 frames");
+  auto enc = co->encode(feat, frames);
+  check(enc.ok(), "tiny Cohere encodes");
+  if (enc.ok()) {
+    int64_t T = 0;
+    const Mat ref = ref_cohere_encoder(m, feat, frames, T);
+    if (enc->size() == ref.size()) {
+      double max_err = 0;
+      for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(ref[i] - (*enc)[i]));
+      const double c = cosine(ref, *enc);
+      check(c > 0.99999 && max_err < 1e-3, "Cohere encoder vs float64 reference: cosine " + std::to_string(c) + ", max error " + std::to_string(max_err));
+    } else {
+      check(false, "Cohere encoder output size");
+    }
+  }
+  audio::TranscribeOptions en;
+  en.language = "en";
+  auto tr = (*loaded)->transcribe(pcm, en);
+  auto tr2 = (*loaded)->transcribe(pcm, en);
+  check(tr.ok() && tr2.ok(), "tiny Cohere transcribes");
+  if (tr.ok() && tr2.ok()) {
+    check(tr->text == tr2->text, "transcription is deterministic (seeded dither)");
+    check(tr->tokens <= 24 - 6, "generation stops at max_length (24 with the 6-token prompt)");
+    check(tr->text.find("<|") == std::string::npos, "special tokens do not print");
+  }
+  // 70 s of audio: cut into pieces of at most 35 s, one segment each.
+  std::vector<float> longer(16000 * 70);
+  for (size_t i = 0; i < longer.size(); ++i) longer[i] = 0.2f * std::sin(0.01f * static_cast<float>(i)) * (i % 16000 < 8000 ? 1.0f : 0.05f);
+  auto tl = (*loaded)->transcribe(longer, {});
+  check(tl.ok(), "70 s transcribes in chunks: " + tl.status().to_string());
+  audio::TranscribeOptions bad;
+  bad.language = "xx";
+  check(!(*loaded)->transcribe(pcm, bad).ok(), "unknown language is an error");
+  bad = {};
+  bad.translate = true;
+  check(!(*loaded)->transcribe(pcm, bad).ok(), "translation is refused");
+  std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main() {
   test_wav();
   test_resample();
   test_mel();
+  test_torch_randn();
   test_tiny_whisper();
   test_tiny_parakeet();
+  test_tiny_cohere();
   if (failures != 0) {
     std::fprintf(stderr, "%d of %d audio checks failed\n", failures, checks);
     return 1;

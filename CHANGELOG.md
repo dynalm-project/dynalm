@@ -3,6 +3,28 @@
 ## [Unreleased]
 
 ### Added
+- Image input for Qwen3-VL (CPU): `--mmproj FILE` loads the model's vision encoder (an mmproj
+  GGUF with the `qwen3vl_merger` projector); `dynalm run --image FILE` and `image_url` parts with
+  `data:image/...;base64` URLs in `/v1/chat/completions` put images in the prompt. New: interleaved
+  M-RoPE (`qwen3vl` / `qwen3vlmoe` text models, CPU and ggml), deepstack image rows, and llama.cpp's
+  image sizing and Pillow resampling. On Qwen3-VL-2B (Q8_0) with the F32 mmproj, DynaLM's image
+  rows match an fp64 NumPy port of llama.cpp's graph (`tools/ref_qwen3vl.py`) to a relative error
+  of 1e-5; against llama.cpp b13759 the teacher-forced logits after an image have mean KL 0.00094
+  with the same top token at 70 of 70 positions, and 56 greedy tokens are identical. Images skip the
+  prefix cache and speculative drafting. PNG, JPEG, BMP, GIF and TGA decode with stb_image.
+- Image input for Qwen4-35B-A3B (`qwen4exp`, CPU) with its mmproj (also `qwen3vl_merger`): image
+  rows take interleaved M-RoPE positions, and the sparse-attention block keys take their first
+  token's image position, as in llama.cpp. Against llama.cpp b13759 (UD-Q4_K_M, F16 mmproj, experts
+  from disk): image rows per-row cosine >= 0.9997; teacher-forced logits after the image mean KL
+  0.024 with the same top token at 39 of 40 positions, against 0.048 and 37 of 40 for a text-only
+  prompt (Qwen4's text gap to llama.cpp).
+- Speech to text with Cohere Transcribe 2.0 on the CPU (`CohereLabs/cohere-transcribe-2.0`, 14
+  languages, from its Hugging Face folder; the bf16 weights stay bf16): `dynalm transcribe <folder>
+  <audio.wav> --language en` and `dynalm serve --stt <folder>`. Same computation as transformers'
+  `CohereAsrV2ForConditionalGeneration`, including the seeded dither and the 35 s chunking of long
+  audio: encoder output cosine 1.000000, and 73 of 73 LibriSpeech transcripts identical (WER 3.30%
+  both). 481 s of audio takes 19 s on an M4 Pro (transformers on PyTorch: 18 s compute, 21.5 s with
+  loading). Details: [docs/perf/stt-cohere-2026-12.md](docs/perf/stt-cohere-2026-12.md).
 - Text to speech with Kokoro-82M (hexgrad) on the CPU: `dynalm speak <folder> "text" -o out.wav`
   and `dynalm serve --tts <folder>` for OpenAI's `POST /v1/audio/speech` (`wav`, `pcm`). The
   weights and voices load straight from the PyTorch files (`kokoro-v1_0.pth`, `voices/*.pt`) with a

@@ -398,14 +398,28 @@ class GraphBuilder {
     }
     ENGINE_ASSIGN_OR_RETURN(ggml_tensor * x, read(c.a));
     if (!ggml_is_contiguous(x)) x = ggml_cont(ctx_, x);
-    const int64_t m = static_cast<int64_t>(c.ints0.size());
+    // M-RoPE: 4 positions per row (RopeConfig::mrope_sections).
+    const bool multi = c.rope.mrope();
+    const int64_t m = static_cast<int64_t>(c.ints0.size()) / (multi ? 4 : 1);
     ggml_tensor* x3 = ggml_reshape_3d(ctx_, x, c.i1, c.i0, m);
-    ggml_tensor* pos = input(InKind::kPositions, GGML_TYPE_I32, m, 1);
+    ggml_tensor* pos = input(InKind::kPositions, GGML_TYPE_I32, multi ? 4 * m : m, 1);
     ggml_tensor* factors = nullptr;
     if (c.freq != nullptr) {
       factors = input(InKind::kConst, GGML_TYPE_F32, c.rope.dim / 2, 1);
       Input& in = g_.inputs.back();
       if (in.t == factors && in.constant.empty()) in.constant.assign(c.freq, c.freq + c.rope.dim / 2);
+    }
+    if (multi) {
+      if (c.rope.style != RopeStyle::kHalfSplit) return Unsupported("M-RoPE with interleaved pairs");
+      int sections[4];
+      for (int i = 0; i < 4; ++i) sections[i] = c.rope.mrope_sections[i];
+      const int mode = c.rope.mrope_interleaved ? GGML_ROPE_TYPE_IMROPE : GGML_ROPE_TYPE_MROPE;
+      ggml_tensor* y = ggml_rope_multi(ctx_, x3, pos, factors, c.rope.dim, sections, mode,
+                                       static_cast<int>(c.rope.original_context), c.rope.freq_base, freq_scale,
+                                       ext_factor, c.rope.attn_factor,
+                                       ext_factor != 0.0f ? c.rope.yarn_beta_fast : 0.0f,
+                                       ext_factor != 0.0f ? c.rope.yarn_beta_slow : 0.0f);
+      return write(c.a, ggml_reshape_2d(ctx_, y, static_cast<int64_t>(c.i0) * c.i1, m));
     }
     const int mode = c.rope.style == RopeStyle::kHalfSplit ? GGML_ROPE_TYPE_NEOX : 0;
     ggml_tensor* y = ggml_rope_ext(ctx_, x3, pos, factors, c.rope.dim, mode, static_cast<int>(c.rope.original_context),

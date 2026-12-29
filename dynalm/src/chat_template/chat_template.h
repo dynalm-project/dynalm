@@ -21,9 +21,14 @@
 
 namespace dynalm {
 
+// Where an image goes in message content (llama.cpp's default media marker).
+inline constexpr std::string_view kMediaMarker = "<__media__>";
+
 struct ChatMessage {
   std::string role;  // "system" | "user" | "assistant"
   std::string content;
+  // Encoded images (PNG, JPEG, ...), one per kMediaMarker in `content`, in order.
+  std::vector<std::string> images;
 };
 
 enum class ChatFormat {

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 
+#include "audio/cohere.h"
 #include "audio/parakeet.h"
 #include "audio/whisper.h"
 #include "dynacore/hardware/cpu_info.h"
@@ -25,8 +26,12 @@ Result<std::unique_ptr<SpeechModel>> load_speech_model(const std::string& path, 
     ENGINE_ASSIGN_OR_RETURN(std::unique_ptr<ParakeetModel> m, ParakeetModel::load(path, threads));
     return std::unique_ptr<SpeechModel>(std::move(m));
   }
+  if (is_cohere_transcribe_path(path)) {
+    ENGINE_ASSIGN_OR_RETURN(std::unique_ptr<CohereTranscribeModel> m, CohereTranscribeModel::load(path, threads));
+    return std::unique_ptr<SpeechModel>(std::move(m));
+  }
   return InvalidArgument(path + " is not a speech-to-text model (a whisper.cpp ggml-*.bin file, or a Parakeet TDT "
-                         "folder with config.json, model.safetensors and tokenizer.json)");
+                         "or Cohere Transcribe folder with config.json, model.safetensors and tokenizer.json)");
 }
 
 json::Value transcript_json(const Transcript& t, bool verbose) {

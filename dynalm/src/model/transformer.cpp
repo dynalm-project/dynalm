@@ -832,6 +832,7 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
   backend_.matmul(xn, L.idx_k, nullptr, kr);
   const TensorView pool = rows_of(idx_pool_, m);
   idx_pool_pos_.clear();
+  idx_pool_media_.clear();
   bool need = false;
   int64_t r0 = 0, n_new = 0;
   for (size_t si = 0; si < seqs.size(); ++si) {
@@ -854,6 +855,7 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
         out[d] = sum * (1.0f / static_cast<float>(kp));
       }
       idx_pool_pos_.push_back(static_cast<int32_t>(b * kp));  // rotated to the block's first position
+      if (rope.mrope()) idx_pool_media_.push_back(sb.media);
     }
     for (int64_t i = 0; i < n; ++i) need = need || (sb.start_pos + i + 1) / kp > top;
     r0 += n;
@@ -861,7 +863,20 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
   if (n_new > 0) {
     const TensorView fresh = rows_of(idx_pool_, n_new);
     backend_.rms_norm(fresh, L.idx_k_norm, c.norm_eps, fresh);
-    backend_.rope(fresh, 1, static_cast<int32_t>(hd), idx_pool_pos_, rope, freq_factors);
+    if (rope.mrope()) {
+      // M-RoPE: the block's first token's (t, h, w) position, as llama.cpp's
+      // pooled keys (an image row's own position, text (p, p, p)).
+      const size_t nb = idx_pool_pos_.size();
+      std::vector<int32_t> p4(4 * nb);
+      for (size_t i = 0; i < nb; ++i) {
+        int32_t q[4];
+        MediaInput::rope_position(idx_pool_media_[i], idx_pool_pos_[i], q);
+        for (size_t s = 0; s < 4; ++s) p4[s * nb + i] = q[s];
+      }
+      backend_.rope(fresh, 1, static_cast<int32_t>(hd), p4, rope, freq_factors);
+    } else {
+      backend_.rope(fresh, 1, static_cast<int32_t>(hd), idx_pool_pos_, rope, freq_factors);
+    }
     int64_t j = 0;
     for (size_t si = 0; si < seqs.size(); ++si) {
       std::vector<float>& pk = batch_rec_[si]->idx_pool[qi];
@@ -879,7 +894,8 @@ bool Transformer::qsa_select(int l, const Layer& L, const TensorView& xn, std::s
   backend_.matmul(xn, L.idx_q, nullptr, qv);
   const TensorView qh = view2d(qv.data(), m * nh, hd, hd * 4);
   backend_.rms_norm(qh, L.idx_q_norm, c.norm_eps, qh);
-  backend_.rope(qv, static_cast<int32_t>(nh), static_cast<int32_t>(hd), positions, rope, freq_factors);
+  backend_.rope(qv, static_cast<int32_t>(nh), static_cast<int32_t>(hd),
+                rope.mrope() ? std::span<const int32_t>(batch_rope_pos_) : positions, rope, freq_factors);
 
   int32_t longest = 0;
   for (int32_t p : positions) longest = std::max(longest, p + 1);
@@ -1573,6 +1589,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   batch_seq_.clear();
   batch_seq_len_.clear();
   logit_rows_.clear();
+  media_rows_.clear();
   const int32_t bs = cache.geometry().block_size;
   for (size_t si = 0; si < seqs.size(); ++si) {
     const SeqBatch& sb = seqs[si];
@@ -1590,6 +1607,15 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       batch_tokens_.push_back(t);
       batch_pos_.push_back(sb.start_pos + static_cast<int32_t>(i));
       batch_seq_.push_back(static_cast<int32_t>(si));
+      if (sb.media != nullptr) {
+        if (const float* row = sb.media->row(batch_pos_.back())) {
+          media_rows_.emplace_back(static_cast<int64_t>(batch_tokens_.size()) - 1, row);
+        }
+      }
+    }
+    if (sb.media != nullptr && sb.media->width != c.input_embedding_width()) {
+      return InvalidArgument("forward: image rows have " + std::to_string(sb.media->width) + " values, the model takes " +
+                             std::to_string(c.input_embedding_width()));
     }
     batch_seq_len_.push_back(static_cast<int32_t>(sb.tokens.size()));
     if (sb.want_logits && !do_embed) {
@@ -1601,6 +1627,24 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     }
   }
   if (batch_tokens_.empty()) return InvalidArgument("forward: empty batch");
+  // Image rows are written on the host, into device memory that lives there
+  // (the CPU device, or the recorder over it after a sync point).
+  if (!media_rows_.empty() && backend_.device().type != DeviceType::kCpu) {
+    return Unsupported("image input runs on the CPU only");
+  }
+  if (c.rope.mrope()) {
+    // Section-major: [t of every row][h ...][w ...][e ...].
+    const size_t n = batch_pos_.size();
+    batch_rope_pos_.resize(4 * n);
+    size_t r = 0;
+    for (const SeqBatch& sb : seqs) {
+      for (size_t i = 0; i < sb.tokens.size(); ++i, ++r) {
+        int32_t p4[4];
+        MediaInput::rope_position(sb.media, batch_pos_[r], p4);
+        for (size_t s = 0; s < 4; ++s) batch_rope_pos_[s * n + r] = p4[s];
+      }
+    }
+  }
   if (c.delta_net.enabled()) ENGINE_RETURN_IF_ERROR(bind_recurrent_states(seqs));
   if (c.ple.enabled()) ple_hash(seqs);
   if (!do_embed && logits.size() != logit_rows_.size() * static_cast<size_t>(c.vocab_size)) {
@@ -1662,6 +1706,11 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     backend_.add(x, xn, x);
   }
   if (present(token_embd_norm_)) norm(x, token_embd_norm_, token_embd_norm_b_, x);
+  // Image rows replace the token embeddings (unscaled, as llama.cpp feeds them).
+  if (!media_rows_.empty()) backend_.synchronize();
+  for (const auto& [r, row] : media_rows_) {
+    std::copy_n(row, c.hidden_size, reinterpret_cast<float*>(static_cast<std::byte*>(x.data()) + r * x.stride(0)));
+  }
   // Hyper-connections: every residual stream starts as the embedding; the
   // blocks then read and write the streams (hc_mix / hc_combine), not x.
   const bool hc = c.hyper.enabled();
@@ -1687,6 +1736,17 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   if (n_cap > 0) captured_.assign(static_cast<size_t>(m * n_cap * c.hidden_size), 0.0f);
   for (int l = 0; l < c.num_layers; ++l) {
     const Layer& L = layers_[static_cast<size_t>(l)];
+
+    // Deepstack (Qwen3-VL): slice l of an image row is added to the output of
+    // layer l - 1 (text rows add zeros, so they are skipped).
+    if (l >= 1 && l <= c.deepstack_layers && !media_rows_.empty()) {
+      backend_.synchronize();
+      for (const auto& [r, row] : media_rows_) {
+        auto* xr = reinterpret_cast<float*>(static_cast<std::byte*>(x.data()) + r * x.stride(0));
+        const float* ds = row + static_cast<int64_t>(l) * c.hidden_size;
+        for (int64_t i = 0; i < c.hidden_size; ++i) xr[i] += ds[i];
+      }
+    }
 
     // EAGLE-3 features: the residual stream entering this layer.
     for (int64_t j = 0; j < n_cap; ++j) {
@@ -1764,8 +1824,9 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       }
       const RopeConfig& rope = c.layer_rope(l);
       if (rope.style != RopeStyle::kNone) {
-        backend_.rope(q, c.num_heads, c.head_dim, positions, rope, freq_factors);
-        backend_.rope(k, c.num_kv_heads, c.head_dim, positions, rope, freq_factors);
+        const std::span<const int32_t> rope_pos = rope.mrope() ? std::span<const int32_t>(batch_rope_pos_) : positions;
+        backend_.rope(q, c.num_heads, c.head_dim, rope_pos, rope, freq_factors);
+        backend_.rope(k, c.num_kv_heads, c.head_dim, rope_pos, rope, freq_factors);
       }
       mark(ForwardOp::kRope);
 

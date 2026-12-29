@@ -8,6 +8,7 @@
 
 #include "api/json.h"
 #include "audio/wav.h"
+#include "audio/cohere.h"
 #include "audio/parakeet.h"
 #include "audio/speech_model.h"
 #include "audio/whisper.h"
@@ -24,17 +25,18 @@ void usage() {
                "  <model>              a Whisper model in whisper.cpp's format, for example\n"
                "                       https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin,\n"
                "                       or a Parakeet TDT folder (config.json, model.safetensors, tokenizer.json), for\n"
-               "                       example a download of nvidia/parakeet-tdt-0.6b-v3\n"
+               "                       example a download of nvidia/parakeet-tdt-0.6b-v3, or a Cohere Transcribe folder\n"
+               "                       (CohereLabs/cohere-transcribe-2.0)\n"
                "  <audio.wav>          WAV (PCM or float, any rate and channel count; resampled to 16 kHz mono)\n"
-               "  --language CODE      Whisper: en, de, ... or auto (default: auto; Parakeet detects it)\n"
+               "  --language CODE      en, de, ... or auto (default: auto; Parakeet always detects it)\n"
                "  --translate          translate to English\n"
                "  --no-fallback        greedy only: no re-decoding of failed windows at higher temperatures\n"
                "  --format FORMAT      text (default), json or verbose_json (segments with times)\n"
                "  --threads N          CPU threads (default: the performance cores)\n"
                "  --dump-mel FILE      write the model's input features (float32) and exit: Whisper [mels][frames],\n"
-               "                       Parakeet [frames][mels]\n"
+               "                       Parakeet and Cohere [frames][mels]\n"
                "  --dump-encoder FILE  write the encoder output (float32) and exit: Whisper's first 30 s window,\n"
-               "                       Parakeet's whole recording\n");
+               "                       Parakeet's whole recording, Cohere's (audio up to 30 s)\n");
 }
 
 bool write_f32(const std::string& path, const std::vector<float>& v) {
@@ -109,6 +111,21 @@ int cmd_transcribe(std::span<const std::string_view> args) {
     if (!dump_mel.empty() && !write_f32(dump_mel, feat)) return 1;
     if (!dump_enc.empty()) {
       auto enc = pk->encode(feat, frames);
+      if (!enc.ok()) {
+        std::fprintf(stderr, "dynalm transcribe: %s\n", enc.status().message().c_str());
+        return 1;
+      }
+      if (!write_f32(dump_enc, *enc)) return 1;
+    }
+    return 0;
+  }
+  if (auto* co = dynamic_cast<audio::CohereTranscribeModel*>(model->get()); co != nullptr && (!dump_mel.empty() || !dump_enc.empty())) {
+    int frames = 0;
+    const std::vector<float> feat = co->features(samples, &frames);
+    std::fprintf(stderr, "features: %d frames\n", frames);
+    if (!dump_mel.empty() && !write_f32(dump_mel, feat)) return 1;
+    if (!dump_enc.empty()) {
+      auto enc = co->encode(feat, frames);
       if (!enc.ok()) {
         std::fprintf(stderr, "dynalm transcribe: %s\n", enc.status().message().c_str());
         return 1;
