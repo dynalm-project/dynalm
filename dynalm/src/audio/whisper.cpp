@@ -589,10 +589,18 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
     return InvalidArgument("this Whisper model is English-only");
   }
 
+  // Timestamp tokens (whisper-cli without -nt), except on the first distilled
+  // models, which whisper.cpp always decodes without them.
+  const bool ts = opts.timestamps && !(hp.n_text_layer == 2 && hp.n_vocab != 51866);
+  constexpr int kWindow = 100 * kWhisperChunkSeconds;  // mel frames (10 ms) per window
+  const auto audio_len = static_cast<int>(100LL * static_cast<int64_t>(pcm.size()) / kSampleRate);
+  // The first timestamp is at most 1 s (whisper.cpp's max_initial_ts): 30 s / n_audio_ctx per step.
+  const auto max_initial_tid = static_cast<int32_t>(std::lround(1.0 / (static_cast<double>(kWhisperChunkSeconds) / hp.n_audio_ctx)));
+
   std::vector<float> enc_out, logits, logprobs;
   std::vector<int32_t> prompt_past;
   std::mt19937 rng(0);  // sampling at t > 0, seeded as whisper.cpp
-  for (int seek = 0; seek + kDeltaMin < seek_end; seek += 100 * kWhisperChunkSeconds) {
+  for (int seek = 0, seek_next = 0; seek + kDeltaMin < seek_end; seek = seek_next) {
     if (seek > 0 && seek + 500 >= seek_end) prompt_past.clear();
     t0 = std::chrono::steady_clock::now();
     ENGINE_RETURN_IF_ERROR(encode_window(mel.data, mel.n_len, seek, enc_out));
@@ -623,7 +631,7 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
       prompt.push_back(tok_sot + 1 + lang_id);
       prompt.push_back(opts.translate ? tok_translate : tok_transcribe);
     }
-    prompt.push_back(tok_not);
+    if (!ts) prompt.push_back(tok_not);
     const size_t n_init = prompt.size() - n_ctx_prompt;
 
     decode(prompt, 0, logits);
@@ -636,30 +644,76 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
     // prompt's KV stays in place, so attempts restart from its logits.
     struct Attempt {
       std::vector<int32_t> out;
+      std::vector<int32_t> tid;  // per token: itself if a timestamp, else the most likely timestamp
       double sum_logprob = 0;
+      int seek_delta = kWindow;  // the window advance found from timestamp tokens
       bool failed = false;
       double score() const { return out.empty() ? -kInf : sum_logprob / static_cast<double>(out.size()); }
     };
     auto attempt = [&](float temp) {
       Attempt a;
+      std::vector<float> lps;
       logits = first_logits;
       int32_t n_past = n_prompt;
-      bool ended = false;
+      bool ended = false, has_ts = false;
+      int32_t result_len = 0;
       for (int32_t i = 0; i < n_max; ++i) {
         if (temp > 0.0f) {
           for (float& l : logits) l /= temp;
         }
-        // whisper.cpp's filters for decoding without timestamps.
+        // whisper.cpp's logit filters (whisper_process_logits).
         if (a.out.empty()) {
           logits[static_cast<size_t>(tok_eot)] = -kInf;
           if (tok_space >= 0) logits[static_cast<size_t>(tok_space)] = -kInf;
         }
-        for (int32_t t = tok_beg; t < hp.n_vocab; ++t) logits[static_cast<size_t>(t)] = -kInf;
+        if (!ts) {
+          for (int32_t t = tok_beg; t < hp.n_vocab; ++t) logits[static_cast<size_t>(t)] = -kInf;
+        }
         for (int32_t t : {tok_not, tok_sot, tok_nosp, tok_solm, tok_translate, tok_transcribe, tok_prev}) {
           logits[static_cast<size_t>(t)] = -kInf;
         }
         for (int32_t l = 0; l < n_languages; ++l) logits[static_cast<size_t>(tok_sot + 1 + l)] = -kInf;
+        if (ts) {
+          // Timestamps come in pairs, except directly before the end of text.
+          const size_t n = a.out.size();
+          const bool last_ts = n > 0 && a.out[n - 1] >= tok_beg;
+          const bool penult_ts = n < 2 || a.out[n - 2] >= tok_beg;
+          if (last_ts) {
+            const int32_t lo = penult_ts ? tok_beg : 0, hi = penult_ts ? hp.n_vocab : tok_eot;
+            for (int32_t t = lo; t < hi; ++t) logits[static_cast<size_t>(t)] = -kInf;
+          }
+          if (n == 0) {
+            for (int32_t t = tok_beg + max_initial_tid + 1; t < hp.n_vocab; ++t) logits[static_cast<size_t>(t)] = -kInf;
+          }
+          // Timestamps only move forward.
+          if (has_ts) {
+            for (int32_t t = tok_beg; t < std::min(tok_beg + a.seek_delta / 2, hp.n_vocab); ++t) logits[static_cast<size_t>(t)] = -kInf;
+          }
+        }
         log_softmax(logits, logprobs);
+        int32_t tid = tok_beg;
+        if (ts) {
+          // When all timestamps together are likelier than any text token, emit a timestamp.
+          float ts_max = -kInf, text_max = -kInf;
+          for (int32_t t = tok_beg; t < hp.n_vocab; ++t) {
+            if (logprobs[static_cast<size_t>(t)] > ts_max) {
+              ts_max = logprobs[static_cast<size_t>(t)];
+              tid = t;
+            }
+          }
+          for (int32_t t = 0; t < tok_beg; ++t) text_max = std::max(text_max, logprobs[static_cast<size_t>(t)]);
+          float ts_logprob = -kInf;
+          if (ts_max > -kInf) {
+            double sum = 0;
+            for (int32_t t = tok_beg; t < hp.n_vocab; ++t) {
+              if (logprobs[static_cast<size_t>(t)] > -kInf) sum += std::exp(logprobs[static_cast<size_t>(t)] - ts_max);
+            }
+            ts_logprob = static_cast<float>(std::log(sum)) + ts_max;
+          }
+          if (ts_logprob > text_max) {
+            for (int32_t t = 0; t < tok_beg; ++t) logprobs[static_cast<size_t>(t)] = -kInf;
+          }
+        }
         int32_t tok = 0;
         if (temp > 0.0f) {
           std::vector<double> probs(logprobs.size());
@@ -669,9 +723,38 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
         } else {
           tok = static_cast<int32_t>(std::max_element(logprobs.begin(), logprobs.end()) - logprobs.begin());
         }
-        a.sum_logprob += logprobs[static_cast<size_t>(tok)];
+        lps.push_back(logprobs[static_cast<size_t>(tok)]);
         a.out.push_back(tok);
-        if (tok == tok_eot) {
+        a.tid.push_back(tok >= tok_beg ? tok : tid);
+        if (ts) {
+          // whisper.cpp's window update from timestamp tokens.
+          if (tok > tok_beg) {
+            const int delta = 2 * (tok - tok_beg);
+            if (has_ts && a.seek_delta > delta && result_len < i) {
+              a.failed = true;  // went back in time
+              break;
+            }
+            a.seek_delta = delta;
+            result_len = i + 1;
+            has_ts = true;
+          }
+          if (tok == tok_eot || (has_ts && seek + a.seek_delta + kDeltaMin >= seek_end)) {
+            if (result_len == 0) {
+              if (seek + a.seek_delta + kDeltaMin >= seek_end) {
+                result_len = i + 1;
+              } else {
+                a.failed = true;
+                break;
+              }
+            }
+            ended = true;
+            break;
+          }
+          if (i == n_max - 1 && (result_len == 0 || a.seek_delta < kWindow / 2)) {
+            a.failed = true;  // stuck in a repetition loop
+            break;
+          }
+        } else if (tok == tok_eot) {
           ended = true;
           break;
         }
@@ -679,9 +762,19 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
         decode({&tok, 1}, n_past, logits);
         ++n_past;
       }
-      // whisper.cpp's failure tests: no end of text within n_max tokens, or the
-      // last 32 tokens repeat (entropy < 2.4).
-      a.failed = !ended;
+      if (ts) {
+        // The tokens up to the last timestamp count (all of them when the decode failed).
+        if (!a.failed) {
+          a.out.resize(static_cast<size_t>(result_len));
+          a.tid.resize(static_cast<size_t>(result_len));
+          lps.resize(static_cast<size_t>(result_len));
+        }
+      } else {
+        // whisper.cpp's failure test without timestamps: no end of text within n_max tokens.
+        a.failed = !ended;
+      }
+      for (float lp : lps) a.sum_logprob += lp;
+      // Also failed: the last 32 tokens repeat (entropy < 2.4).
       if (!a.failed && a.out.size() > 32) {
         std::map<int32_t, int> counts;
         for (size_t j = a.out.size() - 32; j < a.out.size(); ++j) ++counts[a.out[j]];
@@ -718,19 +811,48 @@ Result<Transcript> WhisperModel::Impl::transcribe(std::span<const float> pcm, co
     const bool silent = no_speech > 0.6f && best.score() < -1.0;
     std::vector<int32_t> past(prompt.begin() + (n_ctx_prompt > 0 ? 1 : 0), prompt.end() - static_cast<std::ptrdiff_t>(n_init));
     prompt_past = std::move(past);
+    seek_next = seek + kWindow;
     if (!silent) {
       prompt_past.insert(prompt_past.end(), out.begin(), out.end());
-      TranscriptSegment seg;
-      seg.start = seek / 100.0;
-      seg.end = std::min(seek + 100 * kWhisperChunkSeconds, seek_end) / 100.0;
       for (int32_t t : out) {
-        if (t < tok_eot) {
-          seg.text += vocab[static_cast<size_t>(t)];
-          ++tr.tokens;
+        if (t < tok_eot) ++tr.tokens;
+      }
+    }
+    if (!ts) {
+      if (!silent) {
+        TranscriptSegment seg;
+        seg.start = seek / 100.0;
+        seg.end = std::min(seek + kWindow, seek_end) / 100.0;
+        for (int32_t t : out) {
+          if (t < tok_eot) seg.text += vocab[static_cast<size_t>(t)];
+        }
+        if (!seg.text.empty()) tr.segments.push_back(std::move(seg));
+      }
+      continue;
+    }
+    // Segments between timestamp tokens (whisper_full_with_state), in 10 ms units.
+    if (!silent && !out.empty()) {
+      auto ts_at = [&](size_t i) { return seek + 2 * (best.tid[i] - tok_beg); };
+      int seg_t0 = ts_at(0);
+      std::string text;
+      for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] < tok_eot) text += vocab[static_cast<size_t>(out[i])];
+        if (out[i] > tok_beg) {
+          const int t1 = std::min(ts_at(i), audio_len);
+          if (!text.empty()) tr.segments.push_back({std::min(seg_t0, t1) / 100.0, t1 / 100.0, text});
+          text.clear();
+          seg_t0 = t1;
+          while (i + 1 < out.size() && out[i + 1] > tok_beg) seg_t0 = ts_at(++i);
         }
       }
-      if (!seg.text.empty()) tr.segments.push_back(std::move(seg));
+      const int t1 = std::min(seek + best.seek_delta, audio_len);
+      if (!text.empty()) tr.segments.push_back({std::min(seg_t0, t1) / 100.0, t1 / 100.0, text});
     }
+    // A window ending in a single timestamp is done as a whole; otherwise the
+    // next one starts at the last timestamp.
+    const size_t n = out.size();
+    const bool single_ts_ending = n > 1 && out[n - 2] < tok_beg && out[n - 1] > tok_beg;
+    seek_next = seek + (single_ts_ending ? std::min(seek_end - seek, kWindow) : best.seek_delta);
   }
   tr.language = lang_id >= 0 ? std::string(kLanguages[lang_id]) : "en";
   for (const TranscriptSegment& s : tr.segments) tr.text += s.text;

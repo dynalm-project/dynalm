@@ -361,6 +361,43 @@ void test_tiny_whisper() {
   auto tr = (*model)->transcribe(pcm, {});
   check(tr.ok(), "transcribe on the tiny model: " + tr.status().to_string());
   if (tr.ok()) check(tr->language == "en" && tr->tokens <= m.n_text_ctx, "transcript bounded by the text context");
+  check(tr.ok() && tr->words.empty() && !(*model)->word_timestamps(), "Whisper has no word times");
+  {
+    // With timestamp tokens, on a tiny model with 3 decoder layers (whisper.cpp decodes 2-layer
+    // distilled models without timestamps) and room for 28 tokens per window.
+    TinyWhisper m3;
+    m3.dec_layers = 3;
+    m3.n_text_ctx = 64;
+    const std::vector<uint8_t> b3 = tiny_whisper(m3);
+    const auto p3 = std::filesystem::temp_directory_path() / "dynalm_tiny_whisper_ts.bin";
+    std::ofstream(p3, std::ios::binary).write(reinterpret_cast<const char*>(b3.data()), static_cast<std::streamsize>(b3.size()));
+    auto m3l = audio::WhisperModel::load(p3.string(), 2);
+    check(m3l.ok(), "tiny 3-layer Whisper loads");
+    if (m3l.ok()) {
+      audio::TranscribeOptions tso;
+      tso.timestamps = true;
+      std::vector<float> pcm3(48000);
+      for (float& v : pcm3) v = 0.1f * nd(rng);
+      auto tt = (*m3l)->transcribe(pcm3, tso);
+      check(tt.ok(), "transcribe with timestamps on the tiny model: " + tt.status().to_string());
+      if (tt.ok()) {
+        bool ordered = true;
+        double prev = 0;
+        std::string joined;
+        for (const audio::TranscriptSegment& sg : tt->segments) {
+          ordered = ordered && sg.start >= prev - 1e-9 && sg.end >= sg.start && sg.end <= 3.0 + 1e-9;
+          prev = sg.start;
+          joined += sg.text;
+        }
+        check(ordered, "timestamped segments ordered and within the 3 s of audio (" + std::to_string(tt->segments.size()) +
+                           " segments, " + std::to_string(tt->tokens) + " tokens)");
+        check(joined.find(tt->text) != std::string::npos, "the text is the segments' text");
+      }
+      auto nt = (*m3l)->transcribe(pcm3, {});
+      check(nt.ok() && nt->segments.size() <= 1, "without timestamps: one segment per 30 s window");
+    }
+    std::filesystem::remove(p3);
+  }
   check(!(*model)->transcribe(std::vector<float>(800, 0.0f), {}).ok(), "50 ms of audio is too short");
   audio::TranscribeOptions de;
   de.language = "de";
@@ -568,11 +605,74 @@ void test_tiny_parakeet() {
     check(tr->text.find("<blank>") == std::string::npos && tr->text.find("<unk>") == std::string::npos,
           "special tokens do not print");
   }
+  if (tr.ok()) {
+    bool ok = (*loaded)->word_timestamps();
+    double prev = 0;
+    for (const audio::TranscriptWord& w : tr->words) {
+      ok = ok && !w.word.empty() && w.start >= prev - 1e-9 && w.end >= w.start && w.end <= tr->audio_seconds + 1e-9 &&
+           tr->text.find(w.word) != std::string::npos;
+      prev = w.start;
+    }
+    check(ok, "Parakeet words in order, inside the audio, from the text (" + std::to_string(tr->words.size()) + " words)");
+    check(tr->words.empty() == tr->segments.empty(), "Parakeet segments come from the words");
+  }
   audio::TranscribeOptions tro;
   tro.translate = true;
   check(!(*loaded)->transcribe(pcm, tro).ok(), "Parakeet refuses translation");
   check(!(*loaded)->transcribe(std::vector<float>(100, 0.0f), {}).ok(), "too-short audio is an error");
   std::filesystem::remove_all(dir);
+}
+
+// TDT token frames to word and segment times (transformers' ParakeetProcessor + NeMo grouping).
+void test_tdt_timestamps() {
+  const std::string m = "\xE2\x96\x81";
+  const std::vector<audio::TdtToken> toks = {
+      {m + "And", 3, 2}, {m + "so", 6, 1}, {",", 9, 1}, {m + "my", 10, 1}, {m + "fel", 12, 1}, {"low", 13, 2},
+      {".", 20, 0},      {"", 21, 1},      {m + "Ask", 25, 3}, {"?", 30, 1}, {m, 31, 1},
+  };
+  std::vector<audio::TranscriptWord> words;
+  std::vector<audio::TranscriptSegment> segs;
+  audio::tdt_timestamps(toks, 0.08, words, segs);
+  auto near = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+  check(words.size() == 5, "TDT: 5 words (" + std::to_string(words.size()) + ")");
+  if (words.size() == 5) {
+    check(words[0].word == "And" && near(words[0].start, 0.24) && near(words[0].end, 0.40), "TDT: word spans [frame, frame + duration)");
+    // The comma is pinned to the end of "so" (7 x 0.08), so "so," keeps its span.
+    check(words[1].word == "so," && near(words[1].start, 0.48) && near(words[1].end, 0.56), "TDT: punctuation takes the previous end");
+    check(words[3].word == "fellow." && near(words[3].start, 0.96) && near(words[3].end, 1.20), "TDT: subword pieces join one word");
+    check(words[4].word == "Ask?" && near(words[4].start, 2.00) && near(words[4].end, 2.24), "TDT: question mark pinned");
+  }
+  check(segs.size() == 2 && segs[0].text == "And so, my fellow." && near(segs[0].start, 0.24) && near(segs[0].end, 1.20) &&
+            segs[1].text == "Ask?" && near(segs[1].start, 2.00),
+        "TDT: sentences end at . ? !");
+  audio::tdt_timestamps({}, 0.08, words, segs);
+  check(words.empty() && segs.empty(), "TDT: no tokens, no times");
+}
+
+void test_timestamp_formats() {
+  check(audio::format_timestamp(3661.5, ',') == "01:01:01,500" && audio::format_timestamp(0.0004, '.') == "00:00:00.000" &&
+            audio::format_timestamp(-1, '.') == "00:00:00.000" && audio::format_timestamp(59.9996, '.') == "00:01:00.000",
+        "format_timestamp");
+  audio::Transcript t;
+  t.text = "Hello there. Bye.";
+  t.language = "en";
+  t.audio_seconds = 4;
+  t.segments = {{0.0, 1.5, " Hello there."}, {1.5, 3.25, " Bye."}};
+  t.words = {{0.0, 0.5, "Hello"}, {0.6, 1.5, "there."}, {1.5, 3.25, "Bye."}};
+  check(audio::transcript_srt(t) == "1\n00:00:00,000 --> 00:00:01,500\nHello there.\n\n2\n00:00:01,500 --> 00:00:03,250\nBye.\n\n",
+        "srt output");
+  check(audio::transcript_vtt(t) == "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello there.\n\n00:00:01.500 --> 00:00:03.250\nBye.\n\n",
+        "vtt output");
+  check(audio::transcript_lines(t) == "[00:00:00.000 --> 00:00:01.500]  Hello there.\n[00:00:01.500 --> 00:00:03.250]  Bye.\n",
+        "timestamp lines");
+  const json::Value plain = audio::transcript_json(t, true);
+  const json::Value withw = audio::transcript_json(t, true, true);
+  check(plain.find("words") == nullptr && plain.find("segments")->as_array().size() == 2, "verbose_json: words only when asked");
+  const json::Value* ws = withw.find("words");
+  check(ws != nullptr && ws->as_array().size() == 3 && ws->as_array()[1].find("word")->as_string() == "there." &&
+            std::fabs(ws->as_array()[1].find("start")->as_number() - 0.6) < 1e-12,
+        "verbose_json: words with word, start, end");
+  check(audio::transcript_json(t, false, true).find("words") == nullptr, "json: no words");
 }
 
 // Values from PyTorch 2.16: torch.randn(n, generator=torch.Generator().manual_seed(n)).
@@ -795,6 +895,8 @@ int main() {
   test_tiny_whisper();
   test_tiny_parakeet();
   test_tiny_cohere();
+  test_tdt_timestamps();
+  test_timestamp_formats();
   if (failures != 0) {
     std::fprintf(stderr, "%d of %d audio checks failed\n", failures, checks);
     return 1;

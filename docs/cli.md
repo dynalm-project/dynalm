@@ -350,12 +350,29 @@ quietest point, as the model's processor does.
 | `--language CODE` | Whisper: `en`, `de`, ... or `auto` (default: detect from the first 30 s) |
 | `--translate` | Whisper: translate to English |
 | `--no-fallback` | greedy only: do not decode failed windows again at higher temperatures (`whisper-cli -nf`) |
-| `--format FORMAT` | `text` (default), `json` or `verbose_json` (segments with times) |
+| `--format FORMAT` | `text` (default), `json`, `verbose_json` (segments with start and end times; Parakeet adds `words`), `srt` or `vtt` (subtitles) |
+| `--timestamps` | print one `[00:00:00.000 --> 00:00:10.400]  text` line per segment instead of the plain text |
 | `--threads N` | CPU threads (default: the performance cores) |
 
 Decoding follows whisper.cpp without timestamps and beam search (`whisper-cli -nt -bs 1`): 30 s
 windows, the previous windows' text as the prompt, the same token filters, and the same temperature
-fallback (a window that loops or is unlikely is decoded again at 0.2 ... 1.0, best of 5). Use q8_0
+fallback (a window that loops or is unlikely is decoded again at 0.2 ... 1.0, best of 5).
+
+**Timestamps.** `--timestamps`, `--format verbose_json`, `srt` and `vtt` give each segment a start
+and end time. Whisper then decodes with its timestamp tokens (`<|0.00|>` ... `<|30.00|>`, 20 ms
+steps) as `whisper-cli` does without `-nt`: segments run between timestamp tokens, and the next
+window starts at the last timestamp instead of a fixed 30 s, so the text can differ slightly from
+the plain `text` output. Parakeet times every token from the decoder (80 ms encoder frames: 10 ms
+feature hop x 8x subsampling) and gives sentence segments plus per-word times (`words` in
+`verbose_json`), as transformers' `ParakeetProcessor` and NeMo compute them. Cohere Transcribe
+gives one segment per audio chunk (up to 35 s) and no word times. The plain `text` output is
+unchanged.
+
+```bash
+dynalm transcribe ggml-large-v3-turbo-q8_0.bin jfk.wav --timestamps
+# [00:00:00.000 --> 00:00:10.400]  And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.
+dynalm transcribe parakeet-tdt-0.6b-v3 speech.wav --format srt > speech.srt
+``` Use q8_0
 or q5_0 files: f16 weights run on DynaCore's generic kernels, about 4x slower. The timing line
 on stderr gives the real-time factor (processing time / audio length; below 1 is faster than
 real time). `dynalm serve --stt MODEL` serves the same model at

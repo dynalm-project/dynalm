@@ -631,7 +631,8 @@ void Server::Impl::rerank(const httplib::Request& req, httplib::Response& res) {
 }
 
 // OpenAI's audio API: multipart fields file (WAV), model, language, prompt,
-// response_format (json, text, verbose_json), temperature (only 0).
+// response_format (json, text, verbose_json, srt, vtt), timestamp_granularities[]
+// (segment, word; with verbose_json), temperature (only 0).
 void Server::Impl::transcriptions(const httplib::Request& req, httplib::Response& res, bool translate) {
   if (opts.transcriber == nullptr) {
     return send_error(res, 404, "no speech-to-text model loaded (start the server with --stt MODEL)");
@@ -659,8 +660,20 @@ void Server::Impl::transcriptions(const httplib::Request& req, httplib::Response
   if (!req.form.has_file("file")) return fail(400, "missing the 'file' part (the audio)");
   auto field = [&](const char* key) { return req.form.has_field(key) ? req.form.get_field(key) : std::string(); };
   const std::string format = field("response_format").empty() ? "json" : field("response_format");
-  if (format != "json" && format != "text" && format != "verbose_json") {
-    return fail(400, "response_format must be json, text or verbose_json (srt and vtt are not supported yet)");
+  if (format != "json" && format != "text" && format != "verbose_json" && format != "srt" && format != "vtt") {
+    return fail(400, "response_format must be json, text, verbose_json, srt or vtt");
+  }
+  bool want_words = false;
+  for (const char* key : {"timestamp_granularities[]", "timestamp_granularities"}) {
+    for (const std::string& g : req.form.get_fields(key)) {
+      if (g != "word" && g != "segment") return fail(400, "timestamp_granularities must be segment or word");
+      want_words = want_words || g == "word";
+      if (format != "verbose_json") return fail(400, "timestamp_granularities needs response_format verbose_json");
+    }
+  }
+  if (want_words && !opts.transcriber->word_timestamps()) {
+    return fail(400, "word timestamps are not supported by this model (" + std::string(opts.transcriber->family()) +
+                         "); Parakeet TDT has them");
   }
   if (!field("prompt").empty()) return fail(400, "'prompt' is not supported yet");
   if (const std::string t = field("temperature"); !t.empty() && std::atof(t.c_str()) != 0.0) {
@@ -672,6 +685,7 @@ void Server::Impl::transcriptions(const httplib::Request& req, httplib::Response
   audio::TranscribeOptions to;
   to.language = translate ? "auto" : (field("language").empty() ? "auto" : field("language"));
   to.translate = translate;
+  to.timestamps = format == "verbose_json" || format == "srt" || format == "vtt";
   const int64_t t0 = now_ns();
   auto tr = opts.transcriber->transcribe(*pcm, to);
   if (!tr.ok()) {
@@ -681,7 +695,9 @@ void Server::Impl::transcriptions(const httplib::Request& req, httplib::Response
   e2e_ms.observe(static_cast<double>(now_ns() - t0) * 1e-6);
   completion_tokens.inc(static_cast<uint64_t>(tr->tokens));
   if (format == "text") return res.set_content(tr->text + "\n", "text/plain; charset=utf-8");
-  json::Value body = audio::transcript_json(*tr, format == "verbose_json");
+  if (format == "srt") return res.set_content(audio::transcript_srt(*tr), "text/plain; charset=utf-8");
+  if (format == "vtt") return res.set_content(audio::transcript_vtt(*tr), "text/vtt; charset=utf-8");
+  json::Value body = audio::transcript_json(*tr, format == "verbose_json", want_words);
   if (format == "verbose_json" && translate) body.as_object()["task"] = "translate";
   res.set_content(json::dump(body), "application/json");
 }

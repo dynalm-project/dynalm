@@ -12,6 +12,12 @@
   same top token at 12 of 13 positions (text-only control: 0.034), and the greedy description
   matches for its first 12 tokens. The 31B (`gemma4v`) now loads but was not checked. Details:
   [docs/perf/gemma4-vision-12b-2026-12.md](docs/perf/gemma4-vision-12b-2026-12.md).
+- Speech-to-text timestamps: `response_format` `verbose_json` segments with real start and end
+  times, `srt` and `vtt`, and `timestamp_granularities[]=word` (`words`) on
+  `/v1/audio/transcriptions`; `dynalm transcribe --timestamps` and `--format srt|vtt`. Whisper
+  decodes with its timestamp tokens as `whisper-cli` does without `-nt`; Parakeet TDT times each
+  token from its decoder frames (80 ms) and gives word and sentence times as transformers and
+  NeMo do. Cohere Transcribe has chunk-level segments only.
 - `nemochonk` (Mistral 5 Nano Preview 95B-A7B) on the CPU, as llama.cpp b13759's graph: static
   hyper-connections over three residual streams, the gated delta product, NoPE multi-query
   attention with the lightning indexer (top_k tokens past top_k), clamped squared-ReLU FFNs and
