@@ -43,7 +43,7 @@ namespace dynalm {
 
 class ExpertCache {
  public:
-  using Parts = std::array<TensorView, 3>;  // gate, up, down
+  using Parts = std::array<TensorView, 3>;  // gate (empty for ungated experts), up, down
 
   struct Options {
     int64_t budget_bytes = 0;

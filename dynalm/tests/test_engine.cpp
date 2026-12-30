@@ -1104,6 +1104,28 @@ void test_chat_templates() {
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
         "<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nsum<|im_end|>\n");
 
+  // mistral_common v15 (NemoChonk): the strings llama.cpp b13759 renders (/apply-template) for the
+  // model's own template; BOS is the tokenizer's. Same-role messages share one turn.
+  auto v15 = ChatTemplate::from_jinja("{{- '[SYSTEM_PROMPT]' -}}{{- '[MODEL_SETTINGS]' -}}{{- '[THINK]' -}}[INST]");
+  CHECK(v15.ok() && v15->format() == ChatFormat::kMistralV15);
+  const std::vector<ChatMessage> v15_a = {{"system", "Answer in French."},
+                                          {"user", "Hello!"},
+                                          {"assistant", "Bonjour ! Comment puis-je vous aider ?  "},
+                                          {"user", "Count to 12345 by thousands.\nThen stop."}};
+  CHECK(*v15->apply(v15_a, true) ==
+        "[SYSTEM_PROMPT]Answer in French.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}"
+        "[/MODEL_SETTINGS][INST]Hello![/INST]Bonjour ! Comment puis-je vous aider ?</s>"
+        "[INST]Count to 12345 by thousands.\nThen stop.[/INST]");
+  const std::vector<ChatMessage> v15_b = {{"user", "First line."},
+                                          {"user", "Second message, same turn."},
+                                          {"assistant", "Got both."},
+                                          {"system", "New rule: reply in one word."},
+                                          {"user", "Ok?"}};
+  CHECK(*v15->apply(v15_b, true) ==
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]First line.\n\n"
+        "Second message, same turn.[/INST]Got both.</s>[SYSTEM_PROMPT]New rule: reply in one word."
+        "[/SYSTEM_PROMPT][INST]Ok?[/INST]");
+
   // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
   auto gcode = ChatTemplate::from_jinja(
       "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
@@ -1177,6 +1199,9 @@ void test_reasoning(const std::filesystem::path& dir) {
       {"<think>cut off by max_tokens  </th", "cut off by max_tokens  </th", ""},
       {"<think>a < b and </thinker> too</think>ok", "a < b and </thinker> too", "ok"},
       {"<think>x</think>y <think>z</think>", "x", "y <think>z</think>"},  // only a leading block
+      {"[THINK]Compute 5+46.[/THINK]51", "Compute 5+46.", "51"},       // NemoChonk (mistral-v15)
+      {"[THINK]x <think> y[/THINK]\n\nz", "x <think> y", "z"},
+      {"[THIN", "", "[THIN"},
   };
   for (const Case& c : cases) {
     for (size_t piece : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{1000}}) {
@@ -2268,6 +2293,122 @@ void test_qwen4exp(const std::filesystem::path& dir) {
   }
 }
 
+// LFM3 (short convolutions + gated, partly sliding-window attention): the
+// tiny model's logits after a 65-token prompt (past the window of 8 and the
+// convolution's 4 taps) and 8 greedy tokens (decoded one by one: the kept
+// convolution inputs carried across steps; f32 KV) match tools/ref_lfm3.py (fp64); a
+// chunked prefill equals one pass; through the engine (Q8_0): deterministic,
+// chunked == one pass, concurrent == alone, prefix reuse through state
+// checkpoints; graph devices refuse it.
+void test_lfm3(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-lfm3.gguf").string();
+  CHECK(test::write_file(path, test::tiny_lfm3_gguf(11, /*f32_weights=*/true)));
+  // Golden values from: python tools/ref_lfm3.py tiny-lfm3.gguf --steps 8
+  //   --tokens (the bytes of the text below)
+  const std::string text = "Short convolutions carry state; a sliding window of eight tokens.";
+  const std::vector<TokenId> prompt(text.begin(), text.end());
+  const std::vector<TokenId> want_greedy = {46, 46, 175, 175, 133, 44, 231, 224};
+  const std::pair<TokenId, float> want_top[] = {
+      {46, 27.764938f}, {109, 21.704510f}, {91, 19.427254f}, {2, 14.948374f}, {51, 14.532809f}, {16, 14.397667f},
+      {119, 14.340623f}, {158, 13.193670f}, {20, 12.373066f}, {137, 12.029943f}, {41, 11.896234f}, {125, 11.833606f},
+      {199, 11.003856f}, {80, 10.855869f}, {156, 10.585480f}, {251, 10.468306f}, {50, 10.362693f}, {116, 10.205091f},
+      {211, 9.844095f}, {25, 9.250371f}, {180, 9.187497f}, {216, 8.682760f}, {36, 8.607900f}, {252, 8.553132f},
+      {138, 8.464026f}, {134, 8.237284f}, {257, 8.077929f}, {117, 7.763212f}, {113, 7.666531f}, {219, 7.579204f},
+      {212, 7.489488f}, {231, 7.471932f}};
+  const double want_sum = 41.135446, want_sumsq = 11329.850713;
+  CHECK(prompt.size() == 65);
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto mdl = load_model(path);
+  CHECK(mdl.ok());
+  if (!mdl.ok()) {
+    std::fprintf(stderr, "lfm3: %s\n", mdl.status().to_string().c_str());
+    return;
+  }
+  const ModelConfig& mc = (*mdl)->config;
+  auto run = [&](size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto t = Transformer::create(mc, (*mdl)->weights, **dev, 128, 512);
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF32, 16, 128), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;  // 73 positions: 5 blocks of 16
+    for (int i = 0; i < 5; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(mc.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    std::iota(pos.begin(), pos.end(), 0);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, n), std::span(pos).subspan(b, n), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked;
+  std::vector<TokenId> greedy_one, greedy_chunked;
+  run(prompt.size(), one, greedy_one);
+  run(3, chunked, greedy_chunked);
+  double sum = 0, sumsq = 0, worst = 0;
+  for (float v : one) {
+    sum += v;
+    sumsq += static_cast<double>(v) * v;
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one[static_cast<size_t>(id)] - val)));
+  }
+  if (worst > 2e-3 || std::fabs(sum - want_sum) > 1e-2 || greedy_one != want_greedy) {
+    std::fprintf(stderr, "lfm3 vs reference: worst top-32 diff %g, sum %f (want %f), sumsq %f (want %f), greedy",
+                 worst, sum, want_sum, sumsq, want_sumsq);
+    for (TokenId g : greedy_one) std::fprintf(stderr, " %d", g);
+    std::fprintf(stderr, "\n");
+  }
+  CHECK(worst <= 2e-3);
+  CHECK(std::fabs(sum - want_sum) <= 1e-2 && std::fabs(sumsq - want_sumsq) <= 1e-4 * want_sumsq);
+  CHECK(greedy_one == want_greedy && greedy_chunked == want_greedy);
+  for (size_t i = 0; i < one.size(); ++i) CHECK(std::fabs(one[i] - chunked[i]) <= 1e-3f);
+
+  // Through the engine, Q8_0 weights.
+  const std::string q8 = (dir / "tiny-lfm3-q8.gguf").string();
+  CHECK(test::write_file(q8, test::tiny_lfm3_gguf(11, /*f32_weights=*/false)));
+  auto open = [&](DeviceKind dev_kind, int32_t batch) {
+    EngineOptions o;
+    o.model_path = q8;
+    o.backend = dev_kind;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(DeviceKind::kCpu, 0), small = open(DeviceKind::kCpu, 16);
+  CHECK(a.ok() && small.ok());
+  if (!a.ok() || !small.ok()) return;
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta"), long_prompt}) {
+    const Out x = gen(**a, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength);
+    CHECK(z.text == x.text && again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "lfm3");
+  test_recurrent_prefix_reuse(q8, "lfm3");
+  if (ggml_cpu_usable()) {
+    auto g = open(DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // qwen4exp sparse attention (QSA) past the indexer's dense range: the tiny
 // model keeps 2 blocks of 4 tokens (top_k 8), so from position 11 on a token
 // attends to a subset of the earlier ones. Logits after a 54-token prompt (they
@@ -2427,7 +2568,7 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
     const ModelConfig& mc = mdl.config;
     auto t = Transformer::create(mc, mdl.weights, **dev, 64, 512);
     CHECK(t.ok());
-    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 128), **dev);
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF32, 16, 128), **dev);
     CHECK(kv.ok());
     std::vector<int32_t> blocks[2];
     for (auto& b : blocks) {
@@ -2506,6 +2647,123 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
   test_recurrent_prefix_reuse(q8, "qwen4exp-ple");
 }
 
+// NemoChonk (static hyper-connections + gated delta product + NoPE MQA with
+// the lightning indexer + relu2 FFN + latent MoE): the tiny model (f32
+// weights, top_k 8, so the 31-token prompt runs the indexer's selection)
+// matches llama.cpp b13759 (log-probabilities from llama-perplexity
+// --kl-divergence-base on the same tokens); chunked prefill == one pass and
+// == batched; through the engine the text is deterministic; graph devices
+// refuse it.
+void test_nemochonk(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-nemochonk-f32.gguf").string();
+  CHECK(test::write_file(path, test::tiny_nemochonk_gguf()));
+  auto model = load_model(path);
+  if (!model.ok()) std::fprintf(stderr, "nemochonk: %s\n", model.status().to_string().c_str());
+  CHECK(model.ok());
+  const ModelConfig& c = (*model)->config;
+  const NemoChonkConfig& n = c.nemochonk;
+  CHECK(c.num_layers == 4 && n.streams == 3 && n.latent == 16 && n.idx_top_k == 8 && n.idx_heads == 2);
+  CHECK(c.delta_net.recurrent == std::vector<bool>({true, true, false, true}) && c.kv_layers() == 1);
+  CHECK(c.delta_net.householder == 3 && c.delta_net.value_head_dim == 64 && c.delta_net.conv_channels() == 1408);
+  CHECK(n.ffn == std::vector<int64_t>({96, 0, 0, 0}) && n.ffn_exp == std::vector<int64_t>({0, 0, 32, 32}));
+  CHECK(c.rope.style == RopeStyle::kNone && c.num_kv_heads == 1 && (*model)->unmapped_tensors.empty());
+
+  // Golden values: llama.cpp b13759 on this file, CPU, with
+  //   llama-perplexity -f <wiki.test.raw, first 4000 bytes> -c 32 --kl-divergence-base base.bin
+  // chunk 0: its tokens up to the last scored position, and the top-32
+  // log-probabilities there (from base.bin; its encoding resolves 1e-4). Worst
+  // difference seen: 8.6e-4 (on this file llama-perplexity --kl-divergence gives
+  // KL 0.00000 and the same top token for all 60 scored positions).
+  const std::vector<TokenId> prompt = {
+      257, 32, 10, 32, 61, 32, 82, 111, 98, 101, 114, 116, 32, 66, 111, 117,
+      108, 116, 101, 114, 32, 61, 32, 10, 32, 10, 32, 82, 111, 98, 101};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {139, -2.861778f}, {71, -3.017665f}, {37, -3.078032f}, {157, -3.304227f}, {78, -3.428035f}, {80, -3.542106f},
+      {108, -3.766251f}, {5, -3.802635f}, {22, -3.887087f}, {159, -4.128758f}, {56, -4.157967f}, {24, -4.176621f},
+      {201, -4.252258f}, {121, -4.279930f}, {238, -4.289974f}, {149, -4.301863f}, {124, -4.320311f}, {148, -4.354236f},
+      {224, -4.480401f}, {114, -4.583198f}, {228, -4.595087f}, {126, -4.648176f}, {170, -4.671134f}, {252, -4.671134f},
+      {226, -4.687430f}, {44, -4.709158f}, {186, -4.833068f}, {94, -4.854489f}, {219, -4.856538f}, {100, -4.876524f},
+      {211, -4.878471f}, {155, -4.923874f}};
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto t = Transformer::create(c, (*model)->weights, **dev, 64, 512);
+  CHECK(t.ok());
+  // Prefill in chunks of `chunk` tokens, then 8 greedy steps; the logits after the prompt.
+  auto run = [&](size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;
+    for (int i = 0; i < 3; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(c.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = static_cast<int32_t>(i);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t k = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, k), std::span(pos).subspan(b, k), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked;
+  std::vector<TokenId> greedy_one, greedy_chunked;
+  run(prompt.size(), one, greedy_one);
+  run(5, chunked, greedy_chunked);
+  float mx = one[0];
+  for (float v : one) mx = std::max(mx, v);
+  double se = 0;
+  for (float v : one) se += std::exp(static_cast<double>(v - mx));
+  const double lse = mx + std::log(se);
+  double worst = 0;
+  for (const auto& [id, lp] : want_top) {
+    worst = std::max(worst, std::fabs(one[static_cast<size_t>(id)] - lse - lp));
+  }
+  if (worst > 2e-3) std::fprintf(stderr, "nemochonk vs llama.cpp: worst top-32 log-prob diff %g\n", worst);
+  CHECK(worst <= 2e-3);
+  CHECK(greedy_one == greedy_chunked);
+  for (size_t i = 0; i < one.size(); ++i) CHECK(std::fabs(one[i] - chunked[i]) <= 1e-4f);
+
+  auto open = [&](DeviceKind d, int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = d;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(DeviceKind::kCpu, 0), small = open(DeviceKind::kCpu, 16);
+  for (auto* e : {&a, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "nemochonk: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta 12345"), long_prompt}) {
+    const Out x = gen(**a, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength);
+    CHECK(z.text == x.text && again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "nemochonk");
+  test_recurrent_prefix_reuse(path, "nemochonk");
+  if (ggml_cpu_usable()) {
+    auto g = open(DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -2566,6 +2824,11 @@ void test_deepseek_pretokenizers() {
   CHECK(split(seed, "12") == (V{"1", "2"}));
   CHECK(split(tek, "I'm XMLHttp") == (V{"I", "'m", " XMLHttp"}));    // no contraction suffix
   CHECK(split(tek, "a123") == (V{"a", "1", "2", "3"}));
+  // tekken-num3: numbers in right-aligned groups of three digits.
+  const auto tek3 = PreTokenizer::kTekkenNum3;
+  CHECK(*pretokenizer_from_name("tekken-num3") == tek3);
+  CHECK(split(tek3, "a1234567 89 100") == (V{"a", "1", "234", "567", " ", "89", " ", "100"}));
+  CHECK(split(tek3, "I'm 12") == (V{"I", "'m", " ", "12"}));
   // qwen35 / qwen4 (llama.cpp's QWEN35 regex): as qwen2, with marks joining letters.
   const auto q35 = PreTokenizer::kQwen35;
   CHECK(*pretokenizer_from_name("qwen35") == q35 && *pretokenizer_from_name("qwen4") == q35);
@@ -3754,6 +4017,8 @@ int main() {
     std::printf("  DeepSeek MLA + V2/V3 routing: runs on the CPU, attn_kv_b == attn_k_b/attn_v_b, graph devices refuse\n");
     test_qwen3next(dir);
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
+    test_lfm3(dir);
+    std::printf("  LFM3: logits == NumPy reference, chunked == one pass, short-conv state across steps and requests\n");
     test_qwen4exp(dir);
     std::printf("  qwen4exp: logits == NumPy reference, MTP layer skipped, merged == split weights, "
                 "chunked == one pass\n");
@@ -3762,6 +4027,8 @@ int main() {
     test_qwen4exp_ple(dir);
     std::printf("  qwen4exp PLE: logits == NumPy reference, chunked / batched == one pass, table in the model, "
                 "--engram or beside it\n");
+    test_nemochonk(dir);
+    std::printf("  NemoChonk: logits == llama.cpp b13759, indexer selection past top_k, chunked == one pass\n");
     test_mrope_kernel();
     test_media_positions();
     test_image_preprocessing();

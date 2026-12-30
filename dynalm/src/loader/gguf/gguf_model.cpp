@@ -143,6 +143,82 @@ Status read_qwen4exp(const GgufFile& f, const std::string& arch, ModelConfig& c)
   return Status::Ok();
 }
 
+// NemoChonk: per-layer head_count_kv (1 on attention layers, 0 on recurrent
+// ones), feed_forward_length (dense FFN) and expert_feed_forward_length (MoE),
+// static hyper-connections, the gated delta product and the indexer. The
+// values llama.cpp fixes in code (and checks) are checked here too.
+Status read_nemochonk(const GgufFile& f, const std::string& arch, ModelConfig& c) {
+  ENGINE_ASSIGN_OR_RETURN(int64_t nextn, arch_int_or(f, arch, "nextn_predict_layers", 0));
+  if (nextn < 0 || nextn > 1 || nextn >= c.num_layers) return Corrupt("nemochonk: invalid nextn_predict_layers");
+  c.nextn_layers = static_cast<int32_t>(nextn);
+  c.num_layers -= c.nextn_layers;
+  const auto n = static_cast<size_t>(c.num_layers);
+  auto per_layer = [&](std::string_view key, std::vector<int64_t>& out) -> Status {
+    const std::string full = arch + "." + std::string(key);
+    if (const Value* v = f.find(full); v != nullptr && v->type != ValueType::kArray) {
+      ENGINE_ASSIGN_OR_RETURN(int64_t one, f.get_int(full));
+      out.assign(n, one);
+      return Status::Ok();
+    }
+    ENGINE_ASSIGN_OR_RETURN(out, arch_ints_or_empty(f, arch, key));
+    if (out.size() < n) return Corrupt("nemochonk: " + full + " has fewer entries than layers");
+    out.resize(n);
+    return Status::Ok();
+  };
+  std::vector<int64_t> kv, ffn, ffn_exp;
+  ENGINE_RETURN_IF_ERROR(per_layer("attention.head_count_kv", kv));
+  ENGINE_RETURN_IF_ERROR(per_layer("feed_forward_length", ffn));
+  ENGINE_RETURN_IF_ERROR(per_layer("expert_feed_forward_length", ffn_exp));
+  NemoChonkConfig& nc = c.nemochonk;
+  DeltaNetConfig& d = c.delta_net;
+  d.recurrent.assign(n, false);
+  for (size_t l = 0; l < n; ++l) {
+    if (kv[l] != 0 && kv[l] != 1) return Corrupt("nemochonk: head_count_kv must be 0 or 1 per layer");
+    d.recurrent[l] = kv[l] == 0;
+  }
+  nc.ffn = ffn;
+  nc.ffn_exp = ffn_exp;
+  c.num_kv_heads = 1;
+  c.intermediate_size = std::max<int64_t>(1, *std::max_element(ffn.begin(), ffn.end()));
+  c.moe.expert_intermediate_size = *std::max_element(ffn_exp.begin(), ffn_exp.end());
+  c.moe.shared_intermediate_size = c.moe.expert_intermediate_size;
+
+  ENGINE_ASSIGN_OR_RETURN(int64_t hc, arch_int(f, arch, "hyper_connection.count"));
+  ENGINE_ASSIGN_OR_RETURN(nc.latent, arch_int(f, arch, "moe_latent_size"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t conv_k, arch_int(f, arch, "ssm.conv_kernel"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t state, arch_int(f, arch, "ssm.state_size"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t groups, arch_int(f, arch, "ssm.group_count"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t dt_rank, arch_int(f, arch, "ssm.time_step_rank"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t inner, arch_int(f, arch, "ssm.inner_size"));
+  ENGINE_ASSIGN_OR_RETURN(double decay_min, arch_float_or(f, arch, "ssm.decay_min", 0.0));
+  ENGINE_ASSIGN_OR_RETURN(int64_t ix_heads, arch_int(f, arch, "attention.indexer.head_count"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t ix_dim, arch_int(f, arch, "attention.indexer.key_length"));
+  ENGINE_ASSIGN_OR_RETURN(int64_t top_k, arch_int(f, arch, "attention.indexer.top_k"));
+  ENGINE_ASSIGN_OR_RETURN(double ln_eps, arch_float_or(f, arch, "attention.layer_norm_epsilon", 1e-6));
+  ENGINE_ASSIGN_OR_RETURN(std::string_view bias_space, f.get_string(arch + ".router_bias_space"));
+  // llama.cpp refuses anything else (llama_model_nemochonk::load_arch_hparams).
+  if (state != 128 || dt_rank != groups || groups <= 0 || groups > 256 || inner != 64 * groups || conv_k != 4 ||
+      hc != 3 || c.moe.num_shared_experts != 1 || !c.moe.sigmoid_gating || top_k <= 0 || ix_heads <= 0 ||
+      ix_heads > 256 || ix_dim <= 0 || ix_dim > 4096 || nc.latent <= 0) {
+    return Unsupported("nemochonk: unsupported configuration");
+  }
+  if (bias_space != "score") return Unsupported("nemochonk: router_bias_space '" + std::string(bias_space) + "'");
+  nc.streams = static_cast<int32_t>(hc);
+  nc.layer_norm_eps = static_cast<float>(ln_eps);
+  nc.decay_min = static_cast<float>(decay_min);
+  nc.idx_heads = static_cast<int32_t>(ix_heads);
+  nc.idx_dim = static_cast<int32_t>(ix_dim);
+  nc.idx_top_k = static_cast<int32_t>(top_k);
+  d.conv_kernel = static_cast<int32_t>(conv_k);
+  d.head_dim = static_cast<int32_t>(state);
+  d.k_heads = static_cast<int32_t>(groups);
+  d.v_heads = static_cast<int32_t>(groups);
+  d.householder = 3;
+  d.value_head_dim = static_cast<int32_t>(inner / groups);
+  d.tiled_heads = true;  // one K/Q head per V head
+  return Status::Ok();
+}
+
 }  // namespace
 
 Result<ModelConfig> read_model_config(const GgufFile& f) {
@@ -157,32 +233,38 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t hidden, arch_int(f, arch, "embedding_length"));
   ENGINE_ASSIGN_OR_RETURN(int64_t layers, arch_int(f, arch, "block_count"));
   ENGINE_ASSIGN_OR_RETURN(int64_t heads, arch_int(f, arch, "attention.head_count"));
-  // head_count_kv: one value, or one per layer (EmbeddingGemma-2).
-  int64_t kv_heads = heads;
-  std::vector<int64_t> layer_kv;
-  if (const Value* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
-    ENGINE_ASSIGN_OR_RETURN(layer_kv, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
-    if (static_cast<int64_t>(layer_kv.size()) != layers) return Corrupt("head_count_kv: one value per layer expected");
-    kv_heads = 0;
-    for (int64_t x : layer_kv) {
-      if (x <= 0 || heads % x != 0) return Corrupt("head_count_kv: values must divide head_count");
-      kv_heads = std::max(kv_heads, x);
-    }
-  } else {
-    ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
-  }
+  // NemoChonk keeps these per layer (read_nemochonk).
+  const bool nemochonk = arch == "nemochonk";
+  // head_count_kv: one value, or one per layer (EmbeddingGemma-2; LFM2/LFM3,
+  // where 0 marks a short convolution layer, which has no KV).
   // feed_forward_length: one value, or one per layer (Gemma 4 E2B / E4B).
+  int64_t kv_heads = nemochonk ? 1 : heads;
   int64_t ffn = 0;
+  std::vector<int64_t> layer_kv;
   std::vector<int64_t> layer_ffn;
-  if (const Value* v = f.find(arch + ".feed_forward_length"); v != nullptr && v->type == ValueType::kArray) {
-    ENGINE_ASSIGN_OR_RETURN(layer_ffn, arch_ints_or_empty(f, arch, "feed_forward_length"));
-    if (static_cast<int64_t>(layer_ffn.size()) != layers) return Corrupt("feed_forward_length: one value per layer expected");
-    for (int64_t x : layer_ffn) {
-      if (x <= 0) return Corrupt("feed_forward_length: values must be > 0");
-      ffn = std::max(ffn, x);
+  if (!nemochonk) {
+    if (const Value* v = f.find(arch + ".attention.head_count_kv"); v != nullptr && v->type == ValueType::kArray) {
+      ENGINE_ASSIGN_OR_RETURN(layer_kv, arch_ints_or_empty(f, arch, "attention.head_count_kv"));
+      if (static_cast<int64_t>(layer_kv.size()) != layers) return Corrupt("head_count_kv: one value per layer expected");
+      kv_heads = 0;
+      for (int64_t x : layer_kv) {
+        if (x < 0 || (x > 0 && heads % x != 0)) return Corrupt("head_count_kv: values must divide head_count");
+        kv_heads = std::max(kv_heads, x);
+      }
+      if (kv_heads == 0) return Corrupt("head_count_kv: every layer is 0");
+    } else {
+      ENGINE_ASSIGN_OR_RETURN(kv_heads, arch_int_or(f, arch, "attention.head_count_kv", heads));
     }
-  } else {
-    ENGINE_ASSIGN_OR_RETURN(ffn, arch_int_or(f, arch, "feed_forward_length", 0));
+    if (const Value* v = f.find(arch + ".feed_forward_length"); v != nullptr && v->type == ValueType::kArray) {
+      ENGINE_ASSIGN_OR_RETURN(layer_ffn, arch_ints_or_empty(f, arch, "feed_forward_length"));
+      if (static_cast<int64_t>(layer_ffn.size()) != layers) return Corrupt("feed_forward_length: one value per layer expected");
+      for (int64_t x : layer_ffn) {
+        if (x <= 0) return Corrupt("feed_forward_length: values must be > 0");
+        ffn = std::max(ffn, x);
+      }
+    } else {
+      ENGINE_ASSIGN_OR_RETURN(ffn, arch_int_or(f, arch, "feed_forward_length", 0));
+    }
   }
   ENGINE_ASSIGN_OR_RETURN(int64_t ctx, arch_int_or(f, arch, "context_length", 2048));
   if (heads <= 0) return Corrupt("attention.head_count must be > 0");
@@ -204,7 +286,14 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   c.num_kv_heads = static_cast<int32_t>(kv_heads);
   c.intermediate_size = ffn;
   c.layer_ffn = std::move(layer_ffn);
-  c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
+  // Short convolution layers (0) have no KV: the attention layers then share num_kv_heads.
+  if (std::find(layer_kv.begin(), layer_kv.end(), 0) == layer_kv.end()) {
+    c.layer_kv_heads.assign(layer_kv.begin(), layer_kv.end());
+  } else {
+    for (int64_t x : layer_kv) {
+      if (x != 0 && x != kv_heads) return Unsupported("head_count_kv: short convolution layers with varying KV heads");
+    }
+  }
   c.context_length = ctx;
   c.head_dim = static_cast<int32_t>(head_dim);
   c.head_dim_v = static_cast<int32_t>(head_dim_v);
@@ -252,6 +341,18 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   ENGINE_ASSIGN_OR_RETURN(int64_t window, arch_int_or(f, arch, "attention.sliding_window", 0));
   c.sliding_window = static_cast<int32_t>(window);
+  // An explicit per-layer pattern (true: sliding window), and its RoPE base.
+  ENGINE_ASSIGN_OR_RETURN(std::vector<int64_t> swa_pattern, arch_ints_or_empty(f, arch, "attention.sliding_window_pattern"));
+  if (window > 0 && !swa_pattern.empty()) {
+    if (swa_pattern.size() < static_cast<size_t>(c.num_layers)) return Corrupt("attention.sliding_window_pattern is too short");
+    c.sliding_layers.assign(static_cast<size_t>(c.num_layers), false);
+    for (int32_t l = 0; l < c.num_layers; ++l) c.sliding_layers[static_cast<size_t>(l)] = swa_pattern[static_cast<size_t>(l)] != 0;
+  }
+  if (auto swa_base = f.get_float(arch + ".rope.freq_base_swa"); swa_base.ok() && window > 0) {
+    c.has_rope_local = true;
+    c.rope_local = c.rope;
+    c.rope_local.freq_base = static_cast<float>(*swa_base);
+  }
   ENGINE_ASSIGN_OR_RETURN(double attn_cap, arch_float_or(f, arch, "attn_logit_softcapping", 0.0));
   ENGINE_ASSIGN_OR_RETURN(double final_cap, arch_float_or(f, arch, "final_logit_softcapping", 0.0));
   c.attn_logit_softcap = static_cast<float>(attn_cap);
@@ -260,7 +361,10 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
   ENGINE_ASSIGN_OR_RETURN(int64_t n_exp, arch_int_or(f, arch, "expert_count", 0));
   ENGINE_ASSIGN_OR_RETURN(int64_t n_used, arch_int_or(f, arch, "expert_used_count", 0));
   ENGINE_ASSIGN_OR_RETURN(int64_t n_shared, arch_int_or(f, arch, "expert_shared_count", 0));
-  ENGINE_ASSIGN_OR_RETURN(int64_t exp_ffn, arch_int_or(f, arch, "expert_feed_forward_length", 0));
+  int64_t exp_ffn = 0;
+  if (!nemochonk) {
+    ENGINE_ASSIGN_OR_RETURN(exp_ffn, arch_int_or(f, arch, "expert_feed_forward_length", 0));
+  }
   ENGINE_ASSIGN_OR_RETURN(int64_t shared_ffn, arch_int_or(f, arch, "expert_shared_feed_forward_length", 0));
   c.moe.num_experts = static_cast<int32_t>(n_exp);
   c.moe.experts_per_token = static_cast<int32_t>(n_used);
@@ -302,6 +406,7 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
 
   const bool qwen4exp = arch == "qwen4exp";
   if (qwen4exp) ENGINE_RETURN_IF_ERROR(read_qwen4exp(f, arch, c));
+  if (nemochonk) ENGINE_RETURN_IF_ERROR(read_nemochonk(f, arch, c));
 
   // Gemma 4: sliding-window layers with their own head size, RoPE dims and
   // base; KV shared by the last layers; per-layer token embeddings.
@@ -390,6 +495,15 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     }
   }
 
+  // LFM2/LFM3 short convolutions: the layers without KV heads.
+  if (std::find(layer_kv.begin(), layer_kv.end(), 0) != layer_kv.end()) {
+    ENGINE_ASSIGN_OR_RETURN(int64_t l_cache, arch_int_or(f, arch, "shortconv.l_cache", 0));
+    if (l_cache < 2 || l_cache > 64) return Corrupt(arch + ": invalid shortconv.l_cache");
+    c.shortconv.l_cache = static_cast<int32_t>(l_cache);
+    c.shortconv.layers.resize(static_cast<size_t>(c.num_layers));
+    for (int32_t l = 0; l < c.num_layers; ++l) c.shortconv.layers[static_cast<size_t>(l)] = layer_kv[static_cast<size_t>(l)] == 0;
+  }
+
   // Granite multipliers (absent elsewhere: identity).
   ENGINE_ASSIGN_OR_RETURN(double emb_scale, arch_float_or(f, arch, "embedding_scale", 1.0));
   ENGINE_ASSIGN_OR_RETURN(double res_scale, arch_float_or(f, arch, "residual_scale", 1.0));
@@ -472,6 +586,8 @@ constexpr NameRole kGlobal[] = {
     {"output_hc_down.weight", TensorRole::kHcHeadDown},
     {"output_hc_up.weight", TensorRole::kHcHeadUp},
     {"per_layer_token_embd.weight", TensorRole::kPerLayerTokenEmbd},
+    // NemoChonk: the stream weights of the output read.
+    {"hc_head_read.weight", TensorRole::kHcHeadRead},
     // Gemma 4 per-layer inputs.
     {"per_layer_model_proj.weight", TensorRole::kPerLayerModelProj},
     {"per_layer_proj_norm.weight", TensorRole::kPerLayerProjNorm},
@@ -536,6 +652,10 @@ constexpr NameRole kLayer[] = {
     {"ssm_beta.weight", TensorRole::kSsmBeta},
     {"ssm_alpha.weight", TensorRole::kSsmAlpha},
     {"ssm_beta_alpha.weight", TensorRole::kSsmBetaAlphaCat},
+    // LFM2/LFM3 short convolutions use the recurrent-layer roles.
+    {"shortconv.in_proj.weight", TensorRole::kSsmIn},
+    {"shortconv.conv.weight", TensorRole::kSsmConv1d},
+    {"shortconv.out_proj.weight", TensorRole::kSsmOut},
     {"hc_attn_norm.weight", TensorRole::kHcAttnNorm},
     {"hc_attn_down.weight", TensorRole::kHcAttnDown},
     {"hc_attn_up.weight", TensorRole::kHcAttnUp},
@@ -556,6 +676,24 @@ constexpr NameRole kLayer[] = {
     {"indexer.k_proj.weight", TensorRole::kIdxKProj},
     {"indexer.q_norm.weight", TensorRole::kIdxQNorm},
     {"indexer.k_norm.weight", TensorRole::kIdxKNorm},
+    // NemoChonk.
+    {"ssm_a.weight", TensorRole::kSsmA},
+    {"hc_attn_read.weight", TensorRole::kHcAttnRead},
+    {"hc_attn_write.weight", TensorRole::kHcAttnWrite},
+    {"hc_attn_mix.weight", TensorRole::kHcAttnMix},
+    {"hc_ffn_read.weight", TensorRole::kHcFfnRead},
+    {"hc_ffn_write.weight", TensorRole::kHcFfnWrite},
+    {"hc_ffn_mix.weight", TensorRole::kHcFfnMix},
+    {"hc_moe_read.weight", TensorRole::kHcMoeRead},
+    {"ffn_pre_exp_norm.weight", TensorRole::kFfnPreExpNorm},
+    {"ffn_latent_down.weight", TensorRole::kFfnLatentDown},
+    {"ffn_latent_up.weight", TensorRole::kFfnLatentUp},
+    {"ffn_routed_norm.weight", TensorRole::kFfnRoutedNorm},
+    {"indexer.attn_q_b.weight", TensorRole::kIdxQProj},
+    {"indexer.attn_k.weight", TensorRole::kIdxKProj},
+    {"indexer.proj.weight", TensorRole::kIdxProj},
+    {"indexer.q_norm.bias", TensorRole::kIdxQNormBias},
+    {"indexer.k_norm.bias", TensorRole::kIdxKNormBias},
     // Gemma 4.
     {"inp_gate.weight", TensorRole::kPerLayerInpGate},
     {"proj.weight", TensorRole::kPerLayerProj},

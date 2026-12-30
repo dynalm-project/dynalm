@@ -120,6 +120,7 @@ Result<std::unique_ptr<ExpertCache>> ExpertCache::create(const std::vector<std::
       int64_t at = 0;
       for (size_t i = 0; i < 3; ++i) {
         const TensorView& v = parts[i];
+        if (i == 0 && v.data() == nullptr) continue;  // ungated experts (NemoChonk): no gate
         if (v.data() == nullptr || !v.is_contiguous()) {
           return Unsupported("expert cache: expert weights must be contiguous tensors");
         }
@@ -207,6 +208,10 @@ void ExpertCache::start_load(int32_t slot, int64_t k) {
   const auto& src = sources_[layer][e];
   const Parts& orig = layouts_[layer][e];
   for (size_t i = 0; i < 3; ++i) {
+    if (orig[i].data() == nullptr) {
+      s.views[i] = TensorView();
+      continue;
+    }
     s.views[i] = TensorView(base + src[i].slot_offset, orig[i].layout(), orig[i].device());
     for (int64_t at = 0; at < src[i].bytes; at += chunk_bytes_) {
       const int64_t n = std::min(chunk_bytes_, src[i].bytes - at);

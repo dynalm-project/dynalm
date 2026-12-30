@@ -193,6 +193,10 @@ class Transformer {
     TensorView ssm_in, ssm_qkv, ssm_z, ssm_ba, ssm_out;
     TensorView ssm_qkvz, ssm_beta, ssm_alpha;  // qwen4exp: merged [Q | K | V | z]; separate beta, alpha
     std::vector<float> conv_w, dt_bias, ssm_a, ssm_norm;
+    // Short convolution layers (ShortConvConfig) reuse ssm_in ([b | c | x]),
+    // conv_w ([hidden][l_cache]) and ssm_out. Attention layers: attn_gate
+    // ([heads, hidden]) when ModelConfig::attn_head_gate.
+    TensorView attn_gate;
     // Hyper-connection mixers (HyperConnConfig) before the token mixer and the FFN.
     HcMixer hc_attn, hc_ffn;
     // PLE block (PleConfig) before this layer's mixer: key / value projections
@@ -205,6 +209,13 @@ class Transformer {
     // gammas. qsa_index: among the sparse attention layers, -1 = none.
     TensorView idx_q, idx_k, idx_q_norm, idx_k_norm;
     int32_t qsa_index = -1;
+    // NemoChonk (NemoChonkConfig): the static hyper-connection weights (host:
+    // stream reads and writes [streams], mixes [streams x streams]); the latent
+    // MoE (router input read, latent projections, the expert sum's norm); the
+    // lightning indexer's score weights and LayerNorm biases.
+    std::vector<float> nc_attn_read, nc_attn_write, nc_attn_mix, nc_ffn_read, nc_ffn_write, nc_ffn_mix, nc_moe_read;
+    TensorView pre_exp_norm, latent_down, latent_up, routed_norm;
+    TensorView idx_proj, idx_q_norm_b, idx_k_norm_b;
     // Gemma 4 per-layer input: gate [dim, hidden], projection [hidden, dim],
     // its norm; the layer's output scale; whether it has a KV of its own
     // (false: it reads an earlier layer's, kv_index is that layer's).
@@ -217,6 +228,9 @@ class Transformer {
   // Gated DeltaNet for rows of `xn` into `out` ([m, hidden]), advancing each
   // sequence's recurrent state (batch_rec_) token by token.
   void delta_net(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out, int64_t m);
+  // Short convolution (LFM2/LFM3) for rows of `xn` into `out`, advancing each
+  // sequence's kept inputs (batch_rec_).
+  void short_conv(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out, int64_t m);
   // Finds or starts each sequence's recurrent state (batch_rec_); fails when
   // a sequence continues at a position its state has not reached.
   Status bind_recurrent_states(std::span<const SeqBatch> seqs);
@@ -243,6 +257,27 @@ class Transformer {
   void ple_block(const Layer& L, std::span<const SeqBatch> seqs, int64_t m);
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
+
+  // NemoChonk (transformer_nemochonk.cpp): weights and scratch; the layer stack
+  // from the embedded rows in x_ to the output read in `out` ([m, hidden]).
+  Status init_nemochonk(const TensorRegistry& w, int32_t max_batch);
+  void nemochonk_layers(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<const int32_t> positions,
+                        std::span<const int32_t> row_seq, const TensorView& out, int64_t m);
+  // out = rms_norm(sum_s w[s] * stream_s) * gamma, for every row.
+  void nc_read(std::span<const float> w, const TensorView& gamma, const TensorView& out, int64_t m);
+  // stream_j = sum_s mix[j][s] * stream_s + w[j] * u, for every row.
+  void nc_write(std::span<const float> mix, std::span<const float> w, const TensorView& u, int64_t m);
+  // The gated delta product of a recurrent layer, rows of `xn` into `out`.
+  void nc_delta_product(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out,
+                        int64_t m);
+  // Multi-query attention with the lightning indexer, rows of `xn` into `out`.
+  void nc_attention(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, KvBlockPool& cache,
+                    std::span<const int32_t> positions, std::span<const int32_t> row_seq, const TensorView& out,
+                    int64_t m);
+  // down(relu2(up(x))) into `out`.
+  void nc_ffn(const TensorView& x, const TensorView& up, const TensorView& down, const TensorView& out, int64_t m);
+  // The latent MoE: router and latent input from `routed`, the shared expert from `x`.
+  void nc_moe(const Layer& L, const TensorView& x, const TensorView& routed, const TensorView& out, int64_t m);
 
   Status forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
                       std::span<float> embed_out, const ExecutionPlan* plan);
@@ -289,6 +324,8 @@ class Transformer {
   Tensor router_, moe_x_, moe_a_, moe_b_, moe_y_, sh_gate_;
   Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
   Tensor qg_;                                       // gated attention: [Q | gate] per head
+  Tensor hg_;                                       // per-head attention gates [rows, heads]
+  Tensor sc_proj_;                                  // short convolution: [b | c | x] rows
   Tensor dn_proj_, dn_mix_, dn_z_, dn_ba_, dn_o_;   // DeltaNet scratch
   // Hyper-connections: the residual streams, their normalized copy, the
   // low-rank activations, the stream gates, the inject projections; the
@@ -313,6 +350,11 @@ class Transformer {
   std::vector<uint8_t> qsa_keep_;
   int64_t qsa_stride_ = 0;
   int32_t num_qsa_ = 0;
+  // NemoChonk scratch: the residual streams (hc_res_), the router input
+  // read, the latent rows, the output head's stream weights, the indexer's
+  // normalized block inputs and score weights.
+  Tensor nc_routed_, nc_lat_, nc_lat_out_, nc_ln_, nc_hw_;
+  std::vector<float> nc_head_read_;
   std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
   std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
   // Per-sequence DeltaNet state, keyed by SeqBatch::seq_id (or, without one,
@@ -321,7 +363,7 @@ class Transformer {
   struct RecurrentState {
     int32_t next_pos = 0;  // -1 while a forward pass is updating it
     uint64_t last_use = 0;
-    std::vector<float> conv;  // [recurrent layers][conv_kernel - 1][conv channels]
+    std::vector<float> conv;  // [recurrent layers][conv_kernel - 1][conv channels] (short conv: [l_cache - 1][hidden])
     std::vector<float> ssm;   // [recurrent layers][v heads][head_dim][head_dim]
     std::vector<int32_t> ple_prev;  // PLE: the last ngram_size - 1 tokens, oldest first; -1 = none
     std::vector<float> ple_conv;    // PLE: [PLE layers][conv history][hc * hidden], oldest first

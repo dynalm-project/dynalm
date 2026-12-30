@@ -22,10 +22,12 @@ tasks) and checks basic ability, not benchmark quality: a FAIL means "look at th
 PASS means it is not broken, not that it is as good as Q4_K_M.
 
 model_sweep.py --quality runs this for each row of a list against its Q4_K_M name.
+quantcheck_check.py is an optional second check with other questions; it needs QuantCheck installed.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -126,9 +128,9 @@ def post(url: str, body: dict, timeout: int) -> dict:
         return json.load(r)
 
 
-def run_tasks(dynalm: str, model: str, log: Path, max_tokens: int = 384, no_think: bool = False,
-              threads: int = 0, timeout: int = 300) -> dict:
-    """Serves `model` on the CPU and answers every task once. Returns {score, passed, total, answers}."""
+@contextlib.contextmanager
+def serving(dynalm: str, model: str, log: Path, threads: int = 0):
+    """Serves `model` on the CPU while the block runs. Gives the base URL."""
     port = free_port()
     cmd = [dynalm, "serve", model, "--cpu", "--mode", "exact", "--host", "127.0.0.1", "--port", str(port),
            "--ctx", "4096", "--max-active", "1", "--model-id", "m", "--disable-admin", "--disable-studio",
@@ -153,6 +155,20 @@ def run_tasks(dynalm: str, model: str, log: Path, max_tokens: int = 384, no_thin
             if time.time() - t0 > 600:
                 raise RuntimeError(f"dynalm serve did not start in 600 s (see {log})")
             time.sleep(1)
+        yield base
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def run_tasks(dynalm: str, model: str, log: Path, max_tokens: int = 384, no_think: bool = False,
+              threads: int = 0, timeout: int = 300) -> dict:
+    """Serves `model` on the CPU and answers every task once. Returns {score, passed, total, answers}."""
+    with serving(dynalm, model, log, threads) as base:
         answers = {}
         for tid, prompt, check, expected in TASKS:
             body = {"model": "m", "temperature": 0, "seed": 42, "max_tokens": max_tokens, "stream": False,
@@ -168,13 +184,6 @@ def run_tasks(dynalm: str, model: str, log: Path, max_tokens: int = 384, no_thin
         return {"score": passed / len(TASKS), "passed": passed, "total": len(TASKS), "answers": answers,
                 "settings": {"backend": "cpu", "temperature": 0, "seed": 42, "max_tokens": max_tokens,
                              "no_think": no_think}}
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 def compare(quant: dict, base: dict, max_drop: float) -> dict:

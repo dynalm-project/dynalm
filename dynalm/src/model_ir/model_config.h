@@ -83,11 +83,30 @@ struct DeltaNetConfig {
   bool tiled_heads = false;   // V head h reads K/Q head h % k_heads (ggml_repeat), not h / (v_heads / k_heads)
   bool ba_concat = false;     // beta|alpha is [all beta | all alpha], not per K head [beta | alpha]
   bool gate_sigmoid = false;  // the output gate is sigmoid(z), not silu(z)
+  // NemoChonk's gated delta product: each token runs `householder` delta-rule
+  // steps, with that many keys and values of value_head_dim (< head_dim) per head.
+  int32_t householder = 0;  // 0 = one step (Gated DeltaNet)
+  int32_t value_head_dim = 0;
   bool enabled() const { return conv_kernel > 0; }
   bool is_recurrent(int layer) const { return enabled() && recurrent[static_cast<size_t>(layer)]; }
   int64_t key_dim() const { return static_cast<int64_t>(head_dim) * k_heads; }
-  int64_t value_dim() const { return static_cast<int64_t>(head_dim) * v_heads; }
-  int64_t conv_channels() const { return 2 * key_dim() + value_dim(); }
+  int64_t value_dim() const {
+    return static_cast<int64_t>(householder > 0 ? value_head_dim : head_dim) * v_heads;
+  }
+  // [Q | K | V]: one Q, then `householder` K and V per head for the delta product.
+  int64_t conv_channels() const {
+    return householder > 0 ? key_dim() + householder * (key_dim() + value_dim()) : 2 * key_dim() + value_dim();
+  }
+};
+
+// LFM2/LFM3 short convolutions: a recurrent layer is in_proj to [b | c | x],
+// a causal depthwise convolution of b * x over `l_cache` tokens (the last
+// l_cache - 1 inputs kept per sequence), times c, then out_proj.
+struct ShortConvConfig {
+  int32_t l_cache = 0;      // shortconv.l_cache; 0 = none
+  std::vector<bool> layers;  // per layer: short convolution (attention.head_count_kv[l] == 0)
+  bool enabled() const { return l_cache > 0; }
+  bool on(int layer) const { return enabled() && layers[static_cast<size_t>(layer)]; }
 };
 
 // Hyper-connections (qwen4exp): the residual is `streams` parallel copies of
@@ -141,6 +160,28 @@ struct QsaConfig {
   bool enabled() const { return kpool > 0; }
   bool on(int32_t l) const { return enabled() && l >= 0 && static_cast<size_t>(l) < layers.size() && layers[static_cast<size_t>(l)]; }
   int32_t top_blocks() const { return top_k / kpool; }
+};
+
+// NemoChonk (Mistral 5 Nano, GGUF arch "nemochonk"), as llama.cpp's graph:
+// `streams` static hyper-connections (each block reads a weighted sum of the
+// streams, RMS-normed; its output is written back through a fixed stream mix),
+// a gated delta product on the recurrent layers (DeltaNetConfig::householder),
+// NoPE multi-query attention with a lightning indexer that keeps the top_k
+// best earlier tokens once a sequence is longer than top_k, clamped squared
+// ReLU FFNs, and a latent mixture of experts (the routed experts run in a
+// `latent`-wide space between a down and an up projection).
+struct NemoChonkConfig {
+  int32_t streams = 0;         // hyper_connection.count; 0 = not NemoChonk
+  int64_t latent = 0;          // moe_latent_size
+  float relu_clamp = 16.0f;    // relu2(x) = relu(c * tanh(x / c))^2
+  float layer_norm_eps = 1e-6f;  // the indexer's LayerNorms
+  float decay_min = 0.0f;      // ssm.decay_min: < 0 clamps the decay exponent to [decay_min, 0]
+  std::vector<int64_t> ffn;      // per layer: dense FFN width (0 = none)
+  std::vector<int64_t> ffn_exp;  // per layer: expert width (0 = no MoE)
+  int32_t idx_heads = 0, idx_dim = 0, idx_top_k = 0;  // attention.indexer.*
+  bool enabled() const { return streams > 0; }
+  bool has_ffn(int l) const { return ffn[static_cast<size_t>(l)] > 0 || ffn_exp[static_cast<size_t>(l)] > 0; }
+  bool is_moe(int l) const { return ffn_exp[static_cast<size_t>(l)] > 0; }
 };
 
 // Precision is tracked per concept, never conflated. Weight dtypes are per
@@ -206,6 +247,9 @@ struct ModelConfig {
   // Qwen3-Next: the Q projection gives [Q | gate] per head; the attention
   // output is multiplied by sigmoid(gate) before the output projection.
   bool attn_output_gate = false;
+  // LFM3: attn_gate projects the block input to one gate per head; each head's
+  // attention output is multiplied by sigmoid(gate) before the output projection.
+  bool attn_head_gate = false;
 
   float embedding_scale = 1.0f;       // Gemma: sqrt(hidden_size); Granite: embedding_multiplier
   float residual_scale = 1.0f;        // Granite: each block's output is scaled before the residual add
@@ -223,9 +267,11 @@ struct ModelConfig {
   MoeConfig moe;
   MlaConfig mla;
   DeltaNetConfig delta_net;
+  ShortConvConfig shortconv;
   HyperConnConfig hyper;
   PleConfig ple;
   QsaConfig qsa;
+  NemoChonkConfig nemochonk;
   // Gemma 4. head_dim_local: the per-head Q/K/V size of the sliding-window
   // layers (0 = head_dim). layer_ffn: the FFN width of each layer (empty =
   // intermediate_size, which is then their maximum). Layers from
@@ -274,6 +320,10 @@ struct ModelConfig {
   // blk.<num_layers ...> in the file, not run.
   int32_t nextn_layers = 0;
 
+  // Recurrent layers (Gated DeltaNet or short convolutions) keep a per-sequence state instead of KV.
+  bool has_recurrent() const { return delta_net.enabled() || shortconv.enabled(); }
+  bool is_recurrent_layer(int layer) const { return delta_net.is_recurrent(layer) || shortconv.on(layer); }
+
   int32_t gqa_group() const { return num_kv_heads > 0 ? num_heads / num_kv_heads : 0; }
   const RopeConfig& layer_rope(int layer) const {
     return has_rope_local && layer_uses_sliding_window(layer) ? rope_local : rope;
@@ -285,7 +335,7 @@ struct ModelConfig {
 
   // Bytes of K+V per token across all layers at the given KV dtype.
   int64_t kv_bytes_per_token(DType kv) const;
-  // Layers with a KV cache: all but the recurrent (DeltaNet) ones. The KV
+  // Layers with a KV cache: all but the recurrent (DeltaNet, short convolution) ones. The KV
   // pool holds only these; layer l's KV index counts them up to l.
   int32_t kv_layers() const;
 

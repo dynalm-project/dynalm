@@ -851,7 +851,9 @@ inline std::vector<uint8_t> tiny_nomic_bert_gguf(uint32_t seed = 17) {
 // `cross_encoder`: a BERT reranker as ms-marco-MiniLM converts: no pooling_type, a pooler
 // (cls.weight / cls.bias, tanh) and a one-label classifier stored as [hidden], EOS between
 // and after the pair, and token types used for the document.
-inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_encoder = false) {
+// `pos_rows`: rows of the position table (context_length is always 128).
+inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_encoder = false,
+                                               uint64_t pos_rows = 128) {
   GgufWriter w;
   const std::string a = "bert";
   constexpr int32_t kLayers = 2, kHidden = 128, kHeads = 4, kFfn = 256, kCtx = 128;
@@ -899,7 +901,8 @@ inline std::vector<uint8_t> tiny_bert_bge_gguf(uint32_t seed = 23, bool cross_en
 
   w.tensor("token_embd.weight", 8, {kHidden, vocab}, q8_0_bytes(rnd(kHidden * vocab, 0.5f)));
   w.tensor("token_types.weight", 0, {kHidden, 2}, f32_bytes(rnd(kHidden * 2, 0.1f)));
-  w.tensor("position_embd.weight", 0, {kHidden, kCtx}, f32_bytes(rnd(kHidden * kCtx, 0.05f)));
+  w.tensor("position_embd.weight", 0, {kHidden, pos_rows},
+           f32_bytes(rnd(kHidden * pos_rows, 0.05f)));
   w.tensor("token_embd_norm.weight", 0, {kHidden}, f32_bytes(ones(kHidden)));
   w.tensor("token_embd_norm.bias", 0, {kHidden}, f32_bytes(zeros(kHidden)));
   for (int l = 0; l < kLayers; ++l) {
@@ -1078,6 +1081,95 @@ inline std::vector<uint8_t> tiny_deepseek_gguf(const TinyDeepSeekSpec& m = {}) {
     w.tensor(p + "ffn_gate_shexp.weight", 8, {H, EF}, q8_0_bytes(rnd(H * EF, 0.12f)));
     w.tensor(p + "ffn_up_shexp.weight", 8, {H, EF}, q8_0_bytes(rnd(H * EF, 0.12f)));
     w.tensor(p + "ffn_down_shexp.weight", 8, {EF, H}, q8_0_bytes(rnd(EF * H, 0.08f)));
+  }
+  return w.bytes();
+}
+
+// A tiny synthetic LFM3 GGUF (arch lfm3): 4 layers (short convolution,
+// sliding-window attention, short convolution, full attention), hidden 128,
+// 4 query heads / 2 KV heads of 32, short convolution l_cache 4, window 8
+// (RoPE base 10k; full layers: base 1e6 times rope_freqs), per-head output
+// gates, sandwich norms, FFN 192, tied output. `f32_weights`: every matrix f32,
+// else Q8_0. The byte vocabulary with ChatML. tools/ref_lfm3.py runs it in fp64.
+inline std::vector<uint8_t> tiny_lfm3_gguf(uint32_t seed = 11, bool f32_weights = true) {
+  constexpr uint64_t L = 4, H = 128, NH = 4, NKV = 2, HD = 32, FF = 192, LC = 4;
+  GgufWriter w;
+  const std::string a = "lfm3";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-lfm3-test");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_u32(a + ".feed_forward_length", FF);
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_i32s(a + ".attention.head_count_kv", {0, static_cast<int32_t>(NKV), 0, static_cast<int32_t>(NKV)});
+  w.kv_u32(a + ".attention.key_length", HD);
+  w.kv_u32(a + ".attention.value_length", HD);
+  w.kv_u32(a + ".attention.sliding_window", 8);
+  w.kv_bools(a + ".attention.sliding_window_pattern", {false, true, false, false});
+  w.kv_f32(a + ".rope.freq_base", 1000000.0f);
+  w.kv_f32(a + ".rope.freq_base_swa", 10000.0f);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-5f);
+  w.kv_u32(a + ".shortconv.l_cache", LC);
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<|startoftext|>", "<|im_start|>", "<|im_end|>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto V = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "lfm2");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(V - 3));
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(V - 1));
+  w.kv_bool("tokenizer.ggml.add_bos_token", false);
+  w.kv_str("tokenizer.chat_template",
+           "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
+           "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
+
+  Rng rng{seed};
+  const uint32_t mt = f32_weights ? 0 : 8;
+  auto mat = [&](const std::vector<float>& v) { return f32_weights ? f32_bytes(v) : q8_0_bytes(v); };
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("token_embd.weight", mt, {H, V}, mat(rnd(H * V, 1.0f)));
+  w.tensor("output_norm.weight", 0, {H}, f32_bytes(ones(H)));
+  std::vector<float> freqs(HD / 2);
+  for (float& x : freqs) x = 2.0f + 1.5f * rng.next();
+  w.tensor("rope_freqs.weight", 0, {HD / 2}, f32_bytes(freqs));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    w.tensor(p + "attn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    if (l % 2 == 0) {
+      w.tensor(p + "shortconv.in_proj.weight", mt, {H, 3 * H}, mat(rnd(3 * H * H, 0.15f)));
+      w.tensor(p + "shortconv.conv.weight", 0, {LC, H}, f32_bytes(rnd(LC * H, 0.5f)));
+      w.tensor(p + "shortconv.out_proj.weight", mt, {H, H}, mat(rnd(H * H, 0.15f)));
+    } else {
+      w.tensor(p + "attn_q.weight", mt, {H, NH * HD}, mat(rnd(NH * HD * H, 0.15f)));
+      w.tensor(p + "attn_k.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_v.weight", mt, {H, NKV * HD}, mat(rnd(NKV * HD * H, 0.15f)));
+      w.tensor(p + "attn_output.weight", mt, {NH * HD, H}, mat(rnd(NH * HD * H, 0.1f)));
+      w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_gate.weight", mt, {H, NH}, mat(rnd(NH * H, 0.3f)));
+    }
+    w.tensor(p + "post_attention_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_norm.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ffn_gate.weight", mt, {H, FF}, mat(rnd(FF * H, 0.12f)));
+    w.tensor(p + "ffn_up.weight", mt, {H, FF}, mat(rnd(FF * H, 0.12f)));
+    w.tensor(p + "ffn_down.weight", mt, {FF, H}, mat(rnd(H * FF, 0.08f)));
+    w.tensor(p + "post_ffw_norm.weight", 0, {H}, f32_bytes(ones(H)));
   }
   return w.bytes();
 }
@@ -1430,6 +1522,151 @@ inline std::string unique_suffix() {
   std::random_device rd;
   const auto t = std::chrono::steady_clock::now().time_since_epoch().count();
   return std::to_string(rd()) + "-" + std::to_string(t);
+}
+
+// A tiny synthetic NemoChonk GGUF (arch nemochonk), f32 weights, within
+// llama.cpp's fixed values (ssm.state_size 128, 64 value dims per group, conv 4,
+// 3 streams, one shared expert, sigmoid routing): hidden 64, 4 layers
+//   0: delta product + dense relu2 FFN (96)    1: delta product, no FFN
+//   2: attention + latent MoE                  3: delta product + latent MoE
+// 2 query heads of 32 (one KV head), 2 delta product groups, 8 experts (2
+// used) of 32 in a 16-wide latent, an indexer of 2 heads x 32 with top_k 8
+// (so it selects past 8 tokens). Vocab: the 256 GPT-2 byte tokens and
+// <unk> <s> </s>; pre-tokenizer tekken-num3.
+inline std::vector<uint8_t> tiny_nemochonk_gguf(uint32_t seed = 29) {
+  constexpr uint64_t L = 4, H = 64, S = 3, NH = 2, HD = 32, G = 2, D = 128, V = 64, R = 3, CK = 4;
+  constexpr uint64_t KD = G * D, VD = G * V, CC = KD + R * (KD + VD);
+  constexpr uint64_t NE = 8, NU = 2, LAT = 16, EF = 32, FF = 96, IXH = 2, IXD = 32, TOPK = 8;
+  GgufWriter w;
+  const std::string a = "nemochonk";
+  w.kv_str("general.architecture", a);
+  w.kv_str("general.name", "dynalm-tiny-nemochonk-test");
+  w.kv_u32(a + ".block_count", L);
+  w.kv_u32(a + ".context_length", 4096);
+  w.kv_u32(a + ".embedding_length", H);
+  w.kv_i32s(a + ".feed_forward_length", {static_cast<int32_t>(FF), 0, 0, 0});
+  w.kv_i32s(a + ".expert_feed_forward_length", {0, 0, static_cast<int32_t>(EF), static_cast<int32_t>(EF)});
+  w.kv_u32(a + ".attention.head_count", NH);
+  w.kv_i32s(a + ".attention.head_count_kv", {0, 0, 1, 0});
+  w.kv_u32(a + ".attention.key_length", HD);
+  w.kv_u32(a + ".attention.value_length", HD);
+  w.kv_f32(a + ".rope.freq_base", 10000.0f);
+  w.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-5f);
+  w.kv_f32(a + ".attention.layer_norm_epsilon", 1e-6f);
+  w.kv_u32(a + ".expert_count", NE);
+  w.kv_u32(a + ".expert_used_count", NU);
+  w.kv_u32(a + ".expert_shared_count", 1);
+  w.kv_f32(a + ".expert_weights_scale", 2.5f);
+  w.kv_bool(a + ".expert_weights_norm", true);
+  w.kv_u32(a + ".expert_gating_func", 2);
+  w.kv_u32(a + ".moe_latent_size", LAT);
+  w.kv_u32(a + ".attention.indexer.head_count", IXH);
+  w.kv_u32(a + ".attention.indexer.key_length", IXD);
+  w.kv_u32(a + ".attention.indexer.top_k", TOPK);
+  w.kv_u32(a + ".ssm.conv_kernel", CK);
+  w.kv_u32(a + ".ssm.group_count", G);
+  w.kv_u32(a + ".ssm.state_size", D);
+  w.kv_u32(a + ".ssm.time_step_rank", G);
+  w.kv_u32(a + ".ssm.inner_size", VD);
+  w.kv_str(a + ".router_bias_space", "score");
+  w.kv_u32(a + ".hyper_connection.count", S);
+  std::vector<std::string> toks = byte_tokens();
+  std::vector<int32_t> types(toks.size(), 1);
+  for (const char* special : {"<unk>", "<s>", "</s>"}) {
+    toks.emplace_back(special);
+    types.push_back(3);
+  }
+  const auto vocab = static_cast<uint64_t>(toks.size());
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str("tokenizer.ggml.pre", "tekken-num3");
+  w.kv_strs("tokenizer.ggml.tokens", toks);
+  w.kv_i32s("tokenizer.ggml.token_type", types);
+  w.kv_strs("tokenizer.ggml.merges", {});
+  w.kv_u32("tokenizer.ggml.unknown_token_id", static_cast<uint32_t>(vocab - 3));
+  w.kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(vocab - 2));
+  w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(vocab - 1));
+  w.kv_bool("tokenizer.ggml.add_bos_token", true);
+  w.kv_bool("tokenizer.ggml.add_eos_token", false);
+
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto around = [&](size_t n, float center, float spread) {
+    std::vector<float> v(n);
+    for (float& x : v) x = center + spread * rng.next();
+    return v;
+  };
+  auto f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& v) {
+    w.tensor(name, 0, std::move(dims), f32_bytes(v));
+  };
+  // Stream mixes near the identity, reads near the mean, writes near 1.
+  auto mix = [&]() {
+    std::vector<float> m = rnd(S * S, 0.05f);
+    for (uint64_t i = 0; i < S; ++i) m[i * S + i] += 0.9f;
+    return m;
+  };
+  f32("token_embd.weight", {H, vocab}, rnd(H * vocab, 1.0f));
+  f32("output.weight", {H, vocab}, rnd(H * vocab, 0.3f));
+  f32("output_norm.weight", {H}, around(H, 1.0f, 0.1f));
+  f32("hc_head_read.weight", {S}, around(S, 0.4f, 0.1f));
+  for (uint64_t l = 0; l < L; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    const bool attn = l == 2, moe = l >= 2, ffn = l != 1;
+    f32(p + "attn_norm.weight", {H}, around(H, 1.0f, 0.1f));
+    f32(p + "hc_attn_read.weight", {S}, around(S, 0.4f, 0.1f));
+    f32(p + "hc_attn_write.weight", {S}, around(S, 1.0f, 0.2f));
+    f32(p + "hc_attn_mix.weight", {S, S}, mix());
+    if (attn) {
+      f32(p + "attn_q.weight", {H, NH * HD}, rnd(H * NH * HD, 0.25f));
+      f32(p + "attn_k.weight", {H, HD}, rnd(H * HD, 0.25f));
+      f32(p + "attn_v.weight", {H, HD}, rnd(H * HD, 0.25f));
+      f32(p + "attn_output.weight", {NH * HD, H}, rnd(NH * HD * H, 0.15f));
+      f32(p + "indexer.attn_q_b.weight", {H, IXH * IXD}, rnd(H * IXH * IXD, 0.25f));
+      f32(p + "indexer.attn_k.weight", {H, IXD}, rnd(H * IXD, 0.25f));
+      f32(p + "indexer.proj.weight", {H, IXH}, rnd(H * IXH, 0.5f));
+      f32(p + "indexer.q_norm.weight", {H}, around(H, 1.0f, 0.1f));
+      f32(p + "indexer.q_norm.bias", {H}, rnd(H, 0.05f));
+      f32(p + "indexer.k_norm.weight", {IXD}, around(IXD, 1.0f, 0.1f));
+      f32(p + "indexer.k_norm.bias", {IXD}, rnd(IXD, 0.05f));
+    } else {
+      f32(p + "attn_q.weight", {H, KD}, rnd(H * KD, 0.25f));
+      f32(p + "attn_k.weight", {H, KD * R}, rnd(H * KD * R, 0.25f));
+      f32(p + "attn_v.weight", {H, VD * R}, rnd(H * VD * R, 0.25f));
+      f32(p + "attn_gate.weight", {H, VD}, rnd(H * VD, 0.25f));
+      f32(p + "attn_output.weight", {VD, H}, rnd(VD * H, 0.15f));
+      f32(p + "ssm_conv1d.weight", {CK, CC}, rnd(CK * CC, 0.5f));
+      f32(p + "ssm_alpha.weight", {H, G}, rnd(H * G, 0.2f));
+      f32(p + "ssm_beta.weight", {H, G * R}, rnd(H * G * R, 0.3f));
+      f32(p + "ssm_a.weight", {G}, around(G, -1.0f, 0.5f));
+      f32(p + "ssm_dt.bias", {G}, rnd(G, 0.5f));
+      f32(p + "ssm_norm.weight", {VD}, around(VD, 1.0f, 0.1f));
+    }
+    if (!ffn) continue;
+    f32(p + "ffn_norm.weight", {H}, around(H, 1.0f, 0.1f));
+    f32(p + "hc_ffn_read.weight", {S}, around(S, 0.4f, 0.1f));
+    f32(p + "hc_ffn_write.weight", {S}, around(S, 1.0f, 0.2f));
+    f32(p + "hc_ffn_mix.weight", {S, S}, mix());
+    if (!moe) {
+      f32(p + "ffn_up.weight", {H, FF}, rnd(H * FF, 0.3f));
+      f32(p + "ffn_down.weight", {FF, H}, rnd(FF * H, 0.1f));
+      continue;
+    }
+    f32(p + "hc_moe_read.weight", {S}, around(S, 0.4f, 0.1f));
+    f32(p + "ffn_pre_exp_norm.weight", {H}, around(H, 1.0f, 0.1f));
+    f32(p + "ffn_gate_inp.weight", {H, NE}, rnd(H * NE, 0.5f));
+    f32(p + "exp_probs_b.bias", {NE}, rnd(NE, 0.1f));
+    f32(p + "ffn_latent_down.weight", {H, LAT}, rnd(H * LAT, 0.3f));
+    f32(p + "ffn_latent_up.weight", {LAT, H}, rnd(LAT * H, 0.3f));
+    f32(p + "ffn_routed_norm.weight", {LAT}, around(LAT, 1.0f, 0.1f));
+    f32(p + "ffn_up_exps.weight", {LAT, EF, NE}, rnd(LAT * EF * NE, 0.4f));
+    f32(p + "ffn_down_exps.weight", {EF, LAT, NE}, rnd(EF * LAT * NE, 0.2f));
+    f32(p + "ffn_up_shexp.weight", {H, EF}, rnd(H * EF, 0.3f));
+    f32(p + "ffn_down_shexp.weight", {EF, H}, rnd(EF * H, 0.1f));
+  }
+  return w.bytes();
 }
 
 // Writes the tiny model to `path`; false on I/O failure.

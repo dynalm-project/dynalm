@@ -413,6 +413,27 @@ void test_bert_bge(const std::string& bge_model) {
   std::printf("  bert/bge: [CLS]/[SEP] fallback, learned pos_embd, GELU plain MLP, CLS pooling, L2 norm = 1\n");
 }
 
+// A position table shorter than context_length would be read past its end: the load fails.
+void test_bert_position_table(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-bge-positions.gguf").string();
+  EngineOptions o;
+  o.model_path = path;
+  o.threads = 2;
+  CHECK(test::write_file(path,
+                         test::tiny_bert_bge_gguf(23, /*cross_encoder=*/false, /*pos_rows=*/127)));
+  auto short_table = Engine::create(o);
+  CHECK(!short_table.ok() && short_table.status().code() == StatusCode::kInvalidArgument);
+  CHECK(short_table.status().message().find("127 rows, fewer than context_length 128") !=
+        std::string::npos);
+  // Spare rows are never read: the model still loads.
+  CHECK(test::write_file(path,
+                         test::tiny_bert_bge_gguf(23, /*cross_encoder=*/false, /*pos_rows=*/130)));
+  auto long_table = Engine::create(o);
+  CHECK(long_table.ok() && (*long_table)->embed(std::vector<std::string>{"hello world"}).ok());
+  std::printf(
+      "  bert/bge: position table shorter than context_length refused at load, longer accepted\n");
+}
+
 // A BERT cross-encoder reranker: /v1/rerank in the Jina and TEI forms, the llama.cpp pair
 // layout, segment ids on the document, and clean 400s for the wrong kind of model.
 void test_rerank(const std::string& rerank_model, const std::string& emb_model) {
@@ -615,6 +636,7 @@ int main() {
   test_embeddings(model, emb_model);
   test_nomic_bert(nomic_model);
   test_bert_bge(bge_model);
+  test_bert_position_table(dir);
   test_rerank(rerank_model, bge_model);
   {
     test::TinyWhisper tw;

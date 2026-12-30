@@ -3,6 +3,21 @@
 ## [Unreleased]
 
 ### Added
+- `nemochonk` (Mistral 5 Nano Preview 95B-A7B) on the CPU, as llama.cpp b13759's graph: static
+  hyper-connections over three residual streams, the gated delta product, NoPE multi-query
+  attention with the lightning indexer (top_k tokens past top_k), clamped squared-ReLU FFNs and
+  the latent MoE; the `tekken-num3` pre-tokenizer. Checked against llama.cpp on a tiny
+  synthetic model; the multi-token prediction head and vision are not run.
+- Liquid AI LFM3 (GGUF arch `lfm3`, CPU; registry `lfm3:1.7b`): short convolution layers (layers
+  with no KV heads in `attention.head_count_kv`; `ShortConvConfig`, a per-sequence state of the last
+  `l_cache - 1` inputs, kept, checkpointed and reused like the Gated DeltaNet state) and grouped-query
+  attention with a per-head sigmoid output gate, sliding-window layers from
+  `attention.sliding_window_pattern` with `rope.freq_base_swa` (rope_freqs on the full layers only)
+  and sandwich norms. The `lfm2` pre-tokenizer (Llama 3 splits, merges ignored for whole-token
+  words): tokens equal llama-tokenize on 60 KB of wikitext. LFM3-1.7B Q8_0 against llama.cpp
+  b13759 (wikitext, 20 x 512): perplexity 23.49 vs 23.55, mean KL 0.0014, same top token 98.0%; an
+  fp64 NumPy port (`tools/ref_lfm3.py`) sides with DynaLM where greedy text first differs. Apple M4
+  Pro: decode 115 tok/s (llama.cpp 115), prefill of 512 tokens 957 tok/s (llama.cpp 754).
 - Text to speech with Qwen3-TTS 12 Hz CustomVoice (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`) on the
   CPU in fp32, from its Hugging Face folder: `dynalm speak <folder> "text" --voice ryan --language
   english [--instruct "..."]` and `dynalm serve --tts <folder>` (`/v1/audio/speech` with `voice`,
@@ -124,6 +139,8 @@
 - `model_sweep.py --quality`: a functional check (`tools/bench/quality_check.py`, 40 short tasks
   with checkable answers) that compares a quantization's score with the Q4_K_M file of the same
   model, so a file with bad weights is caught before it goes into the registry.
+- `tools/bench/quantcheck_check.py`: an optional second check with QuantCheck's questions (#79).
+  It needs `pip install llm-quantcheck==3.12.0`; the default check needs nothing extra.
 - The thinking of reasoning models is shown apart from the answer. `/v1/chat/completions` returns
   it in `reasoning_content` (streamed and not streamed; `"reasoning_format": "none"` keeps the old
   raw text), `dynalm run` and `dynalm chat` print it in a `<think>` block followed by a blank line,
@@ -154,6 +171,9 @@
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
 ### Fixed
+- `bert` models whose position table has fewer rows than `context_length` (for example a GGUF file
+  with a 512-row table and no `bert.context_length` key, which defaults to 2048) are now refused at
+  load with a clear error. A long input would have read past the end of the table.
 - BERT WordPiece: accented and some non-Latin text was tokenized wrong (all-MiniLM-L6-v2: cosine
   0.963 to the official model on German text, now 0.9998). Accents are stripped for uncased
   vocabularies as llama.cpp does, control characters are skipped, and non-ASCII symbols stay in the

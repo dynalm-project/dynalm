@@ -1,7 +1,7 @@
 #pragma once
 
 // Reasoning models (Qwen3, Qwen4, DeepSeek-R1) start a reply with their
-// thinking in "<think>...</think>", then the answer. Qwen4's prompt opens the
+// thinking in "<think>...</think>" (NemoChonk: "[THINK]...[/THINK]"), then the answer. Qwen4's prompt opens the
 // think block itself; the engine puts that "<think>" back in front of the
 // reply (GenerateParams::reply_prefix), so every reply has the same shape.
 //
@@ -17,6 +17,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include "common/core.h"
 
 namespace dynalm {
@@ -37,13 +38,19 @@ class ReasoningSplitter {
           const size_t b = held_.find_first_not_of(kSpace);
           if (b == std::string::npos) return d;  // only whitespace so far
           const std::string_view rest = std::string_view(held_).substr(b);
-          if (rest.size() < kOpen.size() && kOpen.starts_with(rest)) return d;  // may still become "<think>"
-          if (!rest.starts_with(kOpen)) {
-            state_ = kContent;
-            break;
+          bool may_open = false;
+          for (const auto& [open, close] : kTags) {
+            if (rest.size() < open.size() && open.starts_with(rest)) may_open = true;  // may still become a tag
+            if (rest.starts_with(open)) {
+              held_.erase(0, b + open.size());
+              close_ = close;
+              state_ = kThink;
+              break;
+            }
           }
-          held_.erase(0, b + kOpen.size());
-          state_ = kThink;
+          if (state_ == kThink) break;
+          if (may_open) return d;
+          state_ = kContent;
           break;
         }
         case kThink: {
@@ -53,17 +60,17 @@ class ReasoningSplitter {
             if (held_.empty()) return d;
             started_ = true;
           }
-          const size_t end = held_.find(kClose);
+          const size_t end = held_.find(close_);
           if (end != std::string::npos) {
             d.reasoning += rtrim(std::string_view(held_).substr(0, end));
-            held_.erase(0, end + kClose.size());
+            held_.erase(0, end + close_.size());
             state_ = kAfterThink;
             break;
           }
-          // Hold a possible start of "</think>" and the whitespace before it.
+          // Hold a possible start of the closing tag and the whitespace before it.
           size_t keep = 0;
-          for (size_t k = std::min(held_.size(), kClose.size() - 1); k > 0; --k) {
-            if (kClose.starts_with(std::string_view(held_).substr(held_.size() - k))) {
+          for (size_t k = std::min(held_.size(), close_.size() - 1); k > 0; --k) {
+            if (close_.starts_with(std::string_view(held_).substr(held_.size() - k))) {
               keep = k;
               break;
             }
@@ -101,8 +108,8 @@ class ReasoningSplitter {
   }
 
  private:
-  static constexpr std::string_view kOpen = "<think>";
-  static constexpr std::string_view kClose = "</think>";
+  static constexpr std::pair<std::string_view, std::string_view> kTags[] = {{"<think>", "</think>"},
+                                                                             {"[THINK]", "[/THINK]"}};
   static constexpr const char* kSpace = " \t\r\n";
   static std::string_view rtrim(std::string_view s) {
     const size_t e = s.find_last_not_of(kSpace);
@@ -111,6 +118,7 @@ class ReasoningSplitter {
 
   enum State { kStart, kThink, kAfterThink, kContent };
   State state_ = kStart;
+  std::string_view close_ = kTags[0].second;
   bool started_ = false;
   std::string held_;
 };
