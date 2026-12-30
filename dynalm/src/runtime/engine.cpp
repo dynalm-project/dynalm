@@ -729,8 +729,13 @@ void Engine::loop() {
       st.forward = transformer_->profile();
       st.pool = pool_->stats();
     }
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    stats_ = st;
+    const bool idle = scheduler_->idle();
+    {
+      std::lock_guard<std::mutex> lock(stats_mu_);
+      stats_ = st;
+      stats_idle_ = idle;
+    }
+    stats_cv_.notify_all();
   }
 }
 
@@ -741,6 +746,11 @@ int64_t Engine::kv_capacity_tokens() const {
 EngineStats Engine::stats() const {
   std::lock_guard<std::mutex> lock(stats_mu_);
   return stats_;
+}
+
+bool Engine::wait_idle(std::chrono::milliseconds timeout) const {
+  std::unique_lock<std::mutex> lock(stats_mu_);
+  return stats_cv_.wait_for(lock, timeout, [&] { return stats_idle_; });
 }
 
 Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> tokens, const GenerateParams& params,
@@ -805,6 +815,12 @@ Result<std::shared_ptr<RequestStream>> Engine::submit(std::vector<TokenId> token
     state->stream->push(std::move(out));
   };
 
+  {
+    // Until the loop publishes a step that includes this request, stats_
+    // must not read as idle (wait_idle() would return too early).
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    stats_idle_ = false;
+  }
   const uint64_t id = scheduler_->submit(std::move(r));
   stream->set_id(id);
   stream->set_cancel_fn([weak_core, id] {
