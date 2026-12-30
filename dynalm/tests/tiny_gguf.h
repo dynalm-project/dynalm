@@ -609,6 +609,51 @@ inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool wi
   return w.bytes();
 }
 
+// A tiny gemma4uv mmproj ("unified" Gemma 4 12B embedder) for
+// tiny_gemma4_gguf: base patch 4 with 3 x 3 merging (12-pixel patches of 432
+// values), width 64, x / y position tables of 32, projection to 64, no ViT
+// layers. The patch linear is fp32 with a bias, the projection Q8_0.
+inline std::vector<uint8_t> tiny_gemma4uv_mmproj_gguf(uint32_t seed = 41) {
+  GgufWriter w;
+  constexpr uint64_t E = 64, PS = 4, K = 3 * (PS * 3) * (PS * 3), SIDE = 32, P = 64;
+  w.kv_str("general.architecture", "clip");
+  w.kv_str("clip.vision.projector_type", "gemma4uv");
+  w.kv_bool("clip.has_vision_encoder", true);
+  w.kv_bool("clip.use_gelu", true);
+  w.kv_u32("clip.vision.image_size", static_cast<uint32_t>(PS * SIDE));
+  w.kv_u32("clip.vision.patch_size", static_cast<uint32_t>(PS));
+  w.kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(E));
+  w.kv_u32("clip.vision.feed_forward_length", 0);
+  w.kv_u32("clip.vision.block_count", 0);
+  w.kv_u32("clip.vision.attention.head_count", 0);
+  w.kv_u32("clip.vision.projection_dim", static_cast<uint32_t>(P));
+  w.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  w.kv_f32s("clip.vision.image_mean", {0.0f, 0.0f, 0.0f});
+  w.kv_f32s("clip.vision.image_std", {1.0f, 1.0f, 1.0f});
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("v.patch_norm.1.weight", 0, {K}, f32_bytes(ones(K)));
+  w.tensor("v.patch_norm.1.bias", 0, {K}, f32_bytes(rnd(K, 0.1f)));
+  w.tensor("v.patch_embd.weight", 0, {K, E}, f32_bytes(rnd(K * E, 0.1f)));
+  w.tensor("v.patch_embd.bias", 0, {E}, f32_bytes(rnd(E, 0.1f)));
+  w.tensor("v.patch_norm.2.weight", 0, {E}, f32_bytes(ones(E)));
+  w.tensor("v.patch_norm.2.bias", 0, {E}, f32_bytes(rnd(E, 0.1f)));
+  w.tensor("v.position_embd.weight", 0, {E, SIDE, 2}, f32_bytes(rnd(E * SIDE * 2, 0.5f)));
+  w.tensor("v.patch_norm.3.weight", 0, {E}, f32_bytes(ones(E)));
+  w.tensor("v.patch_norm.3.bias", 0, {E}, f32_bytes(rnd(E, 0.1f)));
+  w.tensor("mm.input_projection.weight", 8, {E, P}, q8_0_bytes(rnd(E * P, 0.2f)));
+  return w.bytes();
+}
+
 // A tiny qwen3vl_merger mmproj (clip) for the qwen3vl TinyModelSpec: patch 4,
 // a 16 x 16 learned position grid (64-pixel images), 2 layers of width 32
 // (2 heads of 16), FFN 64; layer 0 feeds a deepstack merger. Output rows:

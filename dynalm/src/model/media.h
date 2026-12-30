@@ -16,7 +16,12 @@ struct MediaSegment {
   int32_t start = 0;               // first prompt position (KV slot) of the rows
   int32_t grid_w = 0, grid_h = 0;  // rows = grid_w * grid_h, row-major
   std::vector<float> embd;         // [rows, MediaInput::width]
+  // The rows attend to each other in the text model, not only to earlier
+  // rows (llama.cpp's non-causal image batches: Gemma 4 models larger than
+  // E4B). Such a segment is computed in one forward pass.
+  bool bidirectional = false;
   int32_t rows() const { return grid_w * grid_h; }
+  int32_t end() const { return start + rows(); }
   // RoPE positions the segment takes: max(grid_w, grid_h).
   int32_t rope_span() const { return std::max(grid_w, grid_h); }
 };
@@ -32,6 +37,18 @@ struct MediaInput {
       if (p < s.start) break;
     }
     return nullptr;
+  }
+
+  // A prompt chunk of n positions from `start`, shortened or lengthened so it
+  // does not end inside a bidirectional segment: it stops before the segment
+  // when it starts before it, else it runs to the segment's end.
+  int32_t fit_chunk(int32_t start, int32_t n) const {
+    for (const MediaSegment& s : segments) {
+      if (!s.bidirectional || s.end() <= start) continue;
+      if (s.start >= start + n) break;
+      if (s.end() > start + n) return s.start > start ? s.start - start : s.end() - start;
+    }
+    return n;
   }
 
   // M-RoPE position (t, h, w, e) of prompt position p. A segment starting at

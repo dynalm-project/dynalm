@@ -293,13 +293,8 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
         return Unsupported("--mmproj: the " + c.architecture + " text model does not take " + vc.projector +
                            " image rows");
       }
-      // llama.cpp attends bidirectionally over an image's rows on the Gemma 4
-      // models larger than E4B (hidden 2560; E2B: 1536), which is not
-      // implemented: they are refused rather than run causally.
-      if (!qwen_vl && c.hidden_size > 2560) {
-        return Unsupported("--mmproj: image input for Gemma 4 runs on E2B / E4B only (larger models attend "
-                           "bidirectionally over images, not implemented yet)");
-      }
+      // Gemma 4 larger than E4B: an image's rows attend to each other
+      // (VisionConfig::bidirectional), as llama.cpp decodes them.
       if (vc.output_width() != c.input_embedding_width()) {
         return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
                                " values, the text model takes " + std::to_string(c.input_embedding_width()) +
@@ -433,6 +428,17 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   if (opts.max_batch_tokens <= 0) {
     opts.max_batch_tokens = std::max({256, opts.scheduler.prefill_token_budget + opts.scheduler.decode_token_budget + 1,
                                       opts.scheduler.solo_prefill_chunk});
+  }
+  if (e->vision_ != nullptr && e->vision_->config().bidirectional) {
+    // An image whose rows attend to each other is one prefill chunk
+    // (MediaInput::fit_chunk), next to a step's decode rows.
+    const vision::VisionConfig& vc = e->vision_->config();
+    const int64_t align = static_cast<int64_t>(vc.patch_size) * vc.merge;
+    const auto need = static_cast<int32_t>(vc.max_pixels / (align * align) + opts.scheduler.decode_token_budget + 1);
+    if (opts.max_batch_tokens < need) {
+      LOG_INFO("Batch: {} rows (was {}), for a whole image in one step", need, opts.max_batch_tokens);
+      opts.max_batch_tokens = need;
+    }
   }
   // int8 activation rows (DD-053) on DynaCore's CPU kernels. ARM64: up to
   // kNeonInt8Rows, where the SDOT row kernels beat the fp32 expand GEMM at

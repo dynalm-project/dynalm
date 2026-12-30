@@ -527,6 +527,14 @@ bool Scheduler::step() {
       int32_t n = std::min(e->seq->pending(), budget - used);
       if (!decode && prefill_chunk > 0) n = std::min(n, prefill_chunk);
       if (n <= 0) continue;
+      if (!decode && e->media) {
+        // An image whose rows attend to each other goes in one chunk, past
+        // the budget when it must (the engine sizes max_batch_tokens for it);
+        // after other prompt rows only when it fits beside them.
+        const int32_t fit = e->media->fit_chunk(e->seq->num_computed(), n);
+        if (fit > n && used > 0 && used + fit > budget) continue;
+        n = fit;
+      }
       e->spec_drafts = 0;
       if (decode && config_.spec_k > 0) n += plan_drafts(*e, budget - used - 1, step_no, used);
       const int64_t t_kv = now_ns();

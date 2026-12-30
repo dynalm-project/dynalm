@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Added
+- Image input on Gemma 4 models larger than E4B (CPU). An image's rows now attend to each other,
+  as llama.cpp's mtmd decodes them on every Gemma 4 model except E2B / E4B. Such an image is
+  prefilled in one chunk. Also adds the 12B mmproj's `gemma4uv` encoder (patch LayerNorms, a
+  linear layer, position tables and the projection; no ViT). On gemma-4-12b-it Q4_K_M with the
+  BF16 mmproj, against llama.cpp b13759: image row cosine min 0.999999 (fp64 NumPy port
+  `tools/ref_gemma4uv.py`: relative error 2.7e-7), logits after the image mean KL 0.053 with the
+  same top token at 12 of 13 positions (text-only control: 0.034), and the greedy description
+  matches for its first 12 tokens. The 31B (`gemma4v`) now loads but was not checked. Details:
+  [docs/perf/gemma4-vision-12b-2026-12.md](docs/perf/gemma4-vision-12b-2026-12.md).
 - `nemochonk` (Mistral 5 Nano Preview 95B-A7B) on the CPU, as llama.cpp b13759's graph: static
   hyper-connections over three residual streams, the gated delta product, NoPE multi-query
   attention with the lightning indexer (top_k tokens past top_k), clamped squared-ReLU FFNs and
