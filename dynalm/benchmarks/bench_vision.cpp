@@ -12,6 +12,8 @@
 //   BENCH_VISION_INT8=<rows>: int8 activations up to that many rows, as the engine.
 //   BENCH_VISION_CHUNK=<rows>: the prompt in passes of that many rows.
 //   BENCH_VISION_EXPERT_CACHE=<MiB>: MoE experts read into a RAM cache of that size.
+//   BENCH_VISION_CAUSAL=1: the image rows causal even where the model attends
+//   bidirectionally over them (Gemma 4 larger than E4B), for a control run.
 
 #include <chrono>
 #include <cstdio>
@@ -104,6 +106,7 @@ int main(int argc, char** argv) {
     tail_start = static_cast<int32_t>(tokens.size());
     tokens.push_back(tok.find_token((*vm)->config().image_end));
     if (Status s = tok.encode(prompt.substr(at + kMediaMarker.size()), false, true, tokens); !s.ok()) return fail(s);
+    if (std::getenv("BENCH_VISION_CAUSAL")) seg->bidirectional = false;
     media->segments.push_back(std::move(*seg));
   }
 
