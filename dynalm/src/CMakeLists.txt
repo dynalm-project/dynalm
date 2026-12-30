@@ -13,6 +13,7 @@ add_library(dynalm_runtime STATIC
   audio/mel.cpp
   audio/nemo_features.cpp
   audio/parakeet.cpp
+  audio/qwen3_tts.cpp
   audio/speech_model.cpp
   audio/wav.cpp
   audio/whisper.cpp

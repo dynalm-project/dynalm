@@ -18,7 +18,7 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert` including bge-m3, Qwen3-Embedding), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
 | `POST /v1/rerank` | Reranking | llama.cpp-compatible reranking for reranker models (Qwen3-Reranker, BERT cross-encoders): relevance of each document to a query, sorted. Also at `/rerank`, `/v1/reranking`, `/reranking`. |
 | `POST /v1/audio/transcriptions` | Speech to text | OpenAI-compatible transcription with a Whisper, Parakeet or Cohere Transcribe model (`dynalm serve <model> --stt MODEL`): multipart `file` (WAV), `language`, `response_format` `json`, `text` or `verbose_json`. `POST /v1/audio/translations` translates to English. |
-| `POST /v1/audio/speech` | Text to speech | OpenAI-compatible speech with a Kokoro-82M model (`dynalm serve <model> --tts FOLDER`): JSON `input`, `voice`, `response_format` `wav` or `pcm`, `speed`. |
+| `POST /v1/audio/speech` | Text to speech | OpenAI-compatible speech with a Kokoro-82M or Qwen3-TTS 12 Hz CustomVoice model (`dynalm serve <model> --tts FOLDER`): JSON `input`, `voice`, `response_format` `wav` or `pcm`, `speed` (Kokoro), `instructions` and `language` (Qwen3-TTS). |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
 | `GET /metrics` | Observability | Prometheus text-format metrics covering TTFT, tokens/sec, KV cache blocks, and process RSS memory. |
@@ -327,6 +327,24 @@ curl http://127.0.0.1:8000/v1/audio/speech -H 'Content-Type: application/json' \
 **Current limits:** English text only (other languages through `phonemes`); words outside misaki's
 lexicons are dropped (no espeak-ng fallback); the whole file is returned at once (no streaming).
 One request is synthesized at a time; others wait. The model runs on the CPU.
+
+**Qwen3-TTS:** start the server with a `Qwen3-TTS-12Hz-*-CustomVoice` folder instead
+([cli.md](cli.md#dynalm-speak-with-qwen3-tts-12-hz-customvoice)):
+
+```bash
+dynalm serve qwen3:4b --tts qwen3-tts
+curl http://127.0.0.1:8000/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","input":"Hello from DynaLM.","voice":"vivian","language":"english",
+       "instructions":"Speak warmly"}' -o hello.wav
+```
+
+- `voice`: a speaker from the folder's `config.json` (`aiden`, `dylan`, `eric`, `ono_anna`, `ryan`,
+  `serena`, `sohee`, `uncle_fu`, `vivian`; default `ryan`).
+- `instructions`: a style instruction, as OpenAI's field (1.7B models).
+- `language` (DynaLM extension): `auto` (default), `english`, `chinese`, ...
+- `speed` other than 1 and `phonemes` return `400`. Codes are sampled as the reference does, so
+  each request sounds a little different. The model is large (6.9 GB in fp32) and slower than real
+  time on the CPU.
 
 ---
 
