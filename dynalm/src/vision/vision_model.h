@@ -10,7 +10,9 @@
 //   deepstack features from some vision layers;
 // - gemma4v (Gemma 4): an RMS-norm ViT with per-head Q/K norms, V norm, 2-D
 //   NeoX RoPE, clamped linears and x / y position tables, average pooling of
-//   n x n patches and a projection to the text width.
+//   n x n patches and a projection to the text width;
+// - gemma4uv (Gemma 4 12B): no ViT; patches of n x n base patches through
+//   LayerNorms, one linear and x / y position tables, then the projection.
 // The encoder runs on DynaCore's CPU device with its own threads, serialized.
 
 #include <array>
@@ -40,6 +42,9 @@ struct VisionConfig {
   int64_t min_pixels = 0, max_pixels = 0;
   bool round_half_even = true;  // the sizing rule's rounding (Qwen-VL: Python round)
   float rope_theta = 10000.0f;
+  // The text model attends bidirectionally within an image's rows
+  // (MediaSegment::bidirectional): Gemma 4 larger than E4B, as llama.cpp.
+  bool bidirectional = false;
   // Text-side markers around an image's rows, and the token at its rows.
   std::string image_begin, image_end, image_pad;
   // Values per output row: the merger's and each deepstack merger's.
@@ -49,6 +54,8 @@ struct VisionConfig {
 class VisionModel {
  public:
   static Result<std::unique_ptr<VisionModel>> load(const std::string& mmproj_path, int threads = 0);
+  // Whether the mmproj file has a vision encoder (false also when it cannot be read).
+  static bool has_vision(const std::string& mmproj_path);
   ~VisionModel();
 
   const VisionConfig& config() const { return cfg_; }
@@ -75,6 +82,9 @@ class VisionModel {
   Status bind(const gguf::GgufFile& f);
   Status bind_gemma4v(const gguf::GgufFile& f);
   Result<MediaSegment> encode_gemma4v(std::span<const float> planar, int32_t width, int32_t height);
+  Status bind_gemma4uv(const gguf::GgufFile& f);
+  Result<MediaSegment> encode_gemma4uv(std::span<const float> planar, int32_t width, int32_t height);
+  TensorView uv_norm_w_[3], uv_norm_b_[3];  // gemma4uv: patch, embedding and position LayerNorms
   // Gemma 4 clamped linear: y = clamp(clamp(x) W^T) (x unchanged).
   struct Linear {
     TensorView w;

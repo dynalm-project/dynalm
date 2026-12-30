@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "audio/audio_encoder.h"
 #include "dynacore/base/status.h"
 #include "dynacore/device/device.h"
 #include "dynacore/execution/thread_pool.h"
@@ -34,17 +35,19 @@ struct Gemma4AudioConfig {
   std::string audio_begin = "<|audio>", audio_end = "<audio|>", audio_pad = "<|audio|>";
 };
 
-class Gemma4AudioEncoder {
+class Gemma4AudioEncoder final : public AudioEncoder {
  public:
   // nullptr result (OK status) when the mmproj has no gemma4a audio encoder.
   static Result<std::unique_ptr<Gemma4AudioEncoder>> load(const std::string& mmproj_path, int threads = 0);
-  ~Gemma4AudioEncoder();
+  ~Gemma4AudioEncoder() override;
+
+  const AudioEncoderInfo& info() const override { return info_; }
 
   const Gemma4AudioConfig& config() const { return cfg_; }
   // Rows the encoder gives for this many 16 kHz samples.
-  int32_t rows_for(int64_t samples) const;
+  int32_t rows_for(int64_t samples) const override;
   // 16 kHz mono samples -> one segment of rows ([rows][proj_dim]); `start` is left 0.
-  Result<MediaSegment> encode(std::span<const float> pcm16k);
+  Result<MediaSegment> encode(std::span<const float> pcm16k) override;
   // The log-mel of one 30 s segment, [frames][mels] (checks).
   std::vector<float> log_mel(std::span<const float> pcm16k, int64_t& frames) const;
 
@@ -64,6 +67,7 @@ class Gemma4AudioEncoder {
   Result<std::vector<float>> encode_segment(const std::vector<float>& mel, int64_t frames, int64_t& rows);
 
   Gemma4AudioConfig cfg_;
+  AudioEncoderInfo info_;
   std::unique_ptr<gguf::GgufFile> file_;
   std::vector<Tensor> owned_;
   std::unique_ptr<ThreadPool> pool_;

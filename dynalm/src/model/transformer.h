@@ -429,6 +429,9 @@ class Transformer {
   std::vector<int32_t> batch_rope_pos_;
   // Rows of the batch that take an image row (SeqBatch::media), and its values.
   std::vector<std::pair<int64_t, const float*>> media_rows_;
+  // Per row, the end of the keys it attends to (AttentionParams::key_end);
+  // empty unless the batch has rows of a bidirectional media segment.
+  std::vector<int32_t> batch_key_end_;
   std::vector<KvLayerView> kv_views_;
 
   void mark(ForwardOp op);

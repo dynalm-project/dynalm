@@ -197,8 +197,8 @@ dynalm models --available                                                       
 - **Rerankers** (`/v1/rerank`, llama.cpp-compatible, CPU): Qwen3-Reranker (`qwen3-reranker:0.6b`,
   `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
   ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
-- **Image input** (CPU): Qwen3-VL, Qwen4-35B-A3B and Gemma 4 with their mmproj files (`--mmproj`,
-  `--image`, `image_url` data URLs).
+- **Image input** (CPU): Qwen3-VL, Qwen4-35B-A3B and Gemma 4 (E2B, E4B, 12B; 31B not checked) with their mmproj
+  files (`--mmproj`, `--image`, `image_url` data URLs).
 - **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
   large-v3-turbo, from whisper.cpp's `ggml-*.bin` files; NVIDIA Parakeet TDT (`parakeet-tdt-0.6b-v3`)
   and Cohere Transcribe 2.0 from their Hugging Face folders.

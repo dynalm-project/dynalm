@@ -32,6 +32,13 @@ Result<Tensor> f32_tensor(int64_t rows, int64_t cols) { return Tensor::zeros(DTy
 
 VisionModel::~VisionModel() = default;
 
+bool VisionModel::has_vision(const std::string& mmproj_path) {
+  auto f = gguf::GgufFile::open(mmproj_path);
+  if (!f.ok()) return false;
+  auto v = (*f)->get_bool("clip.has_vision_encoder");
+  return v.ok() && *v;
+}
+
 Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj_path, int threads) {
   ENGINE_ASSIGN_OR_RETURN(std::unique_ptr<gguf::GgufFile> f, gguf::GgufFile::open(mmproj_path));
   auto arch = f->get_string("general.architecture");
@@ -42,10 +49,12 @@ Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj
   if (!proj.ok()) proj = f->get_string("clip.projector_type");
   if (!proj.ok()) return Corrupt(mmproj_path + ": no clip.projector_type");
   c.projector = std::string(*proj);
-  if (c.projector != "qwen3vl_merger" && c.projector != "gemma4v") {
-    return Unsupported("vision projector '" + c.projector + "' (supported: qwen3vl_merger, gemma4v)");
+  if (c.projector != "qwen3vl_merger" && c.projector != "gemma4v" && c.projector != "gemma4uv") {
+    return Unsupported("vision projector '" + c.projector + "' (supported: qwen3vl_merger, gemma4v, gemma4uv)");
   }
-  const bool g4 = c.projector == "gemma4v";
+  // gemma4uv (Gemma 4 12B): no ViT, only a patch embedder and the projection.
+  const bool g4u = c.projector == "gemma4uv";
+  const bool g4 = c.projector == "gemma4v" || g4u;
   if (auto v = f->get_bool("clip.has_vision_encoder"); !v.ok() || !*v) {
     return Unsupported(mmproj_path + ": no vision encoder (audio-only mmproj files are not supported)");
   }
@@ -58,9 +67,11 @@ Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj
   ENGINE_RETURN_IF_ERROR(get_int("clip.vision.image_size", c.image_size, 1, 1 << 16));
   ENGINE_RETURN_IF_ERROR(get_int("clip.vision.patch_size", c.patch_size, 1, 1024));
   ENGINE_RETURN_IF_ERROR(get_int("clip.vision.embedding_length", c.hidden, 1, 1 << 16));
-  ENGINE_RETURN_IF_ERROR(get_int("clip.vision.feed_forward_length", c.ff, 1, 1 << 18));
-  ENGINE_RETURN_IF_ERROR(get_int("clip.vision.block_count", c.layers, 1, 1024));
-  ENGINE_RETURN_IF_ERROR(get_int("clip.vision.attention.head_count", c.heads, 1, 1024));
+  if (!g4u) {
+    ENGINE_RETURN_IF_ERROR(get_int("clip.vision.feed_forward_length", c.ff, 1, 1 << 18));
+    ENGINE_RETURN_IF_ERROR(get_int("clip.vision.block_count", c.layers, 1, 1024));
+    ENGINE_RETURN_IF_ERROR(get_int("clip.vision.attention.head_count", c.heads, 1, 1024));
+  }
   ENGINE_RETURN_IF_ERROR(get_int("clip.vision.projection_dim", c.proj_dim, 1, 1 << 18));
   if (g4) {
     // llama.cpp's Gemma 4 settings: 3 x 3 pooling unless the file says
@@ -75,6 +86,15 @@ Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj
     c.image_begin = "<|image>";
     c.image_end = "<image|>";
     c.image_pad = "<|image|>";
+    if (g4u) {
+      // As llama.cpp: the "unified" embedder takes k x k patches in one
+      // linear, so a patch is k times larger and nothing is pooled.
+      c.patch_size *= c.merge;
+      c.merge = 1;
+    }
+    // llama.cpp decodes a Gemma 4 image's rows non-causally except on E2B
+    // (projection 1536) and E4B (2560).
+    c.bidirectional = g4u || (c.proj_dim != 1536 && c.proj_dim != 2560);
   } else {
     if (f->find("clip.vision.spatial_merge_size") != nullptr) {
       ENGINE_RETURN_IF_ERROR(get_int("clip.vision.spatial_merge_size", c.merge, 1, 16));
@@ -84,7 +104,7 @@ Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj
     c.image_end = "<|vision_end|>";
     c.image_pad = "<|image_pad|>";
   }
-  if (c.hidden % c.heads != 0 || (c.hidden / c.heads) % 4 != 0) return Corrupt("vision head size must divide by 4");
+  if (!g4u && (c.hidden % c.heads != 0 || (c.hidden / c.heads) % 4 != 0)) return Corrupt("vision head size must divide by 4");
   if (auto use_gelu = f->get_bool("clip.use_gelu"); !use_gelu.ok() || !*use_gelu) {
     if (!g4) return Unsupported("qwen3vl_merger without clip.use_gelu (only the GELU feed-forward is implemented)");
   }
@@ -119,7 +139,7 @@ Result<std::unique_ptr<VisionModel>> VisionModel::load(const std::string& mmproj
   }
   c.min_pixels = std::min(c.min_pixels, c.max_pixels);
 
-  ENGINE_RETURN_IF_ERROR(g4 ? m->bind_gemma4v(*f) : m->bind(*f));
+  ENGINE_RETURN_IF_ERROR(g4u ? m->bind_gemma4uv(*f) : g4 ? m->bind_gemma4v(*f) : m->bind(*f));
   m->file_ = std::move(f);
   const int n = threads > 0 ? threads : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   m->pool_ = std::make_unique<ThreadPool>(n);
@@ -255,7 +275,12 @@ void VisionModel::merger(const Merger& mg, const TensorView& in, int64_t rows, c
 
 Result<MediaSegment> VisionModel::encode_pixels(std::span<const float> planar, int32_t width, int32_t height) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (cfg_.projector == "gemma4v") return encode_gemma4v(planar, width, height);
+  if (cfg_.projector == "gemma4v" || cfg_.projector == "gemma4uv") {
+    Result<MediaSegment> seg = cfg_.projector == "gemma4v" ? encode_gemma4v(planar, width, height)
+                                                           : encode_gemma4uv(planar, width, height);
+    if (seg.ok()) seg->bidirectional = cfg_.bidirectional;
+    return seg;
+  }
   const VisionConfig& c = cfg_;
   const int32_t ps = c.patch_size, align = ps * c.merge;
   if (width <= 0 || height <= 0 || width % align != 0 || height % align != 0) {
@@ -703,6 +728,112 @@ Result<MediaSegment> VisionModel::encode_gemma4v(std::span<const float> planar, 
   seg.grid_h = static_cast<int32_t>(oy);
   seg.embd.assign(static_cast<size_t>(no * P), 0.0f);
   clamped(g4_proj_, pooled.view(), view2d(seg.embd.data(), no, P, P * 4));
+  ENGINE_RETURN_IF_ERROR(d.take_error());
+  return seg;
+}
+
+// gemma4uv (llama.cpp's models/gemma4uv.cpp): patch (k x k of the base
+// patches, pixels as given) -> LayerNorm -> linear with bias -> LayerNorm ->
+// + x / y position tables -> LayerNorm -> RMS norm without a weight -> the
+// projection. The LayerNorms are PyTorch's default (eps 1e-5).
+Status VisionModel::bind_gemma4uv(const gguf::GgufFile& f) {
+  const VisionConfig& c = cfg_;
+  const int64_t H = c.hidden, P = c.proj_dim, kpix = 3 * static_cast<int64_t>(c.patch_size) * c.patch_size;
+  const auto get = [&](const std::string& name, TensorShape shape, bool f32) -> Result<TensorView> {
+    const gguf::TensorInfo* info = f.find_tensor(name);
+    if (info == nullptr) return Corrupt("mmproj: missing tensor " + name);
+    if (!(info->shape == shape)) {
+      return Corrupt("mmproj: tensor " + name + " has shape " + info->shape.to_string() + ", expected " + shape.to_string());
+    }
+    ENGINE_ASSIGN_OR_RETURN(Tensor t, f.load_tensor(*info));
+    if (t.dtype() == DType::kF32 || !f32) {
+      owned_.push_back(t);
+      return t.view();
+    }
+    ENGINE_ASSIGN_OR_RETURN(Tensor out, Tensor::empty(DType::kF32, shape));
+    if (!dequantize_row(t.dtype(), t.data(), out.data_as<float>(), shape.numel())) {
+      return Unsupported("mmproj: tensor " + name + " has an unsupported type");
+    }
+    owned_.push_back(out);
+    return out.view();
+  };
+  ENGINE_ASSIGN_OR_RETURN(patch_w0_, get("v.patch_embd.weight", TensorShape{H, kpix}, false));
+  ENGINE_ASSIGN_OR_RETURN(patch_b_, get("v.patch_embd.bias", TensorShape{H}, true));
+  for (int i = 0; i < 3; ++i) {
+    const std::string p = "v.patch_norm." + std::to_string(i + 1) + ".";
+    const int64_t w = i == 0 ? kpix : H;
+    ENGINE_ASSIGN_OR_RETURN(uv_norm_w_[i], get(p + "weight", TensorShape{w}, true));
+    ENGINE_ASSIGN_OR_RETURN(uv_norm_b_[i], get(p + "bias", TensorShape{w}, true));
+  }
+  const gguf::TensorInfo* pe = f.find_tensor("v.position_embd.weight");
+  if (pe == nullptr || pe->shape.rank() != 3 || pe->shape[0] != 2 || pe->shape[2] != H) {
+    return Corrupt("mmproj: bad v.position_embd.weight (x and y tables expected)");
+  }
+  ENGINE_ASSIGN_OR_RETURN(pos_embd_, get("v.position_embd.weight", pe->shape, true));
+  ENGINE_ASSIGN_OR_RETURN(g4_proj_.w, get("mm.input_projection.weight", TensorShape{P, H}, false));
+  return Status::Ok();
+}
+
+Result<MediaSegment> VisionModel::encode_gemma4uv(std::span<const float> planar, int32_t width, int32_t height) {
+  const VisionConfig& c = cfg_;
+  const int32_t ps = c.patch_size;
+  if (width <= 0 || height <= 0 || width % ps != 0 || height % ps != 0) {
+    return InvalidArgument("vision: image size must be a positive multiple of " + std::to_string(ps));
+  }
+  if (planar.size() != static_cast<size_t>(3) * static_cast<size_t>(width) * static_cast<size_t>(height)) {
+    return InvalidArgument("vision: pixel buffer size does not match the image size");
+  }
+  const int64_t npx = width / ps, npy = height / ps, n = npx * npy;
+  const int64_t H = c.hidden, P = c.proj_dim, kpix = 3 * static_cast<int64_t>(ps) * ps;
+  const int64_t side = pos_embd_.dim(1);
+  if (npx > side || npy > side) return InvalidArgument("vision: image larger than the position tables");
+  constexpr float kLayerNormEps = 1e-5f;
+  Device& d = *cpu_;
+
+  // Patches in row-major order (y, x), each laid out (channel, y, x) as ggml's im2col.
+  ENGINE_ASSIGN_OR_RETURN(Tensor patches, f32_tensor(n, kpix));
+  const size_t plane = static_cast<size_t>(width) * static_cast<size_t>(height);
+  d.host_parallel_for(static_cast<size_t>(n), [&](size_t b, size_t e) {
+    for (size_t r = b; r < e; ++r) {
+      float* dst = patches.data_as<float>() + static_cast<int64_t>(r) * kpix;
+      const int64_t x0 = static_cast<int64_t>(r) % npx * ps, y0 = static_cast<int64_t>(r) / npx * ps;
+      for (int64_t ch = 0; ch < 3; ++ch) {
+        for (int64_t ky = 0; ky < ps; ++ky) {
+          const float* src = planar.data() + static_cast<size_t>(ch) * plane + static_cast<size_t>((y0 + ky) * width + x0);
+          std::copy_n(src, ps, dst + (ch * ps + ky) * ps);
+        }
+      }
+    }
+  });
+  d.layer_norm(patches.view(), uv_norm_w_[0], &uv_norm_b_[0], kLayerNormEps, patches.view());
+  ENGINE_ASSIGN_OR_RETURN(Tensor x, f32_tensor(n, H));
+  d.matmul(patches.view(), patch_w0_, &patch_b_, x.view());
+  patches = Tensor();
+  d.layer_norm(x.view(), uv_norm_w_[1], &uv_norm_b_[1], kLayerNormEps, x.view());
+  {
+    const float* tx = pos_embd_.data_as<const float>();
+    const float* ty = tx + side * H;
+    for (int64_t r = 0; r < n; ++r) {
+      float* xr = x.data_as<float>() + r * H;
+      const float* a = tx + (r % npx) * H;
+      const float* b = ty + (r / npx) * H;
+      for (int64_t i = 0; i < H; ++i) xr[i] += a[i] + b[i];
+    }
+  }
+  d.layer_norm(x.view(), uv_norm_w_[2], &uv_norm_b_[2], kLayerNormEps, x.view());
+  // Pre-projection RMS norm (no weight), then the projection.
+  ENGINE_ASSIGN_OR_RETURN(Tensor ones, f32_tensor(1, H));
+  std::fill_n(ones.data_as<float>(), H, 1.0f);
+  TensorLayout ul;
+  ul.dtype = DType::kF32;
+  ul.shape = TensorShape{H};
+  ul.strides = {4, 0, 0, 0};
+  d.rms_norm(x.view(), TensorView(ones.data(), ul), c.eps, x.view());
+  MediaSegment seg;
+  seg.grid_w = static_cast<int32_t>(npx);
+  seg.grid_h = static_cast<int32_t>(npy);
+  seg.embd.assign(static_cast<size_t>(n * P), 0.0f);
+  d.matmul(x.view(), g4_proj_.w, nullptr, view2d(seg.embd.data(), n, P, P * 4));
   ENGINE_RETURN_IF_ERROR(d.take_error());
   return seg;
 }

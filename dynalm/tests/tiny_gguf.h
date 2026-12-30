@@ -609,6 +609,51 @@ inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool wi
   return w.bytes();
 }
 
+// A tiny gemma4uv mmproj ("unified" Gemma 4 12B embedder) for
+// tiny_gemma4_gguf: base patch 4 with 3 x 3 merging (12-pixel patches of 432
+// values), width 64, x / y position tables of 32, projection to 64, no ViT
+// layers. The patch linear is fp32 with a bias, the projection Q8_0.
+inline std::vector<uint8_t> tiny_gemma4uv_mmproj_gguf(uint32_t seed = 41) {
+  GgufWriter w;
+  constexpr uint64_t E = 64, PS = 4, K = 3 * (PS * 3) * (PS * 3), SIDE = 32, P = 64;
+  w.kv_str("general.architecture", "clip");
+  w.kv_str("clip.vision.projector_type", "gemma4uv");
+  w.kv_bool("clip.has_vision_encoder", true);
+  w.kv_bool("clip.use_gelu", true);
+  w.kv_u32("clip.vision.image_size", static_cast<uint32_t>(PS * SIDE));
+  w.kv_u32("clip.vision.patch_size", static_cast<uint32_t>(PS));
+  w.kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(E));
+  w.kv_u32("clip.vision.feed_forward_length", 0);
+  w.kv_u32("clip.vision.block_count", 0);
+  w.kv_u32("clip.vision.attention.head_count", 0);
+  w.kv_u32("clip.vision.projection_dim", static_cast<uint32_t>(P));
+  w.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  w.kv_f32s("clip.vision.image_mean", {0.0f, 0.0f, 0.0f});
+  w.kv_f32s("clip.vision.image_std", {1.0f, 1.0f, 1.0f});
+  Rng rng{seed};
+  auto rnd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("v.patch_norm.1.weight", 0, {K}, f32_bytes(ones(K)));
+  w.tensor("v.patch_norm.1.bias", 0, {K}, f32_bytes(rnd(K, 0.1f)));
+  w.tensor("v.patch_embd.weight", 0, {K, E}, f32_bytes(rnd(K * E, 0.1f)));
+  w.tensor("v.patch_embd.bias", 0, {E}, f32_bytes(rnd(E, 0.1f)));
+  w.tensor("v.patch_norm.2.weight", 0, {E}, f32_bytes(ones(E)));
+  w.tensor("v.patch_norm.2.bias", 0, {E}, f32_bytes(rnd(E, 0.1f)));
+  w.tensor("v.position_embd.weight", 0, {E, SIDE, 2}, f32_bytes(rnd(E * SIDE * 2, 0.5f)));
+  w.tensor("v.patch_norm.3.weight", 0, {E}, f32_bytes(ones(E)));
+  w.tensor("v.patch_norm.3.bias", 0, {E}, f32_bytes(rnd(E, 0.1f)));
+  w.tensor("mm.input_projection.weight", 8, {E, P}, q8_0_bytes(rnd(E * P, 0.2f)));
+  return w.bytes();
+}
+
 // A tiny qwen3vl_merger mmproj (clip) for the qwen3vl TinyModelSpec: patch 4,
 // a 16 x 16 learned position grid (64-pixel images), 2 layers of width 32
 // (2 heads of 16), FFN 64; layer 0 feeds a deepstack merger. Output rows:
@@ -1090,8 +1135,9 @@ inline std::vector<uint8_t> tiny_deepseek_gguf(const TinyDeepSeekSpec& m = {}) {
 // 4 query heads / 2 KV heads of 32, short convolution l_cache 4, window 8
 // (RoPE base 10k; full layers: base 1e6 times rope_freqs), per-head output
 // gates, sandwich norms, FFN 192, tied output. `f32_weights`: every matrix f32,
-// else Q8_0. The byte vocabulary with ChatML. tools/ref_lfm3.py runs it in fp64.
-inline std::vector<uint8_t> tiny_lfm3_gguf(uint32_t seed = 11, bool f32_weights = true) {
+// else Q8_0. The byte vocabulary with ChatML (`with_audio`: and <|audio|>, for
+// tiny_lfm3a_mmproj_gguf). tools/ref_lfm3.py runs it in fp64.
+inline std::vector<uint8_t> tiny_lfm3_gguf(uint32_t seed = 11, bool f32_weights = true, bool with_audio = false) {
   constexpr uint64_t L = 4, H = 128, NH = 4, NKV = 2, HD = 32, FF = 192, LC = 4;
   GgufWriter w;
   const std::string a = "lfm3";
@@ -1113,6 +1159,10 @@ inline std::vector<uint8_t> tiny_lfm3_gguf(uint32_t seed = 11, bool f32_weights 
   w.kv_u32(a + ".shortconv.l_cache", LC);
   std::vector<std::string> toks = byte_tokens();
   std::vector<int32_t> types(toks.size(), 1);
+  if (with_audio) {
+    toks.emplace_back("<|audio|>");
+    types.push_back(3);
+  }
   for (const char* special : {"<|startoftext|>", "<|im_start|>", "<|im_end|>"}) {
     toks.emplace_back(special);
     types.push_back(3);
@@ -1171,6 +1221,79 @@ inline std::vector<uint8_t> tiny_lfm3_gguf(uint32_t seed = 11, bool f32_weights 
     w.tensor(p + "ffn_down.weight", mt, {FF, H}, mat(rnd(H * FF, 0.08f)));
     w.tensor(p + "post_ffw_norm.weight", 0, {H}, f32_bytes(ones(H)));
   }
+  return w.bytes();
+}
+
+// A tiny synthetic LFM3-Audio mmproj (clip.audio.projector_type lfm3a) for
+// tiny_lfm3_gguf: 16 mels, 4 convolution channels, an encoder of hidden 32
+// (blocks: short convolution, attention, short convolution; 4 heads / 2 KV
+// heads of 8, window 4, FFN 48), rows of 128. f32 tensors. tools/ref_lfm3a.py
+// runs it in fp64.
+inline std::vector<uint8_t> tiny_lfm3a_mmproj_gguf(uint32_t seed = 21) {
+  constexpr uint64_t MEL = 16, C = 4, H = 32, NH = 4, NKV = 2, HD = 8, FF = 48, P = 128, K = 3;
+  GgufWriter w;
+  w.kv_str("general.architecture", "clip");
+  w.kv_str("general.type", "mmproj");
+  w.kv_bool("clip.has_vision_encoder", false);
+  w.kv_bool("clip.has_audio_encoder", true);
+  w.kv_str("clip.audio.projector_type", "lfm3a");
+  w.kv_u32("clip.audio.num_mel_bins", MEL);
+  w.kv_u32("clip.audio.embedding_length", H);
+  w.kv_u32("clip.audio.feed_forward_length", FF);
+  w.kv_u32("clip.audio.block_count", 3);
+  w.kv_u32("clip.audio.attention.head_count", NH);
+  w.kv_u32("clip.audio.attention.head_count_kv", NKV);
+  w.kv_f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
+  w.kv_u32("clip.audio.window_size", 4);
+  w.kv_u32("clip.audio.projection_dim", P);
+  Rng rng{seed};
+  auto rnd = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next() * scale;
+    return v;
+  };
+  auto ones = [&](uint64_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * rng.next();
+    return v;
+  };
+  w.tensor("a.conv1d.0.weight", 0, {3, 3, 1, C}, f32_bytes(rnd(9 * C, 0.5f)));
+  w.tensor("a.conv1d.0.bias", 0, {1, 1, C}, f32_bytes(rnd(C, 0.1f)));
+  for (int dw : {2, 5}) {
+    w.tensor("a.conv1d." + std::to_string(dw) + ".weight", 0, {3, 3, 1, C}, f32_bytes(rnd(9 * C, 0.5f)));
+    w.tensor("a.conv1d." + std::to_string(dw) + ".bias", 0, {1, 1, C}, f32_bytes(rnd(C, 0.1f)));
+    w.tensor("a.conv1d." + std::to_string(dw + 1) + ".weight", 0, {1, 1, C, C}, f32_bytes(rnd(C * C, 0.5f)));
+    w.tensor("a.conv1d." + std::to_string(dw + 1) + ".bias", 0, {1, 1, C}, f32_bytes(rnd(C, 0.1f)));
+  }
+  w.tensor("a.pre_encode.out.weight", 0, {C * MEL / 8, H}, f32_bytes(rnd(C * MEL / 8 * H, 0.3f)));
+  w.tensor("a.pre_encode.out.bias", 0, {H}, f32_bytes(rnd(H, 0.1f)));
+  for (uint64_t l = 0; l < 3; ++l) {
+    const std::string p = "a.blk." + std::to_string(l) + ".";
+    w.tensor(p + "ln1.weight", 0, {H}, f32_bytes(ones(H)));
+    w.tensor(p + "ln2.weight", 0, {H}, f32_bytes(ones(H)));
+    if (l != 1) {
+      w.tensor(p + "conv_dw.weight", 0, {K, H}, f32_bytes(rnd(K * H, 0.5f)));
+      w.tensor(p + "conv_pw1.weight", 0, {H, 3 * H}, f32_bytes(rnd(3 * H * H, 0.2f)));
+      w.tensor(p + "conv_pw2.weight", 0, {H, H}, f32_bytes(rnd(H * H, 0.2f)));
+    } else {
+      w.tensor(p + "attn_q.weight", 0, {H, H}, f32_bytes(rnd(H * H, 0.2f)));
+      w.tensor(p + "attn_k.weight", 0, {H, NKV * HD}, f32_bytes(rnd(NKV * HD * H, 0.2f)));
+      w.tensor(p + "attn_v.weight", 0, {H, NKV * HD}, f32_bytes(rnd(NKV * HD * H, 0.2f)));
+      w.tensor(p + "attn_out.weight", 0, {H, H}, f32_bytes(rnd(H * H, 0.2f)));
+      w.tensor(p + "attn_q_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+      w.tensor(p + "attn_k_norm.weight", 0, {HD}, f32_bytes(ones(HD)));
+    }
+    w.tensor(p + "ffn_gate.weight", 0, {H, FF}, f32_bytes(rnd(FF * H, 0.2f)));
+    w.tensor(p + "ffn_up.weight", 0, {H, FF}, f32_bytes(rnd(FF * H, 0.2f)));
+    w.tensor(p + "ffn_down.weight", 0, {FF, H}, f32_bytes(rnd(H * FF, 0.15f)));
+  }
+  w.tensor("a.post_ln.weight", 0, {H}, f32_bytes(ones(H)));
+  w.tensor("mm.a.mlp.0.weight", 0, {H}, f32_bytes(ones(H)));
+  w.tensor("mm.a.mlp.0.bias", 0, {H}, f32_bytes(rnd(H, 0.1f)));
+  w.tensor("mm.a.mlp.1.weight", 0, {H, P}, f32_bytes(rnd(P * H, 0.2f)));
+  w.tensor("mm.a.mlp.1.bias", 0, {P}, f32_bytes(rnd(P, 0.1f)));
+  w.tensor("mm.a.mlp.3.weight", 0, {P, P}, f32_bytes(rnd(P * P, 0.1f)));
+  w.tensor("mm.a.mlp.3.bias", 0, {P}, f32_bytes(rnd(P, 0.1f)));
   return w.bytes();
 }
 

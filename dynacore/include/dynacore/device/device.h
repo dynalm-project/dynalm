@@ -59,6 +59,12 @@ struct AttentionParams {
   // + t] != 0; every row keeps at least one key. DynaCore's CPU device only.
   std::span<const uint8_t> key_keep;
   int64_t key_keep_stride = 0;
+  // Causal attention with blocks of rows that see each other (llama.cpp's
+  // non-causal image rows on Gemma 4): when not empty, query row r attends to
+  // the keys up to max(positions[r] + 1, key_end[r]) (exclusive), the window
+  // still bounding them from below. The keys must be stored by this call.
+  // DynaCore's CPU device only.
+  std::span<const int32_t> key_end;
 };
 
 // A routed mixture-of-experts feed-forward block in one op (devices that

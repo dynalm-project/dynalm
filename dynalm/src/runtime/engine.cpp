@@ -282,34 +282,37 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
     if (opts.backend != DeviceKind::kCpu) {
       return Unsupported("image input (--mmproj) runs on DynaLM's CPU device only; use --cpu");
     }
-    ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
-    const vision::VisionConfig& vc = e->vision_->config();
-    const bool qwen_vl = vc.projector == "qwen3vl_merger";
-    if (qwen_vl ? !c.rope.mrope() : c.architecture != "gemma4") {
-      return Unsupported("--mmproj: the " + c.architecture + " text model does not take " + vc.projector + " image rows");
-    }
-    // llama.cpp attends bidirectionally over an image's rows on the Gemma 4
-    // models larger than E4B (hidden 2560; E2B: 1536), which is not
-    // implemented: they are refused rather than run causally.
-    if (!qwen_vl && c.hidden_size > 2560) {
-      return Unsupported("--mmproj: image input for Gemma 4 runs on E2B / E4B only (larger models attend "
-                         "bidirectionally over images, not implemented yet)");
-    }
-    if (vc.output_width() != c.input_embedding_width()) {
-      return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
-                             " values, the text model takes " + std::to_string(c.input_embedding_width()) +
-                             " (an mmproj file of another model?)");
-    }
-    LOG_INFO("Vision: {} ({} layers, {} values per image token)", vc.projector, vc.layers, vc.output_width());
-    // The same mmproj may hold an audio encoder (Gemma 4 E2B / E4B).
-    ENGINE_ASSIGN_OR_RETURN(e->audio_, audio::Gemma4AudioEncoder::load(opts.mmproj_path, opts.vision_threads));
-    if (e->audio_ != nullptr) {
-      if (c.architecture != "gemma4" || e->audio_->config().proj_dim != c.input_embedding_width()) {
-        return InvalidArgument("--mmproj: the audio encoder gives rows of " + std::to_string(e->audio_->config().proj_dim) +
-                               " values, the text model takes " + std::to_string(c.input_embedding_width()));
+    // An mmproj may hold a vision encoder (Qwen3-VL, Gemma 4), an audio encoder
+    // (Gemma 4 E2B / E4B: gemma4a; LFM3-Audio: lfm3a), or both.
+    ENGINE_ASSIGN_OR_RETURN(e->audio_, audio::load_audio_encoder(opts.mmproj_path, opts.vision_threads));
+    if (e->audio_ == nullptr || vision::VisionModel::has_vision(opts.mmproj_path)) {
+      ENGINE_ASSIGN_OR_RETURN(e->vision_, vision::VisionModel::load(opts.mmproj_path, opts.vision_threads));
+      const vision::VisionConfig& vc = e->vision_->config();
+      const bool qwen_vl = vc.projector == "qwen3vl_merger";
+      if (qwen_vl ? !c.rope.mrope() : c.architecture != "gemma4") {
+        return Unsupported("--mmproj: the " + c.architecture + " text model does not take " + vc.projector +
+                           " image rows");
       }
-      LOG_INFO("Audio: gemma4a ({} layers, {} values per audio token)", e->audio_->config().layers,
-               e->audio_->config().proj_dim);
+      // Gemma 4 larger than E4B: an image's rows attend to each other
+      // (VisionConfig::bidirectional), as llama.cpp decodes them.
+      if (vc.output_width() != c.input_embedding_width()) {
+        return InvalidArgument("--mmproj: the vision encoder gives rows of " + std::to_string(vc.output_width()) +
+                               " values, the text model takes " + std::to_string(c.input_embedding_width()) +
+                               " (an mmproj file of another model?)");
+      }
+      LOG_INFO("Vision: {} ({} layers, {} values per image token)", vc.projector, vc.layers, vc.output_width());
+    }
+    if (e->audio_ != nullptr) {
+      const audio::AudioEncoderInfo& ai = e->audio_->info();
+      if (ai.projector == "gemma4a" && c.architecture != "gemma4") {
+        return Unsupported("--mmproj: the " + c.architecture + " text model does not take gemma4a audio rows");
+      }
+      if (ai.out_width != c.input_embedding_width()) {
+        return InvalidArgument("--mmproj: the audio encoder gives rows of " + std::to_string(ai.out_width) +
+                               " values, the text model takes " + std::to_string(c.input_embedding_width()) +
+                               " (an mmproj file of another model?)");
+      }
+      LOG_INFO("Audio: {} ({} layers, {} values per audio token)", ai.projector, ai.layers, ai.out_width);
     }
   }
   if (opts.backend != DeviceKind::kCpu) ENGINE_RETURN_IF_ERROR(gpu_model_support(c, opts.kv_dtype, opts.backend));
@@ -425,6 +428,17 @@ Result<std::unique_ptr<Engine>> Engine::create_on(EngineOptions opts) {
   if (opts.max_batch_tokens <= 0) {
     opts.max_batch_tokens = std::max({256, opts.scheduler.prefill_token_budget + opts.scheduler.decode_token_budget + 1,
                                       opts.scheduler.solo_prefill_chunk});
+  }
+  if (e->vision_ != nullptr && e->vision_->config().bidirectional) {
+    // An image whose rows attend to each other is one prefill chunk
+    // (MediaInput::fit_chunk), next to a step's decode rows.
+    const vision::VisionConfig& vc = e->vision_->config();
+    const int64_t align = static_cast<int64_t>(vc.patch_size) * vc.merge;
+    const auto need = static_cast<int32_t>(vc.max_pixels / (align * align) + opts.scheduler.decode_token_budget + 1);
+    if (opts.max_batch_tokens < need) {
+      LOG_INFO("Batch: {} rows (was {}), for a whole image in one step", need, opts.max_batch_tokens);
+      opts.max_batch_tokens = need;
+    }
   }
   // int8 activation rows (DD-053) on DynaCore's CPU kernels. ARM64: up to
   // kNeonInt8Rows, where the SDOT row kernels beat the fp32 expand GEMM at
@@ -867,7 +881,8 @@ Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tok
   }
   const Tokenizer& tok = *model_->tokenizer;
   // <begin> rows <end>, as llama.cpp's mtmd lays them out (Qwen-VL:
-  // <|vision_start|> <|vision_end|>; Gemma 4: <|image> <image|>, <|audio> <audio|>).
+  // <|vision_start|> <|vision_end|>; Gemma 4: <|image> <image|>, <|audio> <audio|>;
+  // LFM3-Audio: the rows alone). `pad` is the token id the rows' positions carry.
   struct Markers {
     TokenId begin = kNoToken, end = kNoToken, pad = kNoToken;
   } im, au;
@@ -880,11 +895,13 @@ Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tok
     }
   }
   if (audio_) {
-    const audio::Gemma4AudioConfig& ac = audio_->config();
-    au = {tok.find_token(ac.audio_begin), tok.find_token(ac.audio_end), tok.find_token(ac.audio_pad)};
-    if (!audio.empty() && (au.begin == kNoToken || au.end == kNoToken || au.pad == kNoToken)) {
-      return Unsupported("audio input: the vocabulary has no " + ac.audio_begin + " / " + ac.audio_end + " / " +
-                         ac.audio_pad + " tokens");
+    const audio::AudioEncoderInfo& ai = audio_->info();
+    au.begin = ai.begin.empty() ? kNoToken : tok.find_token(ai.begin);
+    au.end = ai.end.empty() ? kNoToken : tok.find_token(ai.end);
+    au.pad = tok.find_token(ai.pad);
+    if (!audio.empty() &&
+        ((!ai.begin.empty() && au.begin == kNoToken) || (!ai.end.empty() && au.end == kNoToken) || au.pad == kNoToken)) {
+      return Unsupported("audio input: the vocabulary has no " + ai.begin + " / " + ai.end + " / " + ai.pad + " tokens");
     }
   }
   auto media = std::make_shared<MediaInput>();
@@ -919,10 +936,10 @@ Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tok
       ++used_images;
     }
     const Markers& mk = is_audio ? au : im;
-    tokens.push_back(mk.begin);
+    if (mk.begin != kNoToken) tokens.push_back(mk.begin);
     seg.start = static_cast<int32_t>(tokens.size());
     tokens.insert(tokens.end(), static_cast<size_t>(seg.rows()), mk.pad);
-    tokens.push_back(mk.end);
+    if (mk.end != kNoToken) tokens.push_back(mk.end);
     media->segments.push_back(std::move(seg));
     pos = at + (is_audio ? kAudioMarker.size() : kMediaMarker.size());
   }
@@ -935,11 +952,13 @@ Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> Engine::tok
 
 Result<int32_t> Engine::audio_tokens(std::span<const std::string> audio) const {
   if (!audio_) return Unsupported("this model was started without an mmproj with an audio encoder (--mmproj)");
+  const audio::AudioEncoderInfo& ai = audio_->info();
+  const int32_t markers = (ai.begin.empty() ? 0 : 1) + (ai.end.empty() ? 0 : 1);
   int32_t n = 0;
   for (const std::string& b : audio) {
     ENGINE_ASSIGN_OR_RETURN(std::vector<float> pcm, audio::load_wav_16k(std::span<const uint8_t>(
                                                         reinterpret_cast<const uint8_t*>(b.data()), b.size())));
-    n += audio_->rows_for(static_cast<int64_t>(pcm.size())) + 2;
+    n += audio_->rows_for(static_cast<int64_t>(pcm.size())) + markers;
   }
   return n;
 }
