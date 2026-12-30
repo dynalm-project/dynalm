@@ -93,6 +93,7 @@ Result<std::unique_ptr<Gemma4AudioEncoder>> Gemma4AudioEncoder::load(const std::
   ENGINE_RETURN_IF_ERROR(get_int("clip.audio.projection_dim", c.proj_dim));
   if (c.hidden % c.heads != 0 || c.hidden % 2 != 0) return Corrupt("gemma4a: hidden size must divide by the heads and 2");
   ENGINE_RETURN_IF_ERROR(m->bind(*f));
+  m->info_ = {"gemma4a", c.layers, c.proj_dim, c.audio_begin, c.audio_end, c.audio_pad};
   m->file_ = std::move(f);
   const int n = threads > 0 ? threads : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   m->pool_ = std::make_unique<ThreadPool>(n);

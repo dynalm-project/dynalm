@@ -37,6 +37,7 @@
 #include "api/json.h"
 #include "api/openai.h"
 #include "audio/gemma4_audio.h"
+#include "audio/lfm3_audio.h"
 #include "bench/cpu_report.h"
 #include "chat_template/chat_template.h"
 #include "sampling/json_constraint.h"
@@ -2413,6 +2414,110 @@ void test_lfm3(const std::filesystem::path& dir) {
   }
 }
 
+// LFM3-Audio input: the tiny lfm3a encoder's rows for a test tone match
+// tools/ref_lfm3a.py (fp64); through the engine (tiny LFM3 + the mmproj) the
+// rows go in bare (no markers), the same audio gives the same text, chunked
+// prefill == one pass, marker / clip mismatches and bad WAV data are refused,
+// an engine without the mmproj refuses audio, and OpenAI input_audio parts
+// become kAudioMarker plus the decoded bytes.
+void test_lfm3_audio(const std::filesystem::path& dir) {
+  const std::string model = (dir / "tiny-lfm3-a.gguf").string();
+  const std::string mmproj = (dir / "tiny-lfm3a-mmproj.gguf").string();
+  CHECK(test::write_file(model, test::tiny_lfm3_gguf(11, /*f32_weights=*/false, /*with_audio=*/true)));
+  CHECK(test::write_file(mmproj, test::tiny_lfm3a_mmproj_gguf()));
+  // The tone of: python tools/ref_lfm3a.py tiny-lfm3a-mmproj.gguf --sine 4800
+  std::vector<float> s(4800);
+  for (size_t i = 0; i < s.size(); ++i) {
+    const double t = static_cast<double>(i);
+    s[i] = static_cast<float>(0.4 * std::sin(2 * 3.14159265358979323846 * 440 * t / 16000) +
+                              0.2 * std::sin(2 * 3.14159265358979323846 * 1250 * t / 16000 + 0.3));
+  }
+  {
+    auto am = audio::Lfm3AudioEncoder::load(mmproj, 2);
+    if (!am.ok()) std::fprintf(stderr, "lfm3a: %s\n", am.status().to_string().c_str());
+    CHECK(am.ok() && *am != nullptr);
+    if (!am.ok() || *am == nullptr) return;
+    CHECK((*am)->info().begin.empty() && (*am)->info().end.empty() && (*am)->info().out_width == 128);
+    CHECK((*am)->rows_for(4800) == 4);  // 29 frames -> 15 -> 8 -> 4
+    auto seg = (*am)->encode(s);
+    CHECK(seg.ok() && seg->rows() == 4 && seg->grid_h == 1 && seg->embd.size() == 4 * 128);
+    const std::pair<size_t, float> kRef[] = {{0, 0.063329f},   {1, 0.202181f},   {100, 0.047666f},
+                                             {255, 0.913884f}, {300, -0.099443f}, {511, 1.041121f}};
+    const double kRefSum = -12.156163, kRefSumSq = 41.690863;
+    double sum = 0, sumsq = 0;
+    for (float v : seg->embd) {
+      sum += v;
+      sumsq += static_cast<double>(v) * v;
+    }
+    float worst = 0;
+    for (const auto& [i, want] : kRef) worst = std::max(worst, std::abs(seg->embd[i] - want));
+    if (worst >= 2e-4f || std::abs(sum - kRefSum) >= 2e-3) {
+      std::fprintf(stderr, "lfm3a vs reference: worst %g, sum %f (want %f), sumsq %f (want %f)\n", worst, sum, kRefSum,
+                   sumsq, kRefSumSq);
+    }
+    CHECK(worst < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 2e-3 && std::abs(sumsq - kRefSumSq) < 2e-3);
+    // An mmproj of another projector gives no lfm3a encoder (not an error).
+    auto other = audio::load_audio_encoder((dir / "tiny-lfm3.gguf").string(), 2);
+    CHECK(other.ok() && *other == nullptr);
+  }
+  auto open = [&](int32_t batch, bool with_mmproj) {
+    EngineOptions o;
+    o.model_path = model;
+    if (with_mmproj) o.mmproj_path = mmproj;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto e = open(0, true), small = open(3, true);
+  if (!e.ok()) std::fprintf(stderr, "lfm3 audio engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok() && small.ok());
+  if (!e.ok() || !small.ok()) return;
+  CHECK((*e)->has_audio() && !(*e)->has_vision());
+  const std::string clip = wav16(s);
+  auto n = (*e)->audio_tokens(std::span(&clip, 1));
+  CHECK(n.ok() && *n == 4);
+  auto tm = (*e)->tokenize_with_media(std::string("ab") + std::string(kAudioMarker) + "c", {}, std::span(&clip, 1));
+  CHECK(tm.ok() && tm->first.size() == 2 + 4 + 1 && tm->second->segments.size() == 1 &&
+        tm->second->segments[0].start == 2 && tm->second->segments[0].rows() == 4);
+  ChatMessage msg{"user", std::string(kAudioMarker) + "ab c", {}, {clip}};
+  auto sa = (*e)->generate_chat({&msg, 1}, greedy(8));
+  auto sb = (*e)->generate_chat({&msg, 1}, greedy(8));
+  auto sc = (*small)->generate_chat({&msg, 1}, greedy(8));
+  if (!sa.ok()) std::fprintf(stderr, "lfm3 audio chat: %s\n", sa.status().to_string().c_str());
+  CHECK(sa.ok() && sb.ok() && sc.ok());
+  if (sa.ok() && sb.ok() && sc.ok()) {
+    const Out a = drain(*sa), b = drain(*sb), c = drain(*sc);
+    CHECK(a.error.ok() && a.text == b.text && c.text == a.text);
+    // The audio changes the reply (the rows are used).
+    ChatMessage text_only{"user", "ab c", {}, {}};
+    auto st = (*e)->generate_chat({&text_only, 1}, greedy(8));
+    CHECK(st.ok() && drain(*st).text != a.text);
+  }
+  ChatMessage two{"user", std::string(kAudioMarker) + std::string(kAudioMarker) + "x", {}, {clip}};
+  auto mismatch = (*e)->generate_chat({&two, 1}, greedy(4));
+  CHECK(!mismatch.ok() && mismatch.status().code() == StatusCode::kInvalidArgument);
+  ChatMessage junk{"user", std::string(kAudioMarker) + "x", {}, {std::string("not a wav file")}};
+  CHECK(!(*e)->generate_chat({&junk, 1}, greedy(4)).ok());
+  {
+    auto plain = open(0, false);
+    CHECK(plain.ok() && !(*plain)->has_audio());
+    auto refused = (*plain)->generate_chat({&msg, 1}, greedy(4));
+    CHECK(!refused.ok() && refused.status().code() == StatusCode::kUnsupported);
+  }
+  // OpenAI input_audio parts become kAudioMarker plus the decoded bytes.
+  auto body = json::parse(R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"hi"}]}]})");
+  CHECK(body.ok());
+  auto req = api::parse_chat_request(*body, 16);
+  CHECK(req.ok() && req->messages.size() == 1 && req->messages[0].audio.size() == 1 &&
+        req->messages[0].audio[0] == "RIFF" && req->messages[0].content == std::string(kAudioMarker) + "hi");
+  auto mp3 = json::parse(R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}}]}]})");
+  CHECK(mp3.ok() && !api::parse_chat_request(*mp3, 16).ok());
+}
+
 // qwen4exp sparse attention (QSA) past the indexer's dense range: the tiny
 // model keeps 2 blocks of 4 tokens (top_k 8), so from position 11 on a token
 // attends to a subset of the earlier ones. Logits after a 54-token prompt (they
@@ -4023,6 +4128,8 @@ int main() {
     std::printf("  Qwen3-Next DeltaNet: runs on the CPU, ssm_in == attn_qkv+attn_gate, chunked prefill == one pass\n");
     test_lfm3(dir);
     std::printf("  LFM3: logits == NumPy reference, chunked == one pass, short-conv state across steps and requests\n");
+    test_lfm3_audio(dir);
+    std::printf("  LFM3-Audio: encoder rows == NumPy reference, bare rows in the prompt, chunked == one pass\n");
     test_qwen4exp(dir);
     std::printf("  qwen4exp: logits == NumPy reference, MTP layer skipped, merged == split weights, "
                 "chunked == one pass\n");

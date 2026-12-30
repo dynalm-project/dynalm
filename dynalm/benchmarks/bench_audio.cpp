@@ -1,13 +1,14 @@
-// Audio-input check against llama.cpp's mtmd (Gemma 4): encodes a WAV file
-// with the mmproj's audio encoder, runs a chat prompt with it through the text
-// model, and writes what a reference run writes (the audio rows, the logits
-// from <audio|> on, greedy ids).
+// Audio-input check against llama.cpp's mtmd (Gemma 4 E2B / E4B: gemma4a;
+// LFM3-Audio: lfm3a; the mmproj's projector picks the encoder): encodes a WAV
+// file with the mmproj's audio encoder, runs a chat prompt with it through the
+// text model, and writes what a reference run writes (the audio rows, the
+// logits from the end of the audio on (Gemma 4: from <audio|>), greedy ids).
 //
 //   bench_audio <model.gguf> <mmproj.gguf> <audio.wav> <prompt.txt> <out_prefix> [n_gen] [threads]
 //
 // prompt.txt holds the rendered prompt with one <__media__> marker. Writes
 // <out>.embd (int32 rows, int32 cols, f32 rows: the audio rows), <out>.mel
-// (frames x mels of the first 30 s), <out>.logits and <out>.tokens. The text
+// (frames x mels; Gemma 4: of the first 30 s), <out>.logits and <out>.tokens. The text
 // model runs fp32 activations (BENCH_AUDIO_INT8=<rows> for the engine's int8).
 
 #include <chrono>
@@ -28,6 +29,7 @@
 #include "model/transformer.h"
 #include "runtime/sequence.h"
 #include "audio/gemma4_audio.h"
+#include "audio/lfm3_audio.h"
 #include "audio/wav.h"
 
 using namespace dynalm;
@@ -64,26 +66,44 @@ int main(int argc, char** argv) {
   auto lm = load_model(argv[1]);
   if (!lm.ok()) return fail(lm.status());
   const ModelConfig& c = (*lm)->config;
-  auto am = audio::Gemma4AudioEncoder::load(argv[2], threads);
-  if (!am.ok()) return fail(am.status());
-  if (*am == nullptr) return fail(Unsupported("the mmproj has no gemma4a audio encoder"));
   auto pcm = audio::read_wav(argv[3]);
   if (!pcm.ok()) return fail(pcm.status());
   const std::vector<float> wav = audio::resample(pcm->samples, pcm->sample_rate, audio::kSampleRate);
+  // The encoder: lfm3a (LFM3-Audio) or gemma4a (Gemma 4), with its log-mel.
+  std::unique_ptr<audio::AudioEncoder> am;
   {
     int64_t frames = 0;
-    const std::vector<float> mel = (*am)->log_mel(std::span<const float>(wav).first(std::min<size_t>(wav.size(), 480000)), frames);
-    dump(out + ".mel", mel.data(), static_cast<int32_t>(frames), (*am)->config().mels);
+    int32_t mels = 0;
+    std::vector<float> mel;
+    auto l3 = audio::Lfm3AudioEncoder::load(argv[2], threads);
+    if (!l3.ok()) return fail(l3.status());
+    if (*l3 != nullptr) {
+      mel = (*l3)->log_mel(wav, frames);
+      mels = (*l3)->config().mels;
+      am = std::move(*l3);
+    } else {
+      auto g4 = audio::Gemma4AudioEncoder::load(argv[2], threads);
+      if (!g4.ok()) return fail(g4.status());
+      if (*g4 == nullptr) return fail(Unsupported("the mmproj has no lfm3a or gemma4a audio encoder"));
+      mel = (*g4)->log_mel(std::span<const float>(wav).first(std::min<size_t>(wav.size(), 480000)), frames);
+      mels = (*g4)->config().mels;
+      am = std::move(*g4);
+    }
+    dump(out + ".mel", mel.data(), static_cast<int32_t>(frames), mels);
   }
+  const audio::AudioEncoderInfo& ai = am->info();
+  const auto width = static_cast<int32_t>(ai.out_width);
+  std::fprintf(stderr, "audio encoder: %s\n", ai.projector.c_str());
   const auto t0 = std::chrono::steady_clock::now();
-  auto seg = (*am)->encode(wav);
+  auto seg = am->encode(wav);
   if (!seg.ok()) return fail(seg.status());
   std::fprintf(stderr, "encode: %.1f ms, %d rows of %d\n",
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), seg->rows(),
-               (*am)->config().proj_dim);
-  dump(out + ".embd", seg->embd.data(), seg->rows(), (*am)->config().proj_dim);
+               width);
+  dump(out + ".embd", seg->embd.data(), seg->rows(), width);
 
-  // Tokens: the text around the marker, <|audio> pads <audio|> (as llama.cpp lays them out).
+  // Tokens: the text around the marker, [begin] rows [end] (as llama.cpp lays
+  // them out; Gemma 4: <|audio> pads <audio|>; LFM3-Audio: the rows alone).
   const Tokenizer& tok = *(*lm)->tokenizer;
   // Without a marker: the text alone (a control run), every token's logits written.
   const size_t at = prompt.find(kMediaMarker);
@@ -94,13 +114,13 @@ int main(int argc, char** argv) {
     if (Status s = tok.encode(prompt, true, true, tokens); !s.ok()) return fail(s);
   } else {
     if (Status s = tok.encode(prompt.substr(0, at), true, true, tokens); !s.ok()) return fail(s);
-    tokens.push_back(tok.find_token((*am)->config().audio_begin));
+    if (!ai.begin.empty()) tokens.push_back(tok.find_token(ai.begin));
     media = std::make_shared<MediaInput>();
     media->width = c.input_embedding_width();
     seg->start = static_cast<int32_t>(tokens.size());
-    tokens.insert(tokens.end(), static_cast<size_t>(seg->rows()), tok.find_token((*am)->config().audio_pad));
+    tokens.insert(tokens.end(), static_cast<size_t>(seg->rows()), tok.find_token(ai.pad));
     tail_start = static_cast<int32_t>(tokens.size());
-    tokens.push_back(tok.find_token((*am)->config().audio_end));
+    if (!ai.end.empty()) tokens.push_back(tok.find_token(ai.end));
     if (Status s = tok.encode(prompt.substr(at + kMediaMarker.size()), false, true, tokens); !s.ok()) return fail(s);
     media->segments.push_back(std::move(*seg));
   }
