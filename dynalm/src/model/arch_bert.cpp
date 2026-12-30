@@ -88,6 +88,12 @@ class BertArchitecture final : public ModelArchitecture {
         return InvalidArgument("weight position_embedding has shape " + pe->shape().to_string() +
                                ", expected [ctx, " + std::to_string(d) + "]");
       }
+      // Inputs are capped at context_length and each position reads its own row.
+      if (pe->shape()[0] < c.context_length) {
+        return InvalidArgument("weight position_embedding has " + std::to_string(pe->shape()[0]) +
+                               " rows, fewer than context_length " +
+                               std::to_string(c.context_length));
+      }
     }
     if (c.token_embd_norm) {
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kTokenEmbdNorm, -1, {d}));

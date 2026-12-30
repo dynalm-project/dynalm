@@ -161,6 +161,9 @@
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
 ### Fixed
+- `bert` models whose position table has fewer rows than `context_length` (for example a GGUF file
+  with a 512-row table and no `bert.context_length` key, which defaults to 2048) are now refused at
+  load with a clear error. A long input would have read past the end of the table.
 - BERT WordPiece: accented and some non-Latin text was tokenized wrong (all-MiniLM-L6-v2: cosine
   0.963 to the official model on German text, now 0.9998). Accents are stripped for uncased
   vocabularies as llama.cpp does, control characters are skipped, and non-ASCII symbols stay in the
