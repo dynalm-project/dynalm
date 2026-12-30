@@ -268,8 +268,9 @@ dynalm run <model> -p <prompt> [options]
 | `--backend cpu` / `ggml-cpu` | The CPU. On CPUs with SME (Apple M4 class), `cpu` (and `auto` without a GPU) uses DynaLM's own CPU kernels (qmm, SME prefill): 1.53× llama.cpp on CPU suite v1, mean KL ≤ 4e-7 against llama.cpp's logits (docs/perf/cpu-suite-v1.md). On other CPUs it uses ggml's CPU kernels: 8-bit activations as in llama.cpp, llama.cpp-level accuracy (Qwen2.5-1.5B: mean KL 0.023 against the fp32 reference). Models they cannot run use DynaLM's own kernels. `ggml-cpu`: the fast kernels only, an error if they cannot run the model. For DD-053 accuracy on the CPU use `--mode exact` (DynaLM's own kernels: int8 activations per 32 values for up to 4 rows, 64 on ARM64, with SIMD on AVX2 and on ARM with dot-product instructions; fp32 otherwise). `--backend native-cpu` is not part of this release: it is an error that names `--mode exact` |
 | `--mode M` | `auto` (default), `performance`, `exact` (DD-053 accuracy on every device, never ggml's 8-bit CPU kernels) or `safe` (fp32 CPU reference kernels only). See [Execution modes and AutoTune](#execution-modes-and-autotune) |
 | `--no-stream` | Print the answer at the end instead of word by word |
-| `--mmproj FILE` | The model's vision encoder (an mmproj GGUF; Qwen3-VL: projector `qwen3vl_merger`). CPU only |
+| `--mmproj FILE` | The model's vision encoder (an mmproj GGUF; projectors `qwen3vl_merger` for Qwen3-VL and Qwen4, `gemma4v` for Gemma 4; Gemma 4 E2B / E4B files also hold the `gemma4a` audio encoder; LFM3-Audio files hold the `lfm3a` audio encoder). CPU only |
 | `--image FILE` | An image for the prompt (repeatable; PNG, JPEG, BMP, GIF, TGA; needs `--mmproj`). It goes where the prompt has `<__media__>`, else before the prompt |
+| `--audio FILE` | An audio clip for the prompt (repeatable; WAV in any sample rate and channel count; needs a Gemma 4 E2B / E4B or LFM3-Audio `--mmproj`, which holds the audio encoder). It goes where the prompt has `<__audio__>`, else before the prompt ([perf/gemma4-audio-2026-12.md](perf/gemma4-audio-2026-12.md)) |
 
 Sampling (default for `run`: greedy, i.e. always the most likely token):
 
@@ -299,7 +300,139 @@ dynalm run models/qwen2.5-1.5b-instruct-q4_k_m.gguf -p "..." --spec models/qwen2
 
 ---
 
+## Speech to text
+
+### `dynalm transcribe`: audio to text (Whisper, Parakeet, Cohere Transcribe)
+
+```bash
+curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
+dynalm transcribe ggml-large-v3-turbo-q8_0.bin speech.wav
+dynalm transcribe ggml-large-v3-turbo-q8_0.bin interview.wav --language de --format verbose_json
+```
+
+The model is a Whisper file in whisper.cpp's format (`ggml-*.bin` from
+[ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)): it holds the mel filters
+and the vocabulary, so nothing else is needed. Tested with large-v3-turbo in f16, q8_0 and q5_0
+([perf/stt-whisper-2026-12.md](perf/stt-whisper-2026-12.md)). The loader also takes the other
+Whisper sizes and English-only `.en` files (same format; f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0),
+but those were not tested on real files. The audio is a WAV file in any sample rate and channel
+count; it is resampled to 16 kHz mono.
+
+**Parakeet TDT** (`nvidia/parakeet-tdt-0.6b-v3`, 25 European languages): give the Hugging Face
+folder (`config.json`, `model.safetensors`, `tokenizer.json`):
+
+```bash
+hf download nvidia/parakeet-tdt-0.6b-v3 --local-dir parakeet-tdt-0.6b-v3   # 2.5 GB
+dynalm transcribe parakeet-tdt-0.6b-v3 speech.wav
+```
+
+It gives the same text as transformers' `ParakeetForTDT` (73 of 73 LibriSpeech clips) at about
+40x real time on an M4 Pro ([perf/stt-parakeet-2026-12.md](perf/stt-parakeet-2026-12.md)). It
+detects the language itself (`--language` and `--translate` do not apply) and encodes the whole
+recording at once, up to 24 minutes.
+
+**Cohere Transcribe 2.0** (`CohereLabs/cohere-transcribe-2.0`, 14 languages: ar de el en es fr
+it ja ko nl pl pt vi zh): give the Hugging Face folder (bf16 `model.safetensors`, 4.3 GB; DynaLM
+keeps the weights in bf16):
+
+```bash
+hf download CohereLabs/cohere-transcribe-2.0 --local-dir cohere-transcribe-2.0
+dynalm transcribe cohere-transcribe-2.0 speech.wav --language en
+```
+
+It gives the same text as transformers' `CohereAsrV2ForConditionalGeneration`
+([perf/stt-cohere-2026-12.md](perf/stt-cohere-2026-12.md)). `--language` picks one of the 14
+codes; `auto` lets the model detect it. Audio over 30 s is cut into pieces of up to 35 s at the
+quietest point, as the model's processor does.
+
+| Option | Meaning |
+|---|---|
+| `--language CODE` | Whisper: `en`, `de`, ... or `auto` (default: detect from the first 30 s) |
+| `--translate` | Whisper: translate to English |
+| `--no-fallback` | greedy only: do not decode failed windows again at higher temperatures (`whisper-cli -nf`) |
+| `--format FORMAT` | `text` (default), `json` or `verbose_json` (segments with times) |
+| `--threads N` | CPU threads (default: the performance cores) |
+
+Decoding follows whisper.cpp without timestamps and beam search (`whisper-cli -nt -bs 1`): 30 s
+windows, the previous windows' text as the prompt, the same token filters, and the same temperature
+fallback (a window that loops or is unlikely is decoded again at 0.2 ... 1.0, best of 5). Use q8_0
+or q5_0 files: f16 weights run on DynaCore's generic kernels, about 4x slower. The timing line
+on stderr gives the real-time factor (processing time / audio length; below 1 is faster than
+real time). `dynalm serve --stt MODEL` serves the same model at
+`POST /v1/audio/transcriptions` ([api.md](api.md)).
+
 ## Server (OpenAI-compatible API)
+
+## Text to speech
+
+### `dynalm speak`: text to audio (Kokoro-82M, Qwen3-TTS)
+
+```bash
+hf download hexgrad/Kokoro-82M config.json kokoro-v1_0.pth voices/af_heart.pt --local-dir kokoro   # 330 MB
+curl -L -o kokoro/us_gold.json https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_gold.json
+curl -L -o kokoro/us_silver.json https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_silver.json
+dynalm speak kokoro "Hello! This is DynaLM speaking." -o hello.wav
+```
+
+The model is a [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) folder: `config.json`,
+the PyTorch checkpoint `kokoro-v1_0.pth` (read directly; no Python needed), and one or more voices in
+`voices/` (download more from the same repository, for example `voices/am_michael.pt`). English text
+needs misaki's lexicons `us_gold.json` and `us_silver.json` (Apache 2.0) in the same folder. The output
+is 24 kHz mono.
+
+Text becomes phonemes with a port of misaki 0.9.4's English rules (lexicon lookup, stress, -s / -ed /
+-ing endings, numbers, currencies, letter spelling). Two differences from Kokoro's own Python package:
+words that are in neither lexicon are **dropped** (misaki falls back to espeak-ng, which is GPL and not
+part of DynaLM), and a rule-based tagger replaces spaCy, so a few heteronyms ("I read ...") can take
+the other pronunciation. To control pronunciation exactly, pass phonemes with `--phonemes`. On 70 test
+sentences the phonemes equal misaki's, and the audio matches the reference to a log-mel cosine of
+0.999999 ([perf/tts-kokoro-2026-12.md](perf/tts-kokoro-2026-12.md)).
+
+| Option | Meaning |
+|---|---|
+| `-o`, `--output FILE` | where to write the audio (default `speech.wav`) |
+| `--voice NAME` | a voice from `voices/` (default `af_heart`); `--voices` lists them |
+| `--speed X` | 0.25 to 4 (default 1) |
+| `--format FORMAT` | `wav` (16-bit, default), `pcm` (raw 16-bit little-endian) or `f32` (raw float32) |
+| `--phonemes` | the text is already phonemes in Kokoro's alphabet |
+| `--print-phonemes` | print the phonemes and exit |
+| `--no-noise`, `--seed N` | the vocoder adds random excitation noise, as the reference does; leave it out, or fix its seed, for repeatable output |
+| `--threads N` | CPU threads (default: the performance cores) |
+
+Long text is split into pieces of at most 510 phonemes at sentence ends. `<text>` can be `-` to read
+standard input. `dynalm serve --tts FOLDER` serves the same model at `POST /v1/audio/speech`
+([api.md](api.md)).
+
+### `dynalm speak` with Qwen3-TTS (12 Hz CustomVoice)
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir qwen3-tts   # 4.2 GB
+dynalm speak qwen3-tts "Hello! This is DynaLM speaking." --voice ryan --language english -o hello.wav
+dynalm speak qwen3-tts "I can't believe it worked." --instruct "Speak with excitement" -o excited.wav
+```
+
+The model is a Hugging Face folder of `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (the 0.6B CustomVoice folder has the same layout but was not tested):
+`config.json`, `generation_config.json`, `model.safetensors`, the text tokenizer (`vocab.json`,
+`merges.txt`, `tokenizer_config.json`) and `speech_tokenizer/` (the 12 Hz codec). No Python is needed.
+It runs on the CPU in fp32 (6.9 GB of weights for the 1.7B model): a Qwen3 talker predicts the first
+of 16 codebooks per 80 ms frame, a 5-layer code predictor the other 15, and the codec decoder turns
+the codes into 24 kHz mono audio. Only the CustomVoice models (built-in speakers) are supported, not
+the Base (voice cloning) or VoiceDesign models.
+
+| Option | Meaning |
+|---|---|
+| `--voice NAME` | a speaker from `config.json` (default `ryan`); `--voices` lists them |
+| `--language L` | `auto` (default), `english`, `chinese`, `japanese`, `korean`, `german`, `french`, ... |
+| `--instruct TEXT` | a style instruction, for example `"Speak slowly and warmly"` (1.7B models) |
+| `--greedy` | pick the most likely codes instead of sampling (repeatable output) |
+| `--seed N` | sampling seed (default: random) |
+| `--dump-codes FILE`, `--codes FILE` | write the generated codes, or decode given codes (`[frames][16]` int32) |
+
+Sampling uses `generation_config.json` as the reference package does (temperature 0.9, top-k 50,
+repetition penalty 1.05). With `--greedy` the codes equal the `qwen-tts` 0.1.1 reference's, and the
+codec decoder's audio matches it to an SNR above 110 dB
+([perf/tts-qwen3-2026-12.md](perf/tts-qwen3-2026-12.md)). `--speed` is not supported (use an
+instruction). The whole text is spoken in one pass, without streaming.
 
 ### `dynalm serve`
 
@@ -338,6 +471,8 @@ dynalm serve <model> [options]
 | `--experts-from-disk` | Mixture-of-experts models larger than RAM: the experts are read from the model file into a RAM cache when the router picks them, the rest of the model stays in RAM. Same output as with the whole model in RAM. Runs on DynaCore's CPU kernels. [perf/moe-ssd-plan.md](perf/moe-ssd-plan.md) |
 | `--expert-cache SIZE` | The expert cache's size (`8GB`, `512MB`; implies `--experts-from-disk`). Default: a third of RAM minus the rest of the model, at least two layers' experts |
 | `--engram FILE` | qwen4exp (Qwen4) models: the per-layer n-gram embedding (PLE / engram) table, a separate GGUF such as unsloth's `*-engram-Q5_1.gguf_file`. Default: the table inside the model file, else the one `*engram*` file next to the model. The table is read a few rows per token through the file mapping, so it does not count toward the RAM the model needs |
+| `--stt MODEL` | Also serve speech to text at `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a Whisper `ggml-*.bin` file, or a Parakeet TDT or Cohere Transcribe folder (see [Speech to text](#speech-to-text)). `--whisper` is the same. CPU only |
+| `--tts MODEL` | Also serve text to speech at `POST /v1/audio/speech`: a Kokoro-82M or Qwen3-TTS 12 Hz CustomVoice folder (see [Text to speech](#text-to-speech)). CPU only |
 | `--prompt-cache DIR` | Keep the KV cache of prompts as files in DIR and reuse it for prompts that start the same way, also after a restart; a request paused for lack of KV memory resumes from these files instead of recomputing. CPU only |
 | `--prompt-cache-size SIZE` | The most the prompt cache files take; the oldest are deleted first (default: no limit) |
 
@@ -387,6 +522,15 @@ request names.
 dynalm serve Qwen3-VL-2B-Instruct-Q8_0.gguf --mmproj mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf --cpu
 dynalm run Qwen3-VL-2B-Instruct-Q8_0.gguf --mmproj mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf \
   --image photo.png -p "Describe this image."
+```
+
+Audio (Gemma 4 E2B / E4B, server started with their `--mmproj`): `{"type": "input_audio",
+"input_audio": {"data": "<base64 WAV>", "format": "wav"}}` parts, as in OpenAI's API. Other formats
+return `400`; convert with `ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav`.
+
+```sh
+dynalm run gemma-4-E2B-it-Q8_0.gguf --mmproj mmproj-gemma-4-E2B-it-Q8_0.gguf --cpu \
+  --audio speech.wav -p "Transcribe this audio."
 ```
 
 ---

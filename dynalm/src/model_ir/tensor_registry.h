@@ -43,7 +43,10 @@ enum class TensorRole : uint8_t {
   kHcHeadNorm,         // [hc * hidden]: per-stream RMSNorm gammas, already (1 + w)
   kHcHeadDown,         // [low_rank, hc * hidden]
   kHcHeadUp,           // [hc * hidden, low_rank]
-  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp, unused yet)
+  kPerLayerTokenEmbd,  // [rows, ple head_dim]: the PLE (engram) n-gram table (qwen4exp); Gemma 4 per-layer token embeddings
+  kHcHeadRead,         // [streams]: NemoChonk's stream weights of the output read
+  kPerLayerModelProj,  // [layers * dim, hidden]: Gemma 4, the embedding's projection to every layer's input
+  kPerLayerProjNorm,   // [dim]: its norm
 
   // Per layer: attention
   kAttnNorm,
@@ -138,6 +141,28 @@ enum class TensorRole : uint8_t {
   kIdxKProj,  // [indexer head_dim, hidden]
   kIdxQNorm,  // [indexer head_dim]
   kIdxKNorm,  // [indexer head_dim]
+  // NemoChonk: static hyper-connections (read / write [streams], mix
+  // [streams, streams]), the latent MoE and the lightning indexer's extras.
+  kHcAttnRead,
+  kHcAttnWrite,
+  kHcAttnMix,
+  kHcFfnRead,
+  kHcFfnWrite,
+  kHcFfnMix,
+  kHcMoeRead,       // the stream read of the router and latent input
+  kFfnPreExpNorm,   // [hidden]: RMSNorm gamma of that read
+  kFfnLatentDown,   // [latent, hidden]
+  kFfnLatentUp,     // [hidden, latent]
+  kFfnRoutedNorm,   // [latent]: RMSNorm gamma of the expert sum
+  kIdxProj,         // [indexer heads, hidden]: per-head score weights
+  kIdxQNormBias,    // [hidden]: LayerNorm bias (the indexer's q norm is on the block input)
+  kIdxKNormBias,    // [indexer head_dim]
+  // Gemma 4 per-layer token embeddings (ModelConfig::per_layer_input_dim),
+  // per layer: the gate, projection and norm.
+  kPerLayerInpGate,    // [dim, hidden]
+  kPerLayerProj,       // [hidden, dim]
+  kPerLayerPostNorm,   // [hidden]
+  kLayerOutScale,      // [1]: the layer's output is multiplied by it (Gemma 4)
 
   kCount,
 };

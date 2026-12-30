@@ -83,11 +83,20 @@ struct DeltaNetConfig {
   bool tiled_heads = false;   // V head h reads K/Q head h % k_heads (ggml_repeat), not h / (v_heads / k_heads)
   bool ba_concat = false;     // beta|alpha is [all beta | all alpha], not per K head [beta | alpha]
   bool gate_sigmoid = false;  // the output gate is sigmoid(z), not silu(z)
+  // NemoChonk's gated delta product: each token runs `householder` delta-rule
+  // steps, with that many keys and values of value_head_dim (< head_dim) per head.
+  int32_t householder = 0;  // 0 = one step (Gated DeltaNet)
+  int32_t value_head_dim = 0;
   bool enabled() const { return conv_kernel > 0; }
   bool is_recurrent(int layer) const { return enabled() && recurrent[static_cast<size_t>(layer)]; }
   int64_t key_dim() const { return static_cast<int64_t>(head_dim) * k_heads; }
-  int64_t value_dim() const { return static_cast<int64_t>(head_dim) * v_heads; }
-  int64_t conv_channels() const { return 2 * key_dim() + value_dim(); }
+  int64_t value_dim() const {
+    return static_cast<int64_t>(householder > 0 ? value_head_dim : head_dim) * v_heads;
+  }
+  // [Q | K | V]: one Q, then `householder` K and V per head for the delta product.
+  int64_t conv_channels() const {
+    return householder > 0 ? key_dim() + householder * (key_dim() + value_dim()) : 2 * key_dim() + value_dim();
+  }
 };
 
 // LFM2/LFM3 short convolutions: a recurrent layer is in_proj to [b | c | x],
@@ -151,6 +160,28 @@ struct QsaConfig {
   bool enabled() const { return kpool > 0; }
   bool on(int32_t l) const { return enabled() && l >= 0 && static_cast<size_t>(l) < layers.size() && layers[static_cast<size_t>(l)]; }
   int32_t top_blocks() const { return top_k / kpool; }
+};
+
+// NemoChonk (Mistral 5 Nano, GGUF arch "nemochonk"), as llama.cpp's graph:
+// `streams` static hyper-connections (each block reads a weighted sum of the
+// streams, RMS-normed; its output is written back through a fixed stream mix),
+// a gated delta product on the recurrent layers (DeltaNetConfig::householder),
+// NoPE multi-query attention with a lightning indexer that keeps the top_k
+// best earlier tokens once a sequence is longer than top_k, clamped squared
+// ReLU FFNs, and a latent mixture of experts (the routed experts run in a
+// `latent`-wide space between a down and an up projection).
+struct NemoChonkConfig {
+  int32_t streams = 0;         // hyper_connection.count; 0 = not NemoChonk
+  int64_t latent = 0;          // moe_latent_size
+  float relu_clamp = 16.0f;    // relu2(x) = relu(c * tanh(x / c))^2
+  float layer_norm_eps = 1e-6f;  // the indexer's LayerNorms
+  float decay_min = 0.0f;      // ssm.decay_min: < 0 clamps the decay exponent to [decay_min, 0]
+  std::vector<int64_t> ffn;      // per layer: dense FFN width (0 = none)
+  std::vector<int64_t> ffn_exp;  // per layer: expert width (0 = no MoE)
+  int32_t idx_heads = 0, idx_dim = 0, idx_top_k = 0;  // attention.indexer.*
+  bool enabled() const { return streams > 0; }
+  bool has_ffn(int l) const { return ffn[static_cast<size_t>(l)] > 0 || ffn_exp[static_cast<size_t>(l)] > 0; }
+  bool is_moe(int l) const { return ffn_exp[static_cast<size_t>(l)] > 0; }
 };
 
 // Precision is tracked per concept, never conflated. Weight dtypes are per
@@ -219,8 +250,6 @@ struct ModelConfig {
   // LFM3: attn_gate projects the block input to one gate per head; each head's
   // attention output is multiplied by sigmoid(gate) before the output projection.
   bool attn_head_gate = false;
-  // Full-attention layers only: rope_freqs factors apply to `rope`, not `rope_local` (LFM3).
-  bool rope_freqs_global_only = false;
 
   float embedding_scale = 1.0f;       // Gemma: sqrt(hidden_size); Granite: embedding_multiplier
   float residual_scale = 1.0f;        // Granite: each block's output is scaled before the residual add
@@ -242,6 +271,45 @@ struct ModelConfig {
   HyperConnConfig hyper;
   PleConfig ple;
   QsaConfig qsa;
+  NemoChonkConfig nemochonk;
+  // Gemma 4. head_dim_local: the per-head Q/K/V size of the sliding-window
+  // layers (0 = head_dim). layer_ffn: the FFN width of each layer (empty =
+  // intermediate_size, which is then their maximum). Layers from
+  // kv_shared_from on keep no KV of their own and read that of the last
+  // earlier layer of the same kind (sliding or global; 0 = none). v_norm: V
+  // is RMS-normalized without a weight. rope_freqs_global_only: the
+  // rope_freqs factors (proportional RoPE) apply to the global layers only.
+  // per_layer_input_dim: per-layer token embeddings of that width (0 = none).
+  int32_t head_dim_local = 0;
+  std::vector<int64_t> layer_ffn;
+  int32_t kv_shared_from = 0;
+  bool v_norm = false;
+  bool rope_freqs_global_only = false;
+  int32_t per_layer_input_dim = 0;
+  // Per-layer KV head counts (EmbeddingGemma-2: head_count_kv per layer);
+  // empty = num_kv_heads, which is then their maximum.
+  std::vector<int32_t> layer_kv_heads;
+  int32_t layer_num_kv_heads(int layer) const {
+    return layer_kv_heads.empty() ? num_kv_heads : layer_kv_heads[static_cast<size_t>(layer)];
+  }
+  // Per-layer inputs from the embedding's projection only (EmbeddingGemma-2:
+  // no per_layer_token_embd table; RMS norm of proj(x) / sqrt(hidden)).
+  bool per_layer_input_no_table = false;
+  int32_t layer_head_dim(int layer) const {
+    return head_dim_local > 0 && layer_uses_sliding_window(layer) ? head_dim_local : head_dim;
+  }
+  int64_t layer_intermediate(int layer) const {
+    return layer_ffn.empty() ? intermediate_size : layer_ffn[static_cast<size_t>(layer)];
+  }
+  // The layer whose KV layer `layer` reads: itself, or (KV sharing) the last
+  // layer before kv_shared_from with the same attention kind.
+  int32_t kv_source(int layer) const {
+    if (kv_shared_from <= 0 || layer < kv_shared_from) return layer;
+    for (int s = kv_shared_from - 1; s >= 0; --s) {
+      if (layer_uses_sliding_window(s) == layer_uses_sliding_window(layer)) return s;
+    }
+    return layer;
+  }
   // Qwen3-VL deepstack: an image row is (1 + deepstack_layers) * hidden_size
   // values; slice i + 1 is added to the residual after layer i (i <
   // deepstack_layers). Text rows have zeros there. 0 = none.

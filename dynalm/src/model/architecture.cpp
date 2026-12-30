@@ -30,11 +30,6 @@ Status expect_shape(const TensorRegistry& w, TensorRole role, int layer, const T
 Status validate_standard_decoder(const ModelConfig& c, const TensorRegistry& w) {
   ENGINE_RETURN_IF_ERROR(c.validate());
   const int64_t d = c.hidden_size;
-  const int64_t q_dim = static_cast<int64_t>(c.num_heads) * c.head_dim;
-  const int64_t k_dim = static_cast<int64_t>(c.num_kv_heads) * c.head_dim;
-  const int64_t v_dim = static_cast<int64_t>(c.num_kv_heads) * c.head_dim_v;
-  const int64_t o_dim = static_cast<int64_t>(c.num_heads) * c.head_dim_v;
-  const int64_t ff = c.intermediate_size;
   const bool layernorm = c.norm == NormType::kLayerNorm;
 
   ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kTokenEmbedding, -1, {c.vocab_size, d}));
@@ -42,16 +37,41 @@ Status validate_standard_decoder(const ModelConfig& c, const TensorRegistry& w) 
   if (layernorm) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kOutputNormBias, -1, {d}, false));
   if (!c.tied_embeddings) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kOutput, -1, {c.vocab_size, d}));
 
+  if (c.per_layer_input_dim > 0) {
+    const int64_t pd = c.per_layer_input_dim, all = pd * c.num_layers;
+    if (!c.per_layer_input_no_table) {
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerTokenEmbd, -1, {c.vocab_size, all}));
+    }
+    ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerModelProj, -1, {all, d}));
+    ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerProjNorm, -1, {pd}));
+  }
   for (int l = 0; l < c.num_layers; ++l) {
+    // Per-layer sizes (Gemma 4: sliding-window head size, per-layer FFN).
+    const int64_t hd = c.layer_head_dim(l), hdv = c.head_dim_local > 0 ? hd : c.head_dim_v;
+    const int64_t q_dim = static_cast<int64_t>(c.num_heads) * hd;
+    const int64_t k_dim = static_cast<int64_t>(c.layer_num_kv_heads(l)) * hd;
+    const int64_t v_dim = static_cast<int64_t>(c.layer_num_kv_heads(l)) * hdv;
+    const int64_t o_dim = static_cast<int64_t>(c.num_heads) * hdv;
+    const int64_t ff = c.layer_intermediate(l);
+    // Layers that read another layer's KV (KV sharing) need no K / V of their
+    // own; V may be absent (Gemma 4 then uses K as V).
+    const bool own_kv = c.kv_source(l) == l;
+    const bool v_optional = c.v_norm || !own_kv;
     ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnNorm, l, {d}));
+    if (c.per_layer_input_dim > 0) {
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerInpGate, l, {c.per_layer_input_dim, d}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerProj, l, {d, c.per_layer_input_dim}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPerLayerPostNorm, l, {d}));
+    }
+    if (w.has(TensorRole::kLayerOutScale, l)) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kLayerOutScale, l, {1}));
     if (w.has(TensorRole::kAttnQkv, l)) {
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQkv, l, {q_dim + k_dim + v_dim, d}));
       ENGINE_RETURN_IF_ERROR(
           expect_shape(w, TensorRole::kAttnQkvBias, l, {q_dim + k_dim + v_dim}, c.attn_qkv_bias));
     } else {
       ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQ, l, {q_dim, d}));
-      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnK, l, {k_dim, d}));
-      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnV, l, {v_dim, d}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnK, l, {k_dim, d}, own_kv || w.has(TensorRole::kAttnK, l)));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnV, l, {v_dim, d}, !v_optional || w.has(TensorRole::kAttnV, l)));
       if (c.attn_qkv_bias) {
         ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQBias, l, {q_dim}));
         ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnKBias, l, {k_dim}));
@@ -61,8 +81,8 @@ Status validate_standard_decoder(const ModelConfig& c, const TensorRegistry& w) 
     ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnOutput, l, {d, o_dim}));
     if (c.attn_output_bias) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnOutputBias, l, {d}));
     if (c.attn_qk_norm) {
-      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQNorm, l, {c.head_dim}));
-      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnKNorm, l, {c.head_dim}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnQNorm, l, {hd}));
+      ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kAttnKNorm, l, {hd}, own_kv || w.has(TensorRole::kAttnKNorm, l)));
     }
     if (c.post_attn_norm) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPostAttnNorm, l, {d}));
 
@@ -110,11 +130,11 @@ Status ModelArchitecture::validate(const ModelConfig& config, const TensorRegist
 }
 
 std::span<const ModelArchitecture* const> registered_architectures() {
-  static const std::array<const ModelArchitecture*, 9> kAll = {&llama_architecture(), &qwen_architecture(),
+  static const std::array<const ModelArchitecture*, 10> kAll = {&llama_architecture(), &qwen_architecture(),
                                                                 &gemma_architecture(), &phi_architecture(),
                                                                 &deepseek_architecture(), &qwen3next_architecture(),
-                                                                &qwen4exp_architecture(), &bert_architecture(),
-                                                                &lfm3_architecture()};
+                                                                &qwen4exp_architecture(), &nemochonk_architecture(),
+                                                                &bert_architecture(), &lfm3_architecture()};
   return kAll;
 }
 

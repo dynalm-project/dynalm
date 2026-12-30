@@ -191,11 +191,12 @@ RgbImage resize_pillow(const RgbImage& src, int32_t width, int32_t height, Resiz
   return dst;
 }
 
-ImageSize smart_resize_size(ImageSize in, int32_t align, int64_t min_pixels, int64_t max_pixels) {
+ImageSize smart_resize_size(ImageSize in, int32_t align, int64_t min_pixels, int64_t max_pixels, bool round_half_even) {
   if (in.width <= 0 || in.height <= 0 || align <= 0) return {0, 0};
   const int width = in.width, height = in.height;
-  const auto round_by = [align](float x) {
-    return static_cast<int>(std::nearbyint(x / static_cast<float>(align))) * align;  // round half even
+  const auto round_by = [align, round_half_even](float x) {
+    const float q = x / static_cast<float>(align);
+    return static_cast<int>(round_half_even ? std::nearbyint(q) : std::round(q)) * align;
   };
   const auto ceil_by = [align](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(align))) * align; };
   const auto floor_by = [align](float x) { return static_cast<int>(std::floor(x / static_cast<float>(align))) * align; };

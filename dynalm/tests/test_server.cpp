@@ -6,7 +6,9 @@
 //   parameters (400), overload (503 + Retry-After), client disconnect frees
 //   the request, drain (503, /health draining); error bodies never echo local
 //   paths; API key loading (file, length rule); DynaLM Studio (/studio files
-//   open, /v1/status behind the key, both off with enable_studio = false).
+//   open, /v1/status behind the key, both off with enable_studio = false);
+//   speech to text (/v1/audio/transcriptions: multipart only, 404 without
+//   a Whisper model, response formats, unsupported options as 400s).
 
 #include <atomic>
 #include <chrono>
@@ -20,9 +22,12 @@
 
 #include "httplib.h"
 #include "api/json.h"
+#include "audio/tts_model.h"
+#include "audio/whisper.h"
 #include "runtime/engine.h"
 #include "server/server.h"
 #include "tests/tiny_gguf.h"
+#include "tests/tiny_whisper.h"
 
 using namespace dynalm;
 
@@ -408,6 +413,27 @@ void test_bert_bge(const std::string& bge_model) {
   std::printf("  bert/bge: [CLS]/[SEP] fallback, learned pos_embd, GELU plain MLP, CLS pooling, L2 norm = 1\n");
 }
 
+// A position table shorter than context_length would be read past its end: the load fails.
+void test_bert_position_table(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-bge-positions.gguf").string();
+  EngineOptions o;
+  o.model_path = path;
+  o.threads = 2;
+  CHECK(test::write_file(path,
+                         test::tiny_bert_bge_gguf(23, /*cross_encoder=*/false, /*pos_rows=*/127)));
+  auto short_table = Engine::create(o);
+  CHECK(!short_table.ok() && short_table.status().code() == StatusCode::kInvalidArgument);
+  CHECK(short_table.status().message().find("127 rows, fewer than context_length 128") !=
+        std::string::npos);
+  // Spare rows are never read: the model still loads.
+  CHECK(test::write_file(path,
+                         test::tiny_bert_bge_gguf(23, /*cross_encoder=*/false, /*pos_rows=*/130)));
+  auto long_table = Engine::create(o);
+  CHECK(long_table.ok() && (*long_table)->embed(std::vector<std::string>{"hello world"}).ok());
+  std::printf(
+      "  bert/bge: position table shorter than context_length refused at load, longer accepted\n");
+}
+
 // A BERT cross-encoder reranker: /v1/rerank in the Jina and TEI forms, the llama.cpp pair
 // layout, segment ids on the document, and clean 400s for the wrong kind of model.
 void test_rerank(const std::string& rerank_model, const std::string& emb_model) {
@@ -461,6 +487,127 @@ void test_rerank(const std::string& rerank_model, const std::string& emb_model) 
 
 }  // namespace
 
+std::string wav16k(size_t samples) {
+  std::vector<uint8_t> b = {'R', 'I', 'F', 'F'};
+  test::wput32(b, static_cast<uint32_t>(36 + samples * 2));
+  for (char c : std::string("WAVEfmt ")) b.push_back(static_cast<uint8_t>(c));
+  test::wput32(b, 16);
+  test::wput16(b, 1);
+  test::wput16(b, 1);
+  test::wput32(b, 16000);
+  test::wput32(b, 32000);
+  test::wput16(b, 2);
+  test::wput16(b, 16);
+  for (char c : std::string("data")) b.push_back(static_cast<uint8_t>(c));
+  test::wput32(b, static_cast<uint32_t>(samples * 2));
+  for (size_t i = 0; i < samples; ++i) test::wput16(b, static_cast<uint16_t>(static_cast<int16_t>(3000.0 * std::sin(0.05 * static_cast<double>(i)))));
+  return {b.begin(), b.end()};
+}
+
+void test_transcriptions(const std::string& model, const std::string& whisper_path) {
+  const std::string audio = wav16k(16000);
+  const httplib::UploadFormDataItems ok_form = {{"file", audio, "a.wav", "audio/wav"}, {"model", "whisper", "", ""}};
+  {
+    Fixture f(model, ServerOptions{});
+    auto r = f.client().Post("/v1/audio/transcriptions", ok_form);
+    CHECK(r && r->status == 404);  // no --whisper model
+  }
+  auto wm = audio::WhisperModel::load(whisper_path, 2);
+  CHECK(wm.ok());
+  ServerOptions so;
+  so.transcriber = wm->get();
+  so.transcriber_id = "tiny-whisper";
+  Fixture f(model, so);
+  auto c = f.client();
+  auto r = c.Post("/v1/audio/transcriptions", ok_form);
+  CHECK(r && r->status == 200);
+  auto body = json::parse(r->body);
+  CHECK(body.ok() && body->find("text") != nullptr && body->find("text")->is_string());
+  CHECK(body->find("segments") == nullptr);
+  httplib::UploadFormDataItems form = ok_form;
+  form.push_back({"response_format", "verbose_json", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 200);
+  body = json::parse(r->body);
+  CHECK(body.ok() && body->find("segments") != nullptr && body->find("language") != nullptr && body->find("duration") != nullptr);
+  CHECK(std::abs(body->find("duration")->as_number() - 1.0) < 1e-9);
+  form = ok_form;
+  form.push_back({"response_format", "text", "", ""});
+  r = c.Post("/v1/audio/translations", form);
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type").starts_with("text/plain"));
+  // Clean 400s: no file, not a WAV, unsupported options.
+  r = c.Post("/v1/audio/transcriptions", httplib::UploadFormDataItems{{"model", "whisper", "", ""}});
+  CHECK(r && r->status == 400);
+  r = c.Post("/v1/audio/transcriptions", httplib::UploadFormDataItems{{"file", "not audio", "a.mp3", "audio/mpeg"}});
+  CHECK(r && r->status == 400);
+  for (const auto& [k, v] : {std::pair<const char*, const char*>{"response_format", "srt"}, {"prompt", "hi"}, {"temperature", "0.4"},
+                             {"language", "de"}}) {
+    form = ok_form;
+    form.push_back({k, v, "", ""});
+    r = c.Post("/v1/audio/transcriptions", form);
+    CHECK(r && r->status == 400);
+  }
+  r = c.Post("/v1/audio/transcriptions", R"({"file":"x"})", kJson);  // JSON is not accepted here
+  CHECK(r && r->status == 415);
+  r = c.Get("/v1/models");
+  CHECK(r && r->status == 200 && r->body.find("tiny-whisper") != std::string::npos);
+  std::printf("  transcriptions: multipart WAV, json / verbose_json / text, 404 without a model, clean 400s and 415\n");
+}
+
+// A text-to-speech stand-in: 0.1 s of a 440 Hz tone per input character,
+// at 24 kHz; "fail" in the input is an invalid argument.
+class ToneSpeech final : public audio::TextToSpeech {
+ public:
+  Result<audio::SpeechAudio> synthesize(std::string_view input, const audio::SpeechOptions& opts) override {
+    if (input.find("fail") != std::string_view::npos) return InvalidArgument("cannot say that");
+    if (!opts.voice.empty() && opts.voice != "tone") return InvalidArgument("no voice named " + opts.voice);
+    last = opts;
+    audio::SpeechAudio a;
+    a.sample_rate = 24000;
+    a.pcm.resize(input.size() * 2400);
+    for (size_t i = 0; i < a.pcm.size(); ++i) a.pcm[i] = 0.25f * static_cast<float>(std::sin(2 * 3.14159265 * 440 * static_cast<double>(i) / 24000));
+    return a;
+  }
+  std::string_view family() const override { return "tone"; }
+  std::vector<std::string> voices() const override { return {"tone"}; }
+  int sample_rate() const override { return 24000; }
+  int64_t weight_bytes() const override { return 0; }
+  audio::SpeechOptions last;
+};
+
+void test_speech(const std::string& model) {
+  const std::string ok = R"({"model":"tts","input":"hi","voice":"tone"})";
+  {
+    Fixture f(model, ServerOptions{});
+    auto r = f.client().Post("/v1/audio/speech", ok, kJson);
+    CHECK(r && r->status == 404);  // no --tts model
+  }
+  ToneSpeech tone;
+  ServerOptions so;
+  so.speaker = &tone;
+  so.speaker_id = "tone-tts";
+  Fixture f(model, so);
+  auto c = f.client();
+  auto r = c.Post("/v1/audio/speech", ok, kJson);
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type") == "audio/wav");
+  CHECK(r && r->body.size() == 44 + 2 * 4800 && r->body.compare(0, 4, "RIFF") == 0 && r->body.compare(8, 4, "WAVE") == 0);
+  r = c.Post("/v1/audio/speech", R"({"input":"abc","response_format":"pcm","speed":1.5,"phonemes":true})", kJson);
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type") == "audio/pcm" && r->body.size() == 2 * 7200);
+  CHECK(std::abs(tone.last.speed - 1.5f) < 1e-6f && tone.last.phonemes);
+  // Clean 400s: missing or empty input, unsupported formats, wrong types, model errors.
+  for (const char* body : {R"({"voice":"tone"})", R"({"input":""})", R"({"input":"hi","response_format":"mp3"})",
+                           R"({"input":"hi","speed":"fast"})", R"({"input":"hi","phonemes":1})", R"({"input":"fail"})",
+                           R"({"input":"hi","voice":"alloy"})", R"({"input":"hi","stream_format":"sse"})", "[1]"}) {
+    r = c.Post("/v1/audio/speech", body, kJson);
+    CHECK(r && r->status == 400);
+  }
+  r = c.Post("/v1/audio/speech", std::string(4097, 'a'), kJson);
+  CHECK(r && r->status == 400);
+  r = c.Get("/v1/models");
+  CHECK(r && r->status == 200 && r->body.find("tone-tts") != std::string::npos);
+  std::printf("  speech: wav and pcm, options passed through, 404 without a model, clean 400s\n");
+}
+
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("dynalm-srv-" + test::unique_suffix());
   std::filesystem::create_directories(dir);
@@ -489,7 +636,16 @@ int main() {
   test_embeddings(model, emb_model);
   test_nomic_bert(nomic_model);
   test_bert_bge(bge_model);
+  test_bert_position_table(dir);
   test_rerank(rerank_model, bge_model);
+  {
+    test::TinyWhisper tw;
+    const std::string wpath = (dir / "tiny-whisper.bin").string();
+    const std::vector<uint8_t> wb = test::tiny_whisper(tw);
+    CHECK(test::write_file(wpath, wb));
+    test_transcriptions(model, wpath);
+    test_speech(model);
+  }
   std::filesystem::remove_all(dir);
   std::printf("all server tests passed (%d checks)\n", g_checks);
   return 0;

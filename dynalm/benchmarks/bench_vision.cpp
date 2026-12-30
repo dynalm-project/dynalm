@@ -96,13 +96,13 @@ int main(int argc, char** argv) {
     if (Status s = tok.encode(prompt, true, true, tokens); !s.ok()) return fail(s);
   } else {
     if (Status s = tok.encode(prompt.substr(0, at), true, true, tokens); !s.ok()) return fail(s);
-    tokens.push_back(tok.find_token("<|vision_start|>"));
+    tokens.push_back(tok.find_token((*vm)->config().image_begin));
     media = std::make_shared<MediaInput>();
     media->width = c.input_embedding_width();
     seg->start = static_cast<int32_t>(tokens.size());
-    tokens.insert(tokens.end(), static_cast<size_t>(seg->rows()), tok.find_token("<|image_pad|>"));
+    tokens.insert(tokens.end(), static_cast<size_t>(seg->rows()), tok.find_token((*vm)->config().image_pad));
     tail_start = static_cast<int32_t>(tokens.size());
-    tokens.push_back(tok.find_token("<|vision_end|>"));
+    tokens.push_back(tok.find_token((*vm)->config().image_end));
     if (Status s = tok.encode(prompt.substr(at + kMediaMarker.size()), false, true, tokens); !s.ok()) return fail(s);
     media->segments.push_back(std::move(*seg));
   }
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
     if (Status s = (*tf)->enable_expert_cache(eo); !s.ok()) return fail(s);
   }
   KvGeometry geo = kv_geometry_for(c, DType::kF16, 16, ctx);
-  auto kv = KvBlockPool::create(geo, dev);
+  auto kv = KvBlockPool::create(geo, dev, kv_layer_shapes(c));
   if (!kv.ok()) return fail(kv.status());
   KvBlockTable table(**kv);
   if (Status s = table.reserve(ctx); !s.ok()) return fail(s);

@@ -10,7 +10,8 @@ namespace dynalm {
 // ---------------------------------------------------------------------------
 // KvBlockPool
 
-Result<std::unique_ptr<KvBlockPool>> KvBlockPool::create(const KvGeometry& geom, Device& backend) {
+Result<std::unique_ptr<KvBlockPool>> KvBlockPool::create(const KvGeometry& geom, Device& backend,
+                                                         std::span<const KvLayerShape> layers) {
   if (geom.num_layers <= 0 || geom.num_kv_heads <= 0 || geom.head_dim <= 0 || geom.head_dim_v <= 0 ||
       geom.block_size <= 0 || geom.num_blocks <= 0) {
     return InvalidArgument("KvBlockPool: invalid geometry");
@@ -28,9 +29,24 @@ Result<std::unique_ptr<KvBlockPool>> KvBlockPool::create(const KvGeometry& geom,
   auto pool = std::unique_ptr<KvBlockPool>(new KvBlockPool());
   pool->geom_ = geom;
   pool->backend_ = &backend;
-  const size_t k_bytes = static_cast<size_t>(geom.k_block_bytes() * geom.num_blocks);
-  const size_t v_bytes = static_cast<size_t>(geom.v_block_bytes() * geom.num_blocks);
+  if (!layers.empty()) {
+    if (static_cast<int32_t>(layers.size()) != geom.num_layers) {
+      return InvalidArgument("KvBlockPool: one shape per layer expected");
+    }
+    for (const KvLayerShape& s : layers) {
+      if (s.head_dim <= 0 || s.kv_heads <= 0 || (geom.dtype == DType::kQ8_0 && s.head_dim % 32 != 0)) {
+        return InvalidArgument("KvBlockPool: invalid layer shape");
+      }
+      KvGeometry g = geom;
+      g.head_dim = g.head_dim_v = s.head_dim;
+      g.num_kv_heads = s.kv_heads;
+      pool->layer_geoms_.push_back(g);
+    }
+  }
   for (int32_t l = 0; l < geom.num_layers; ++l) {
+    const KvGeometry& g = pool->layer_geom(l);
+    const size_t k_bytes = static_cast<size_t>(g.k_block_bytes() * geom.num_blocks);
+    const size_t v_bytes = static_cast<size_t>(g.v_block_bytes() * geom.num_blocks);
     ENGINE_ASSIGN_OR_RETURN(auto k, backend.allocate(k_bytes));
     ENGINE_ASSIGN_OR_RETURN(auto v, backend.allocate(v_bytes));
     pool->k_.push_back(std::move(k));
@@ -75,9 +91,9 @@ void KvBlockPool::release(int32_t block) {
 }
 
 void KvBlockPool::copy_block(int32_t dst, int32_t src) {
-  const auto kb = static_cast<size_t>(geom_.k_block_bytes());
-  const auto vb = static_cast<size_t>(geom_.v_block_bytes());
   for (int32_t l = 0; l < geom_.num_layers; ++l) {
+    const auto kb = static_cast<size_t>(layer_geom(l).k_block_bytes());
+    const auto vb = static_cast<size_t>(layer_geom(l).v_block_bytes());
     auto* k = static_cast<std::byte*>(k_[static_cast<size_t>(l)]->data());
     auto* v = static_cast<std::byte*>(v_[static_cast<size_t>(l)]->data());
     backend_->copy(k + static_cast<size_t>(dst) * kb, k + static_cast<size_t>(src) * kb, kb);
@@ -89,9 +105,9 @@ bool KvBlockPool::host_kv() const { return backend_->device().type == dynacore::
 
 void KvBlockPool::read_block(int32_t block, std::byte* dst) const {
   backend_->synchronize();
-  const auto kb = static_cast<size_t>(geom_.k_block_bytes());
-  const auto vb = static_cast<size_t>(geom_.v_block_bytes());
   for (int32_t l = 0; l < geom_.num_layers; ++l) {
+    const auto kb = static_cast<size_t>(layer_geom(l).k_block_bytes());
+    const auto vb = static_cast<size_t>(layer_geom(l).v_block_bytes());
     const auto* k = static_cast<const std::byte*>(k_[static_cast<size_t>(l)]->data());
     const auto* v = static_cast<const std::byte*>(v_[static_cast<size_t>(l)]->data());
     std::memcpy(dst, k + static_cast<size_t>(block) * kb, kb);
@@ -102,9 +118,9 @@ void KvBlockPool::read_block(int32_t block, std::byte* dst) const {
 
 void KvBlockPool::write_block(int32_t block, const std::byte* src) {
   backend_->synchronize();
-  const auto kb = static_cast<size_t>(geom_.k_block_bytes());
-  const auto vb = static_cast<size_t>(geom_.v_block_bytes());
   for (int32_t l = 0; l < geom_.num_layers; ++l) {
+    const auto kb = static_cast<size_t>(layer_geom(l).k_block_bytes());
+    const auto vb = static_cast<size_t>(layer_geom(l).v_block_bytes());
     auto* k = static_cast<std::byte*>(k_[static_cast<size_t>(l)]->data());
     auto* v = static_cast<std::byte*>(v_[static_cast<size_t>(l)]->data());
     std::memcpy(k + static_cast<size_t>(block) * kb, src, kb);

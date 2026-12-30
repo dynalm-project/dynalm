@@ -42,12 +42,6 @@ int64_t half(int64_t n) { return (n + 1) / 2; }  // 3 x 3, stride 2, padding 1
 
 }  // namespace
 
-Result<std::unique_ptr<AudioEncoder>> load_audio_encoder(const std::string& mmproj_path, int threads) {
-  ENGINE_ASSIGN_OR_RETURN(std::unique_ptr<Lfm3AudioEncoder> lfm3, Lfm3AudioEncoder::load(mmproj_path, threads));
-  if (lfm3 != nullptr) return std::unique_ptr<AudioEncoder>(std::move(lfm3));
-  return std::unique_ptr<AudioEncoder>();
-}
-
 Lfm3AudioEncoder::~Lfm3AudioEncoder() = default;
 
 Result<std::unique_ptr<Lfm3AudioEncoder>> Lfm3AudioEncoder::load(const std::string& mmproj_path, int threads) {

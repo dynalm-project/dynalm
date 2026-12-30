@@ -36,6 +36,7 @@
 
 #include "api/json.h"
 #include "api/openai.h"
+#include "audio/gemma4_audio.h"
 #include "audio/lfm3_audio.h"
 #include "bench/cpu_report.h"
 #include "chat_template/chat_template.h"
@@ -1104,6 +1105,28 @@ void test_chat_templates() {
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
         "<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nsum<|im_end|>\n");
 
+  // mistral_common v15 (NemoChonk): the strings llama.cpp b13759 renders (/apply-template) for the
+  // model's own template; BOS is the tokenizer's. Same-role messages share one turn.
+  auto v15 = ChatTemplate::from_jinja("{{- '[SYSTEM_PROMPT]' -}}{{- '[MODEL_SETTINGS]' -}}{{- '[THINK]' -}}[INST]");
+  CHECK(v15.ok() && v15->format() == ChatFormat::kMistralV15);
+  const std::vector<ChatMessage> v15_a = {{"system", "Answer in French."},
+                                          {"user", "Hello!"},
+                                          {"assistant", "Bonjour ! Comment puis-je vous aider ?  "},
+                                          {"user", "Count to 12345 by thousands.\nThen stop."}};
+  CHECK(*v15->apply(v15_a, true) ==
+        "[SYSTEM_PROMPT]Answer in French.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}"
+        "[/MODEL_SETTINGS][INST]Hello![/INST]Bonjour ! Comment puis-je vous aider ?</s>"
+        "[INST]Count to 12345 by thousands.\nThen stop.[/INST]");
+  const std::vector<ChatMessage> v15_b = {{"user", "First line."},
+                                          {"user", "Second message, same turn."},
+                                          {"assistant", "Got both."},
+                                          {"system", "New rule: reply in one word."},
+                                          {"user", "Ok?"}};
+  CHECK(*v15->apply(v15_b, true) ==
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]First line.\n\n"
+        "Second message, same turn.[/INST]Got both.</s>[SYSTEM_PROMPT]New rule: reply in one word."
+        "[/SYSTEM_PROMPT][INST]Ok?[/INST]");
+
   // Granite Code instruct (granite-3b-code-instruct-2k), as transformers renders it.
   auto gcode = ChatTemplate::from_jinja(
       "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ 'Question:\n' + message['content'] + '\n\n' }}"
@@ -1177,6 +1200,9 @@ void test_reasoning(const std::filesystem::path& dir) {
       {"<think>cut off by max_tokens  </th", "cut off by max_tokens  </th", ""},
       {"<think>a < b and </thinker> too</think>ok", "a < b and </thinker> too", "ok"},
       {"<think>x</think>y <think>z</think>", "x", "y <think>z</think>"},  // only a leading block
+      {"[THINK]Compute 5+46.[/THINK]51", "Compute 5+46.", "51"},       // NemoChonk (mistral-v15)
+      {"[THINK]x <think> y[/THINK]\n\nz", "x <think> y", "z"},
+      {"[THIN", "", "[THIN"},
   };
   for (const Case& c : cases) {
     for (size_t piece : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{1000}}) {
@@ -1628,7 +1654,7 @@ void test_vision_engine(const std::filesystem::path& dir) {
   for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 37) % 251);
   const std::vector<uint8_t> bmp = test::bmp_bytes(64, 48, rgb);
   const std::string image(bmp.begin(), bmp.end());
-  ChatMessage m{"user", std::string(kMediaMarker) + "what is this?", {image}};
+  ChatMessage m{"user", std::string(kMediaMarker) + "what is this?", {image}, {}};
   auto n = (*e)->image_tokens(std::span(&image, 1));
   CHECK(n.ok() && *n == 8 * 6 + 2);  // 64 x 48 at 8-pixel alignment: 8 x 6 rows
   const Out a = drain(*(*e)->generate_chat({&m, 1}, greedy(6)));
@@ -1650,10 +1676,10 @@ void test_vision_engine(const std::filesystem::path& dir) {
     CHECK(c.error.ok() && c.finish == StreamFinish::kLength);
   }
   // Marker and image counts must agree; text-only engines refuse images.
-  ChatMessage two{"user", std::string(kMediaMarker) + std::string(kMediaMarker) + "x", {image}};
+  ChatMessage two{"user", std::string(kMediaMarker) + std::string(kMediaMarker) + "x", {image}, {}};
   auto mismatch = (*e)->generate_chat({&two, 1}, greedy(4));
   CHECK(!mismatch.ok() && mismatch.status().code() == StatusCode::kInvalidArgument);
-  ChatMessage junk{"user", std::string(kMediaMarker) + "x", {std::string("not an image")}};
+  ChatMessage junk{"user", std::string(kMediaMarker) + "x", {std::string("not an image")}, {}};
   auto undecodable = (*e)->generate_chat({&junk, 1}, greedy(4));
   CHECK(!undecodable.ok() && undecodable.status().code() == StatusCode::kInvalidArgument);
   EngineOptions plain;
@@ -1703,6 +1729,268 @@ void test_image_preprocessing() {
       for (size_t i = 0; i < r.rgb.size(); ++i) CHECK(r.rgb[i] == flat.rgb[i % 3]);
     }
   }
+}
+
+// Gemma 4 (tiny model): the gemma4 tokenizer (U+2581 spaces, character
+// merges, newline runs whole, <0xXX> byte fallback, BOS always), the config
+// (per-layer head sizes, FFN widths, KV sharing), the KV pool's per-layer head
+// sizes, the chat format; generation runs, repeats, and chunked prefill ==
+// one pass; concurrent requests == alone.
+void test_gemma4(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-gemma4.gguf").string();
+  CHECK(test::write_file(path, test::tiny_gemma4_gguf()));
+  auto mdl = load_model(path);
+  if (!mdl.ok()) std::fprintf(stderr, "gemma4: %s\n", mdl.status().to_string().c_str());
+  CHECK(mdl.ok());
+  const ModelConfig& c = (*mdl)->config;
+  CHECK(c.architecture == "gemma4" && c.head_dim == 32 && c.head_dim_local == 16);
+  CHECK(c.layer_head_dim(0) == 16 && c.layer_head_dim(1) == 32 && c.layer_intermediate(1) == 96);
+  CHECK(c.kv_source(2) == 0 && c.kv_source(3) == 1 && c.kv_source(1) == 1 && c.kv_layers() == 2);
+  CHECK(c.per_layer_input_dim == 8 && c.v_norm && c.rope_freqs_global_only && c.attn_scale == 1.0f);
+  CHECK(c.rope_local.dim == 16 && c.rope_local.freq_base == 10000.0f && c.rope.dim == 32);
+  CHECK(c.kv_bytes_per_token(DType::kF32) == 4 * 2 * (16 + 32));
+
+  const Tokenizer& tok = *(*mdl)->tokenizer;
+  const TokenId bos = 2, ab = tok.find_token("ab"), sab = tok.find_token("\xE2\x96\x81" "ab");
+  const TokenId nn = tok.find_token("\n\n"), n1 = tok.find_token("\n"), cc = tok.find_token("c");
+  CHECK((tok.encode("ab ab\n\nc", true, false) == std::vector<TokenId>{bos, ab, sab, nn, cc}));
+  CHECK((tok.encode("\n\n\n", false, false) == std::vector<TokenId>{n1, n1, n1}));
+  CHECK((tok.encode("q", false, false) == std::vector<TokenId>{tok.find_token("<0x71>")}));
+  CHECK(tok.decode(tok.encode("ab ab\n\nc q", false, false)) == "ab ab\n\nc q");
+  CHECK(tok.is_eog(tok.find_token("<turn|>")) && tok.is_eog(1));  // Gemma 4 ends a reply with <turn|>
+
+  ThreadPool pool(1);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev, kv_layer_shapes(c));
+  CHECK(kv.ok() && (*kv)->layer_geom(0).head_dim == 16 && (*kv)->layer_geom(1).head_dim == 32);
+
+  auto ct = ChatTemplate::from_jinja("{{ '<|turn>' }}x{{ '<turn|>' }}");
+  CHECK(ct.ok() && ct->format() == ChatFormat::kGemma4);
+  const std::vector<ChatMessage> msgs = {{"system", " be brief "}, {"user", "hi\n"}, {"assistant", "yo"}, {"user", "ok"}};
+  auto text = ct->apply(msgs, true);
+  CHECK(text.ok() && *text == "<|turn>system\nbe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\nyo<turn|>\n"
+                              "<|turn>user\nok<turn|>\n<|turn>model\n");
+
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(0), small = open(4);
+  if (!a.ok()) std::fprintf(stderr, "gemma4 engine: %s\n", a.status().to_string().c_str());
+  CHECK(a.ok() && small.ok());
+  for (const char* p : {"ab ab c", "abc abc abc abc ab ab ab xyz zyx ab c ab"}) {
+    const Out x = gen(**a, p, 12), y = gen(**small, p, 12), again = gen(**a, p, 12);
+    CHECK(x.finish == StreamFinish::kLength || x.finish == StreamFinish::kStop);
+    CHECK(x.text == y.text && x.text == again.text);
+  }
+  test_basic_and_isolation(**a, "gemma4");
+}
+
+// Gemma 4 image input: the tiny gemma4v encoder against tools/ref_gemma4v.py
+// (fp64 NumPy port of llama.cpp's graph, clamps included) on fixed pixels;
+// the Gemma 4 sizing rule (std::round, 48-pixel alignment for patch 16 and
+// 3 x 3 pooling); a chat request with an image on the tiny Gemma 4 runs and
+// repeats, with <|image> rows <image|> in the prompt.
+void test_gemma4_vision(const std::filesystem::path& dir) {
+  const std::string model = (dir / "tiny-gemma4-v.gguf").string();
+  const std::string mmproj = (dir / "tiny-gemma4v-mmproj.gguf").string();
+  CHECK(test::write_file(model, test::tiny_gemma4_gguf()));
+  CHECK(test::write_file(mmproj, test::tiny_gemma4v_mmproj_gguf()));
+  {
+    auto vm = vision::VisionModel::load(mmproj, 2);
+    if (!vm.ok()) std::fprintf(stderr, "gemma4v: %s\n", vm.status().to_string().c_str());
+    CHECK(vm.ok());
+    CHECK((*vm)->config().image_begin == "<|image>" && (*vm)->config().merge == 3);
+    std::vector<float> px(3 * 24 * 24);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = (std::sin(0.05f * static_cast<float>(i)) + 1.0f) * 0.5f;
+    auto seg = (*vm)->encode_pixels(px, 24, 24);
+    CHECK(seg.ok() && seg->grid_w == 2 && seg->grid_h == 2 && seg->embd.size() == 4 * 64);
+    const std::pair<size_t, float> kRef[] = {{0, -0.300000f}, {1, 0.092635f},  {2, -0.300000f}, {3, 0.300000f},
+                                             {64, -0.300000f}, {100, 0.300000f}, {200, 0.227450f}, {255, 0.300000f}};
+    const double kRefSum = 13.755842;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 1e-3);
+  }
+  // llama.cpp's sizes for gemma-4 (patch 16, 3 x 3 pooling: 48-pixel steps, 70..280 tokens).
+  const int64_t area = 48 * 48;
+  CHECK(vision::smart_resize_size({640, 488}, 48, 70 * area, 280 * area, false).width == 624);
+  CHECK(vision::smart_resize_size({640, 488}, 48, 70 * area, 280 * area, false).height == 480);
+
+  EngineOptions o;
+  o.model_path = model;
+  o.mmproj_path = mmproj;
+  o.backend = DeviceKind::kCpu;
+  o.threads = 2;
+  o.kv_tokens = 512;
+  o.int8_decode_rows = 0;
+  auto e = Engine::create(o);
+  if (!e.ok()) std::fprintf(stderr, "gemma4 vision engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok() && (*e)->has_vision());
+  std::vector<uint8_t> rgb(48 * 48 * 3);
+  for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 29) % 253);
+  const std::vector<uint8_t> bmp = test::bmp_bytes(48, 48, rgb);
+  const std::string image(bmp.begin(), bmp.end());
+  ChatMessage msg{"user", std::string(kMediaMarker) + "ab c", {image}, {}};
+  auto n = (*e)->image_tokens(std::span(&image, 1));
+  CHECK(n.ok() && *n == 9 * 9 + 2);  // 48 x 48 raised to the 70-token minimum: 108 x 108, 9 x 9 pooled rows
+  auto sa = (*e)->generate_chat({&msg, 1}, greedy(6));
+  auto sb = (*e)->generate_chat({&msg, 1}, greedy(6));
+  if (!sa.ok()) std::fprintf(stderr, "gemma4 image chat: %s\n", sa.status().to_string().c_str());
+  CHECK(sa.ok() && sb.ok());
+  const Out a = drain(*sa), b = drain(*sb);
+  CHECK(a.error.ok() && a.text == b.text);
+}
+
+// Gemma 4 audio input: the tiny gemma4a encoder against tools/ref_gemma4a.py
+// (fp64 NumPy port of llama.cpp's graph, clamps included) on fixed samples;
+// a chat request with audio on the tiny Gemma 4 runs and repeats, with
+// <|audio> rows <audio|> in the prompt; bad marker counts and audio on an
+// mmproj without an audio encoder are errors; input_audio content parts.
+std::string wav16(const std::vector<float>& s) {
+  auto u32 = [](std::string& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<char>(v >> (8 * i))); };
+  auto u16 = [](std::string& b, uint16_t v) { b.push_back(static_cast<char>(v)); b.push_back(static_cast<char>(v >> 8)); };
+  std::string b = "RIFF";
+  u32(b, static_cast<uint32_t>(36 + 2 * s.size()));
+  b += "WAVEfmt ";
+  u32(b, 16);
+  u16(b, 1);
+  u16(b, 1);
+  u32(b, 16000);
+  u32(b, 32000);
+  u16(b, 2);
+  u16(b, 16);
+  b += "data";
+  u32(b, static_cast<uint32_t>(2 * s.size()));
+  for (float v : s) u16(b, static_cast<uint16_t>(static_cast<int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f))));
+  return b;
+}
+
+void test_gemma4_audio(const std::filesystem::path& dir) {
+  const std::string model = (dir / "tiny-gemma4-a.gguf").string();
+  const std::string mmproj = (dir / "tiny-gemma4av-mmproj.gguf").string();
+  CHECK(test::write_file(model, test::tiny_gemma4_gguf(31, false, true)));
+  CHECK(test::write_file(mmproj, test::tiny_gemma4v_mmproj_gguf(37, true)));
+  std::vector<float> s(4800);
+  for (size_t i = 0; i < s.size(); ++i) {
+    s[i] = 0.3f * std::sin(0.07f * static_cast<float>(i)) + 0.1f * std::sin(0.011f * static_cast<float>(i * i % 977));
+  }
+  {
+    auto am = audio::Gemma4AudioEncoder::load(mmproj, 2);
+    if (!am.ok()) std::fprintf(stderr, "gemma4a: %s\n", am.status().to_string().c_str());
+    CHECK(am.ok() && *am != nullptr);
+    CHECK((*am)->config().audio_begin == "<|audio>" && (*am)->config().proj_dim == 64);
+    CHECK((*am)->rows_for(4800) == 8);  // 29 frames -> 15 -> 8
+    auto seg = (*am)->encode(s);
+    CHECK(seg.ok() && seg->rows() == 8 && seg->grid_h == 1 && seg->embd.size() == 8 * 64);
+    const std::pair<size_t, float> kRef[] = {{0, -0.138006f},  {1, 1.127753f},  {7, -0.876322f},  {64, 0.326037f},
+                                             {100, -0.040121f}, {200, 0.650551f}, {300, -0.694971f}, {511, 0.267740f}};
+    const double kRefSum = -73.690873;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 2e-3);
+    // An mmproj without an audio encoder gives none (not an error).
+    const std::string vonly = (dir / "tiny-gemma4v-only.gguf").string();
+    CHECK(test::write_file(vonly, test::tiny_gemma4v_mmproj_gguf()));
+    auto none = audio::Gemma4AudioEncoder::load(vonly, 2);
+    CHECK(none.ok() && *none == nullptr);
+  }
+  EngineOptions o;
+  o.model_path = model;
+  o.mmproj_path = mmproj;
+  o.backend = DeviceKind::kCpu;
+  o.threads = 2;
+  o.kv_tokens = 512;
+  o.int8_decode_rows = 0;
+  auto e = Engine::create(o);
+  if (!e.ok()) std::fprintf(stderr, "gemma4 audio engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok() && (*e)->has_audio() && (*e)->has_vision());
+  const std::string clip = wav16(s);
+  auto n = (*e)->audio_tokens(std::span(&clip, 1));
+  CHECK(n.ok() && *n == 8 + 2);
+  ChatMessage msg{"user", std::string(kAudioMarker) + "ab c", {}, {clip}};
+  auto sa = (*e)->generate_chat({&msg, 1}, greedy(6));
+  auto sb = (*e)->generate_chat({&msg, 1}, greedy(6));
+  if (!sa.ok()) std::fprintf(stderr, "gemma4 audio chat: %s\n", sa.status().to_string().c_str());
+  CHECK(sa.ok() && sb.ok());
+  const Out a = drain(*sa), b = drain(*sb);
+  CHECK(a.error.ok() && a.text == b.text);
+  auto tm = (*e)->tokenize_with_media(std::string(kAudioMarker) + "x", {}, std::span(&clip, 1));
+  CHECK(tm.ok() && tm->second->segments.size() == 1 && tm->second->segments[0].rows() == 8);
+  ChatMessage two{"user", std::string(kAudioMarker) + std::string(kAudioMarker) + "x", {}, {clip}};
+  auto mismatch = (*e)->generate_chat({&two, 1}, greedy(4));
+  CHECK(!mismatch.ok() && mismatch.status().code() == StatusCode::kInvalidArgument);
+  ChatMessage junk{"user", std::string(kAudioMarker) + "x", {}, {std::string("not a wav file")}};
+  CHECK(!(*e)->generate_chat({&junk, 1}, greedy(4)).ok());
+  {
+    // The vision-only mmproj takes images but no audio.
+    EngineOptions ov = o;
+    ov.mmproj_path = (dir / "tiny-gemma4v-only.gguf").string();
+    auto ev = Engine::create(ov);
+    CHECK(ev.ok() && (*ev)->has_vision() && !(*ev)->has_audio());
+    auto refused = (*ev)->generate_chat({&msg, 1}, greedy(4));
+    CHECK(!refused.ok() && refused.status().code() == StatusCode::kUnsupported);
+  }
+  // OpenAI input_audio parts become kAudioMarker plus the decoded bytes.
+  auto body = json::parse(R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"hi"}]}]})");
+  CHECK(body.ok());
+  auto req = api::parse_chat_request(*body, 16);
+  CHECK(req.ok() && req->messages.size() == 1 && req->messages[0].audio.size() == 1 &&
+        req->messages[0].audio[0] == "RIFF" && req->messages[0].content == std::string(kAudioMarker) + "hi");
+  auto mp3 = json::parse(R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}}]}]})");
+  CHECK(mp3.ok() && !api::parse_chat_request(*mp3, 16).ok());
+}
+
+// EmbeddingGemma-2 (tiny gemma-embedding2): per-layer KV head counts (2 on
+// the sliding layers, 1 on the global ones) in the config and the KV pool,
+// `output` as the projection head (48 values), unit-norm embeddings that
+// repeat and differ between texts.
+void test_embedding_gemma2(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-embgemma2.gguf").string();
+  CHECK(test::write_file(path, test::tiny_gemma4_gguf(31, true)));
+  auto mdl = load_model(path);
+  if (!mdl.ok()) std::fprintf(stderr, "gemma-embedding2: %s\n", mdl.status().to_string().c_str());
+  CHECK(mdl.ok());
+  const ModelConfig& c = (*mdl)->config;
+  CHECK(c.is_embedding() && !c.causal_attention && c.embedding_dim() == 48 && c.per_layer_input_no_table);
+  CHECK(c.layer_num_kv_heads(0) == 2 && c.layer_num_kv_heads(1) == 1 && c.num_kv_heads == 2 && c.kv_shared_from == 0);
+  CHECK(c.sliding_window == 8 / 2 + 1);
+  const std::vector<KvLayerShape> shapes = kv_layer_shapes(c);
+  CHECK(shapes.size() == 4 && shapes[0].kv_heads == 2 && shapes[0].head_dim == 16 && shapes[1].kv_heads == 1 &&
+        shapes[1].head_dim == 32);
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto e = open(0);
+  if (!e.ok()) std::fprintf(stderr, "gemma-embedding2 engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok());
+  const std::vector<std::string> in = {"ab ab c", "xyz zyx abc abc abc ab c x y z"};
+  auto r = (*e)->embed(in);
+  auto again = (*e)->embed(in);
+  CHECK(r.ok() && again.ok() && r->embeddings.size() == 2 && r->embeddings[0].size() == 48);
+  double n0 = 0, dot = 0;
+  for (size_t i = 0; i < 48; ++i) {
+    n0 += r->embeddings[0][i] * r->embeddings[0][i];
+    dot += r->embeddings[0][i] * r->embeddings[1][i];
+  }
+  CHECK(std::abs(n0 - 1.0) < 1e-4 && std::abs(dot) < 0.999);
+  CHECK(r->embeddings == again->embeddings);
 }
 
 // DeepSeek-V2/V3 (multi-head latent attention, dense lead layers, shared
@@ -2122,26 +2410,6 @@ void test_lfm3(const std::filesystem::path& dir) {
   }
 }
 
-// A 16-bit mono 16 kHz WAV file of these samples.
-std::string wav16(const std::vector<float>& s) {
-  auto u32 = [](std::string& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<char>(v >> (8 * i))); };
-  auto u16 = [](std::string& b, uint16_t v) { b.push_back(static_cast<char>(v)); b.push_back(static_cast<char>(v >> 8)); };
-  std::string b = "RIFF";
-  u32(b, static_cast<uint32_t>(36 + 2 * s.size()));
-  b += "WAVEfmt ";
-  u32(b, 16);
-  u16(b, 1);
-  u16(b, 1);
-  u32(b, 16000);
-  u32(b, 32000);
-  u16(b, 2);
-  u16(b, 16);
-  b += "data";
-  u32(b, static_cast<uint32_t>(2 * s.size()));
-  for (float v : s) u16(b, static_cast<uint16_t>(static_cast<int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f))));
-  return b;
-}
-
 // LFM3-Audio input: the tiny lfm3a encoder's rows for a test tone match
 // tools/ref_lfm3a.py (fp64); through the engine (tiny LFM3 + the mmproj) the
 // rows go in bare (no markers), the same audio gives the same text, chunked
@@ -2484,6 +2752,123 @@ void test_qwen4exp_ple(const std::filesystem::path& dir) {
   test_recurrent_prefix_reuse(q8, "qwen4exp-ple");
 }
 
+// NemoChonk (static hyper-connections + gated delta product + NoPE MQA with
+// the lightning indexer + relu2 FFN + latent MoE): the tiny model (f32
+// weights, top_k 8, so the 31-token prompt runs the indexer's selection)
+// matches llama.cpp b13759 (log-probabilities from llama-perplexity
+// --kl-divergence-base on the same tokens); chunked prefill == one pass and
+// == batched; through the engine the text is deterministic; graph devices
+// refuse it.
+void test_nemochonk(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-nemochonk-f32.gguf").string();
+  CHECK(test::write_file(path, test::tiny_nemochonk_gguf()));
+  auto model = load_model(path);
+  if (!model.ok()) std::fprintf(stderr, "nemochonk: %s\n", model.status().to_string().c_str());
+  CHECK(model.ok());
+  const ModelConfig& c = (*model)->config;
+  const NemoChonkConfig& n = c.nemochonk;
+  CHECK(c.num_layers == 4 && n.streams == 3 && n.latent == 16 && n.idx_top_k == 8 && n.idx_heads == 2);
+  CHECK(c.delta_net.recurrent == std::vector<bool>({true, true, false, true}) && c.kv_layers() == 1);
+  CHECK(c.delta_net.householder == 3 && c.delta_net.value_head_dim == 64 && c.delta_net.conv_channels() == 1408);
+  CHECK(n.ffn == std::vector<int64_t>({96, 0, 0, 0}) && n.ffn_exp == std::vector<int64_t>({0, 0, 32, 32}));
+  CHECK(c.rope.style == RopeStyle::kNone && c.num_kv_heads == 1 && (*model)->unmapped_tensors.empty());
+
+  // Golden values: llama.cpp b13759 on this file, CPU, with
+  //   llama-perplexity -f <wiki.test.raw, first 4000 bytes> -c 32 --kl-divergence-base base.bin
+  // chunk 0: its tokens up to the last scored position, and the top-32
+  // log-probabilities there (from base.bin; its encoding resolves 1e-4). Worst
+  // difference seen: 8.6e-4 (on this file llama-perplexity --kl-divergence gives
+  // KL 0.00000 and the same top token for all 60 scored positions).
+  const std::vector<TokenId> prompt = {
+      257, 32, 10, 32, 61, 32, 82, 111, 98, 101, 114, 116, 32, 66, 111, 117,
+      108, 116, 101, 114, 32, 61, 32, 10, 32, 10, 32, 82, 111, 98, 101};
+  const std::vector<std::pair<TokenId, float>> want_top = {
+      {139, -2.861778f}, {71, -3.017665f}, {37, -3.078032f}, {157, -3.304227f}, {78, -3.428035f}, {80, -3.542106f},
+      {108, -3.766251f}, {5, -3.802635f}, {22, -3.887087f}, {159, -4.128758f}, {56, -4.157967f}, {24, -4.176621f},
+      {201, -4.252258f}, {121, -4.279930f}, {238, -4.289974f}, {149, -4.301863f}, {124, -4.320311f}, {148, -4.354236f},
+      {224, -4.480401f}, {114, -4.583198f}, {228, -4.595087f}, {126, -4.648176f}, {170, -4.671134f}, {252, -4.671134f},
+      {226, -4.687430f}, {44, -4.709158f}, {186, -4.833068f}, {94, -4.854489f}, {219, -4.856538f}, {100, -4.876524f},
+      {211, -4.878471f}, {155, -4.923874f}};
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto t = Transformer::create(c, (*model)->weights, **dev, 64, 512);
+  CHECK(t.ok());
+  // Prefill in chunks of `chunk` tokens, then 8 greedy steps; the logits after the prompt.
+  auto run = [&](size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev);
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;
+    for (int i = 0; i < 3; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(c.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = static_cast<int32_t>(i);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t k = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, k), std::span(pos).subspan(b, k), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked;
+  std::vector<TokenId> greedy_one, greedy_chunked;
+  run(prompt.size(), one, greedy_one);
+  run(5, chunked, greedy_chunked);
+  float mx = one[0];
+  for (float v : one) mx = std::max(mx, v);
+  double se = 0;
+  for (float v : one) se += std::exp(static_cast<double>(v - mx));
+  const double lse = mx + std::log(se);
+  double worst = 0;
+  for (const auto& [id, lp] : want_top) {
+    worst = std::max(worst, std::fabs(one[static_cast<size_t>(id)] - lse - lp));
+  }
+  if (worst > 2e-3) std::fprintf(stderr, "nemochonk vs llama.cpp: worst top-32 log-prob diff %g\n", worst);
+  CHECK(worst <= 2e-3);
+  CHECK(greedy_one == greedy_chunked);
+  for (size_t i = 0; i < one.size(); ++i) CHECK(std::fabs(one[i] - chunked[i]) <= 1e-4f);
+
+  auto open = [&](DeviceKind d, int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = d;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(DeviceKind::kCpu, 0), small = open(DeviceKind::kCpu, 16);
+  for (auto* e : {&a, &small}) {
+    if (!e->ok()) std::fprintf(stderr, "nemochonk: %s\n", e->status().to_string().c_str());
+    CHECK(e->ok());
+  }
+  const std::string long_prompt = kPrompts[3] + " " + kPrompts[0];
+  for (const std::string& p : {std::string("alpha beta 12345"), long_prompt}) {
+    const Out x = gen(**a, p, 16), z = gen(**small, p, 16), again = gen(**a, p, 16);
+    CHECK(x.finish == StreamFinish::kLength);
+    CHECK(z.text == x.text && again.text == x.text);
+  }
+  test_basic_and_isolation(**a, "nemochonk");
+  test_recurrent_prefix_reuse(path, "nemochonk");
+  if (ggml_cpu_usable()) {
+    auto g = open(DeviceKind::kGgmlCpu, 0);
+    CHECK(!g.ok() && g.status().code() == StatusCode::kUnsupported);
+  }
+}
+
 // GPT-4o (o200k) pre-tokenizer: cases worked out from the HF regex by hand.
 void test_gpt4o_pretokenizer() {
   auto split = [](std::string_view text) {
@@ -2544,6 +2929,11 @@ void test_deepseek_pretokenizers() {
   CHECK(split(seed, "12") == (V{"1", "2"}));
   CHECK(split(tek, "I'm XMLHttp") == (V{"I", "'m", " XMLHttp"}));    // no contraction suffix
   CHECK(split(tek, "a123") == (V{"a", "1", "2", "3"}));
+  // tekken-num3: numbers in right-aligned groups of three digits.
+  const auto tek3 = PreTokenizer::kTekkenNum3;
+  CHECK(*pretokenizer_from_name("tekken-num3") == tek3);
+  CHECK(split(tek3, "a1234567 89 100") == (V{"a", "1", "234", "567", " ", "89", " ", "100"}));
+  CHECK(split(tek3, "I'm 12") == (V{"I", "'m", " ", "12"}));
   // qwen35 / qwen4 (llama.cpp's QWEN35 regex): as qwen2, with marks joining letters.
   const auto q35 = PreTokenizer::kQwen35;
   CHECK(*pretokenizer_from_name("qwen35") == q35 && *pretokenizer_from_name("qwen4") == q35);
@@ -3744,6 +4134,8 @@ int main() {
     test_qwen4exp_ple(dir);
     std::printf("  qwen4exp PLE: logits == NumPy reference, chunked / batched == one pass, table in the model, "
                 "--engram or beside it\n");
+    test_nemochonk(dir);
+    std::printf("  NemoChonk: logits == llama.cpp b13759, indexer selection past top_k, chunked == one pass\n");
     test_mrope_kernel();
     test_media_positions();
     test_image_preprocessing();
@@ -3752,6 +4144,13 @@ int main() {
     test_qwen4exp_image_rows(dir);
     std::printf("  image input (Qwen3-VL): M-RoPE kernel == formula, image positions, sizing and resize, image rows "
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
+    test_gemma4(dir);
+    test_gemma4_vision(dir);
+    test_gemma4_audio(dir);
+    test_embedding_gemma2(dir);
+    std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
+                "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image; "
+                "gemma4a encoder == NumPy reference, chat with audio, input_audio parts; EmbeddingGemma-2\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");
     test_fused_qkv(dir, DeviceKind::kCpu);

@@ -337,13 +337,13 @@ class Engine {
   Result<std::shared_ptr<RequestStream>> generate_text_with_images(std::string_view prompt,
                                                                    std::span<const std::string> images,
                                                                    const GenerateParams& params);
-  // Whether the engine takes audio (an mmproj with an audio encoder: LFM3-Audio).
+  // Whether the engine takes audio (an mmproj with an audio encoder: Gemma 4 E2B / E4B, LFM3-Audio).
   bool has_audio() const { return audio_ != nullptr; }
   // As tokenize_with_images, with kAudioMarker markers replaced by audio clips
-  // (WAV files) too. Either list may be empty.
+  // (WAV files; Gemma 4: <|audio> rows <audio|>; LFM3-Audio: the rows alone) too. Either list may be empty.
   Result<std::pair<std::vector<TokenId>, std::shared_ptr<MediaInput>>> tokenize_with_media(
       std::string_view prompt, std::span<const std::string> images, std::span<const std::string> audio);
-  // Prompt tokens the audio clips take (markers included).
+  // Prompt tokens the audio clips take (begin and end markers, when the encoder has them, included).
   Result<int32_t> audio_tokens(std::span<const std::string> audio) const;
   // Text, image and audio prompt.
   Result<std::shared_ptr<RequestStream>> generate_text_with_media(std::string_view prompt,

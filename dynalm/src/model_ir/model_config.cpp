@@ -7,14 +7,21 @@
 namespace dynalm {
 
 int64_t ModelConfig::kv_bytes_per_token(DType kv) const {
+  if (head_dim_local > 0 || kv_shared_from > 0 || !layer_kv_heads.empty()) {
+    int64_t elems = 0;
+    for (int l = 0; l < num_layers; ++l) {
+      if (kv_source(l) == l && !is_recurrent_layer(l)) elems += 2 * static_cast<int64_t>(layer_num_kv_heads(l)) * layer_head_dim(l);
+    }
+    return elems * dtype_block_bytes(kv) / dtype_block_elems(kv);
+  }
   const int64_t per_layer = static_cast<int64_t>(num_kv_heads) * (head_dim + head_dim_v);
   return per_layer * kv_layers() * dtype_block_bytes(kv) / dtype_block_elems(kv);
 }
 
 int32_t ModelConfig::kv_layers() const {
-  if (!has_recurrent()) return num_layers;
+  if (!has_recurrent() && kv_shared_from <= 0) return num_layers;
   int32_t n = 0;
-  for (int l = 0; l < num_layers; ++l) n += is_recurrent_layer(l) ? 0 : 1;
+  for (int l = 0; l < num_layers; ++l) n += is_recurrent_layer(l) || kv_source(l) != l ? 0 : 1;
   return n;
 }
 
@@ -55,6 +62,24 @@ Status ModelConfig::check_limits() const {
     return bad("invalid short convolution layers");
   }
   if (hyper.enabled() && (hyper.streams < 2 || hyper.low_rank <= 0)) return bad("invalid hyper-connection dimensions");
+  if (delta_net.householder < 0 || delta_net.householder > 8 ||
+      (delta_net.householder > 0 && (delta_net.value_head_dim <= 0 || delta_net.value_head_dim > delta_net.head_dim))) {
+    return bad("invalid delta product dimensions");
+  }
+  if (nemochonk.enabled()) {
+    const NemoChonkConfig& n = nemochonk;
+    if (n.streams < 2 || n.streams > 64 || n.latent <= 0 || n.latent > (int64_t{1} << 17) ||
+        n.ffn.size() != static_cast<size_t>(num_layers) || n.ffn_exp.size() != static_cast<size_t>(num_layers) ||
+        n.idx_heads <= 0 || n.idx_heads > 1024 || n.idx_dim <= 0 || n.idx_dim > 4096 || n.idx_top_k <= 0) {
+      return bad("invalid NemoChonk dimensions");
+    }
+    for (int l = 0; l < num_layers; ++l) {
+      const int64_t f = n.ffn[static_cast<size_t>(l)], fe = n.ffn_exp[static_cast<size_t>(l)];
+      if (f < 0 || fe < 0 || f > (int64_t{1} << 19) || fe > (int64_t{1} << 19) || (f > 0 && fe > 0)) {
+        return bad("invalid NemoChonk FFN width in layer " + std::to_string(l));
+      }
+    }
+  }
   return Status::Ok();
 }
 

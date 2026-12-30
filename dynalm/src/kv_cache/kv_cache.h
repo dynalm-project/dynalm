@@ -29,9 +29,19 @@
 
 namespace dynalm {
 
+// The K/V shape of one KV layer when layers differ (Gemma 4 head sizes,
+// EmbeddingGemma-2 KV head counts).
+struct KvLayerShape {
+  int32_t head_dim = 0;
+  int32_t kv_heads = 0;
+};
+
 class KvBlockPool {
  public:
-  static Result<std::unique_ptr<KvBlockPool>> create(const KvGeometry& geom, Device& backend);
+  // `layers`: a K/V shape per layer (Gemma 4: narrower sliding-window
+  // heads); empty = geom's head sizes and KV heads for all.
+  static Result<std::unique_ptr<KvBlockPool>> create(const KvGeometry& geom, Device& backend,
+                                                     std::span<const KvLayerShape> layers = {});
 
   const KvGeometry& geometry() const { return geom_; }
   int32_t num_blocks() const { return geom_.num_blocks; }
@@ -56,19 +66,27 @@ class KvBlockPool {
   // blocks to disk (the prompt cache). Only where the KV lives in host
   // memory (host_kv()); both synchronize the backend first.
   bool host_kv() const;
-  int64_t block_bytes() const { return geom_.num_layers * (geom_.k_block_bytes() + geom_.v_block_bytes()); }
+  int64_t block_bytes() const {
+    int64_t b = 0;
+    for (int32_t l = 0; l < geom_.num_layers; ++l) b += layer_geom(l).k_block_bytes() + layer_geom(l).v_block_bytes();
+    return b;
+  }
+  const KvGeometry& layer_geom(int32_t layer) const {
+    return layer_geoms_.empty() ? geom_ : layer_geoms_[static_cast<size_t>(layer)];
+  }
   void read_block(int32_t block, std::byte* dst) const;
   void write_block(int32_t block, const std::byte* src);
 
   KvLayerView layer_view(int32_t layer, std::span<const int32_t> block_table) const {
-    return KvLayerView{k_[static_cast<size_t>(layer)]->data(), v_[static_cast<size_t>(layer)]->data(), &geom_,
-                       block_table};
+    return KvLayerView{k_[static_cast<size_t>(layer)]->data(), v_[static_cast<size_t>(layer)]->data(),
+                       &layer_geom(layer), block_table};
   }
 
  private:
   KvBlockPool() = default;
 
   KvGeometry geom_;
+  std::vector<KvGeometry> layer_geoms_;  // per-layer head sizes; empty = geom_ for every layer
   Device* backend_ = nullptr;
   std::vector<std::shared_ptr<Storage>> k_, v_;
   std::unique_ptr<std::atomic<int32_t>[]> refs_;

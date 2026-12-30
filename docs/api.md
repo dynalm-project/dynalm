@@ -17,6 +17,8 @@ AEO Direct Answer: DynaLM serves an OpenAI-compatible HTTP API on your own machi
 | `POST /v1/completions` | Inference | Plain-text raw prompt completion with sampling controls. |
 | `POST /v1/embeddings` | Embeddings | OpenAI-compatible embeddings for embedding models (`gemma-embedding`, `nomic-bert`, `bert` including bge-m3, Qwen3-Embedding), accepting `input` as a string or array of strings (`encoding_format: "float"`). |
 | `POST /v1/rerank` | Reranking | llama.cpp-compatible reranking for reranker models (Qwen3-Reranker, BERT cross-encoders): relevance of each document to a query, sorted. Also at `/rerank`, `/v1/reranking`, `/reranking`. |
+| `POST /v1/audio/transcriptions` | Speech to text | OpenAI-compatible transcription with a Whisper, Parakeet or Cohere Transcribe model (`dynalm serve <model> --stt MODEL`): multipart `file` (WAV), `language`, `response_format` `json`, `text` or `verbose_json`. `POST /v1/audio/translations` translates to English. |
+| `POST /v1/audio/speech` | Text to speech | OpenAI-compatible speech with a Kokoro-82M or Qwen3-TTS 12 Hz CustomVoice model (`dynalm serve <model> --tts FOLDER`): JSON `input`, `voice`, `response_format` `wav` or `pcm`, `speed` (Kokoro), `instructions` and `language` (Qwen3-TTS). |
 | `GET /v1/models` | Registry | List active served model metadata (`id` reflects catalog name like `qwen3:4b`, `--model-id`, or filename). |
 | `GET /health` | Health Check | Kubernetes / Docker liveness probe (`200 OK` when ready, `503` with `draining` during graceful shutdown). |
 | `GET /metrics` | Observability | Prometheus text-format metrics covering TTFT, tokens/sec, KV cache blocks, and process RSS memory. |
@@ -262,6 +264,87 @@ curl http://127.0.0.1:8000/v1/rerank \
   ([perf/embed-rerank-2026-12.md](perf/embed-rerank-2026-12.md)).
 - Calling `/v1/rerank` on a model that is not a reranker, or `/v1/embeddings` on a reranker,
   returns `400`.
+
+---
+
+## Speech to text (`POST /v1/audio/transcriptions`)
+
+Start the server with a speech-to-text model next to the chat model: a Whisper file in whisper.cpp's
+format, or a Parakeet TDT or Cohere Transcribe folder (`--stt parakeet-tdt-0.6b-v3`):
+
+```bash
+curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
+dynalm serve qwen3:4b --stt ggml-large-v3-turbo-q8_0.bin
+```
+
+Then send audio the way OpenAI's API takes it (multipart form data):
+
+```bash
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=whisper -F response_format=verbose_json
+```
+
+- `file`: a WAV file (8/16/24/32-bit PCM or 32/64-bit float, any sample rate and channel
+  count; DynaLM resamples to 16 kHz mono). Other formats: convert first, for example
+  `ffmpeg -i speech.mp3 -ar 16000 -ac 1 speech.wav`. Uploads up to 25 MB.
+- `language`: an ISO 639-1 code (`en`, `de`, ...); detected from the first 30 s when omitted.
+- `response_format`: `json` (`{"text": ...}`, the default), `text`, or `verbose_json`
+  (`language`, `duration` and one segment per 30 s window).
+- `POST /v1/audio/translations` takes the same form and returns English.
+- Parakeet detects the language itself (`language` is ignored) and does not translate
+  (`/v1/audio/translations` returns `400`).
+- Cohere Transcribe takes `language` as one of its 14 codes (others return `400`) and does not
+  translate either.
+
+**Current limits:** decoding runs without timestamps or beam search, as `whisper-cli -nt -bs 1`
+(greedy, with temperature fallback);
+`prompt`, `temperature` above 0 and the `srt` / `vtt` formats return `400`. One transcription
+runs at a time; others wait. The model runs on the CPU.
+
+
+---
+
+## Text to speech (`POST /v1/audio/speech`)
+
+Start the server with a Kokoro-82M folder next to the chat model (see
+[cli.md](cli.md#text-to-speech) for the files it needs):
+
+```bash
+dynalm serve qwen3:4b --tts kokoro
+curl http://127.0.0.1:8000/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"kokoro","input":"Hello from DynaLM.","voice":"af_heart"}' -o hello.wav
+```
+
+- `input` (required): the text, up to 4096 characters.
+- `voice`: a file name from the folder's `voices/` without `.pt` (default `af_heart`). OpenAI's voice
+  names (`alloy`, ...) are not mapped and return `400`.
+- `response_format`: `wav` (16-bit mono, the default) or `pcm` (raw 16-bit little-endian at 24 kHz,
+  as OpenAI's `pcm`). `mp3`, `opus`, `aac` and `flac` return `400`.
+- `speed`: 0.25 to 4 (default 1).
+- `phonemes` (DynaLM extension): `true` when `input` is already in Kokoro's phoneme alphabet.
+- `model` is accepted and ignored; `/v1/models` lists the folder name.
+
+**Current limits:** English text only (other languages through `phonemes`); words outside misaki's
+lexicons are dropped (no espeak-ng fallback); the whole file is returned at once (no streaming).
+One request is synthesized at a time; others wait. The model runs on the CPU.
+
+**Qwen3-TTS:** start the server with a `Qwen3-TTS-12Hz-*-CustomVoice` folder instead
+([cli.md](cli.md#dynalm-speak-with-qwen3-tts-12-hz-customvoice)):
+
+```bash
+dynalm serve qwen3:4b --tts qwen3-tts
+curl http://127.0.0.1:8000/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","input":"Hello from DynaLM.","voice":"vivian","language":"english",
+       "instructions":"Speak warmly"}' -o hello.wav
+```
+
+- `voice`: a speaker from the folder's `config.json` (`aiden`, `dylan`, `eric`, `ono_anna`, `ryan`,
+  `serena`, `sohee`, `uncle_fu`, `vivian`; default `ryan`).
+- `instructions`: a style instruction, as OpenAI's field (1.7B models).
+- `language` (DynaLM extension): `auto` (default), `english`, `chinese`, ...
+- `speed` other than 1 and `phonemes` return `400`. Codes are sampled as the reference does, so
+  each request sounds a little different. The model is large (6.9 GB in fp32) and slower than real
+  time on the CPU.
 
 ---
 

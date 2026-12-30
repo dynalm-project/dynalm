@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Tests for tools/bench/quality_check.py and the quality step of model_sweep.py (no model, no network)."""
+"""Tests for tools/bench/quality_check.py, quantcheck_check.py and the quality step of model_sweep.py (no model, no
+network, no QuantCheck)."""
+import contextlib
+import io
+import json
+import subprocess
 import sys
+import tempfile
+import types
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "bench"))
 import model_sweep  # noqa: E402
 import quality_check as qc  # noqa: E402
+import quantcheck_check as qcc  # noqa: E402
 
 checks = failures = 0
 
@@ -52,6 +61,44 @@ c = qc.compare(result(set(ids[:29]) | {ids[35]}), base, 0.0)
 check(c["verdict"] == "PASS" and c["gained"] == [ids[35]] and c["lost"] == [ids[29]], "same score, one swap")
 check(qc.no_think_for("qwen3", "auto") and not qc.no_think_for("llama", "auto") and qc.no_think_for("llama", "on"),
       "no_think auto")
+
+# The optional QuantCheck step, end to end with a stand-in for QuantCheck: `new` new failures per pack.
+# `last` changes the result file of the quantization's format questions; None leaves the file out.
+def quantcheck_step(new, dynalm="", last={}, full=False):
+    def fake_run(cmd, **_):
+        opt = dict(zip(cmd[2::2], cmd[3::2]))
+        n = new[opt["--pack"]] if "--baseline" in opt else None
+        target = {"state": "answered", "tasks": 9, "passed": 9 - (n or 0), "newly_failed": n}
+        is_last = "--baseline" in opt and opt["--pack"] == "format"
+        if not (is_last and last is None):
+            target.update(last if is_last else {})
+            Path(opt["--json"]).write_text(json.dumps({"pack": opt["--pack"], "targets": [target]}))
+        return types.SimpleNamespace(returncode=1 if n else 0)
+
+    with tempfile.TemporaryDirectory() as d:
+        if full:
+            (Path(d) / "old.json").write_text("{}")
+        args = ["quantcheck_check.py", "--dynalm", dynalm, "--model", "q", "--base", "b", "--out", d, "--quantcheck",
+                sys.executable]
+        serving = qc.serving if dynalm else lambda *a: contextlib.nullcontext("http://127.0.0.1:1")
+        with mock.patch.object(sys, "argv", args), mock.patch.object(subprocess, "run", fake_run), \
+                mock.patch.object(qc, "serving", serving), contextlib.redirect_stdout(io.StringIO()) as o, \
+                contextlib.redirect_stderr(io.StringIO()) as e:
+            code = qcc.main()
+        return code, (o.getvalue() + e.getvalue()).split(":")[0]
+
+
+same, worse_format, no_result = {"smoke": 0, "format": 0}, {"smoke": 0, "format": 1}, (2, "NO RESULT")
+check(quantcheck_step(same) == (0, "PASS"), "no new failure: PASS")
+check(quantcheck_step(worse_format) == (0, "WARN"), "new format failure only: WARN")
+check(quantcheck_step({"smoke": 1, "format": 0}) == (1, "FAIL"), "new basic failure: FAIL")
+check(quantcheck_step(same, last=None) == no_result, "exit 0 without a result file")
+check(quantcheck_step(worse_format, last=None) == no_result, "exit 1 without a result file")
+for bad in ({"tasks": 0, "passed": 0}, {"newly_failed": ""}, {"passed": None}, {"state": "no_answer"}):
+    check(quantcheck_step(same, last=bad) == no_result, f"unusable result {bad}")
+check(quantcheck_step(same, full=True) == no_result, "folder with old results")
+check(quantcheck_step(same, dynalm="no-such-dynalm") == no_result, "dynalm missing")
+check(quantcheck_step(same, dynalm=sys.executable) == no_result, "server exits at once")
 
 # Names: the Q4_K_M name of a quantization's name.
 for name, base_name in [("qwen3:8b-q3_k_m", "qwen3:8b"), ("qwen3:8b-q8_0", "qwen3:8b"),

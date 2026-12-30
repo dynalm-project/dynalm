@@ -209,6 +209,19 @@ class Transformer {
     // gammas. qsa_index: among the sparse attention layers, -1 = none.
     TensorView idx_q, idx_k, idx_q_norm, idx_k_norm;
     int32_t qsa_index = -1;
+    // NemoChonk (NemoChonkConfig): the static hyper-connection weights (host:
+    // stream reads and writes [streams], mixes [streams x streams]); the latent
+    // MoE (router input read, latent projections, the expert sum's norm); the
+    // lightning indexer's score weights and LayerNorm biases.
+    std::vector<float> nc_attn_read, nc_attn_write, nc_attn_mix, nc_ffn_read, nc_ffn_write, nc_ffn_mix, nc_moe_read;
+    TensorView pre_exp_norm, latent_down, latent_up, routed_norm;
+    TensorView idx_proj, idx_q_norm_b, idx_k_norm_b;
+    // Gemma 4 per-layer input: gate [dim, hidden], projection [hidden, dim],
+    // its norm; the layer's output scale; whether it has a KV of its own
+    // (false: it reads an earlier layer's, kv_index is that layer's).
+    TensorView pl_gate, pl_proj, pl_post_norm;
+    float out_scale = 1.0f;
+    bool kv_owner = true;
     int32_t rec_index = -1;  // index among the recurrent layers, -1 for attention layers
     int32_t kv_index = -1;   // layer index in the KV pool (ModelConfig::kv_layers), -1 for recurrent layers
   };
@@ -245,6 +258,27 @@ class Transformer {
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
   void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
 
+  // NemoChonk (transformer_nemochonk.cpp): weights and scratch; the layer stack
+  // from the embedded rows in x_ to the output read in `out` ([m, hidden]).
+  Status init_nemochonk(const TensorRegistry& w, int32_t max_batch);
+  void nemochonk_layers(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<const int32_t> positions,
+                        std::span<const int32_t> row_seq, const TensorView& out, int64_t m);
+  // out = rms_norm(sum_s w[s] * stream_s) * gamma, for every row.
+  void nc_read(std::span<const float> w, const TensorView& gamma, const TensorView& out, int64_t m);
+  // stream_j = sum_s mix[j][s] * stream_s + w[j] * u, for every row.
+  void nc_write(std::span<const float> mix, std::span<const float> w, const TensorView& u, int64_t m);
+  // The gated delta product of a recurrent layer, rows of `xn` into `out`.
+  void nc_delta_product(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, const TensorView& out,
+                        int64_t m);
+  // Multi-query attention with the lightning indexer, rows of `xn` into `out`.
+  void nc_attention(const Layer& L, const TensorView& xn, std::span<const SeqBatch> seqs, KvBlockPool& cache,
+                    std::span<const int32_t> positions, std::span<const int32_t> row_seq, const TensorView& out,
+                    int64_t m);
+  // down(relu2(up(x))) into `out`.
+  void nc_ffn(const TensorView& x, const TensorView& up, const TensorView& down, const TensorView& out, int64_t m);
+  // The latent MoE: router and latent input from `routed`, the shared expert from `x`.
+  void nc_moe(const Layer& L, const TensorView& x, const TensorView& routed, const TensorView& out, int64_t m);
+
   Status forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& cache, std::span<float> logits,
                       std::span<float> embed_out, const ExecutionPlan* plan);
 
@@ -271,6 +305,12 @@ class Transformer {
   int64_t cls_hidden_ = 0;
   TensorView token_types_, pos_embd_, token_embd_norm_, token_embd_norm_b_;  // BERT / Nomic-BERT
   std::vector<int32_t> token_type_zeros_;
+  // Gemma 4 per-layer inputs: the token table, the embedding's projection and
+  // its norm (times 1/sqrt(2)); scratch [rows, layers * dim] for the inputs
+  // and the projection, [rows, dim] for a layer's gate; a vector of ones (V norm).
+  TensorView pl_tok_, pl_model_proj_, pl_proj_norm_, ones_;
+  Tensor pl_in_, pl_tmp_, pl_gate_;
+  std::vector<TokenId> pl_tokens_;
   std::span<const int32_t> embed_token_types_;  // set for one forward_embed call
   std::vector<float> rope_freq_factors_;
   int64_t context_tokens_ = 0;
@@ -310,6 +350,11 @@ class Transformer {
   std::vector<uint8_t> qsa_keep_;
   int64_t qsa_stride_ = 0;
   int32_t num_qsa_ = 0;
+  // NemoChonk scratch: the residual streams (hc_res_), the router input
+  // read, the latent rows, the output head's stream weights, the indexer's
+  // normalized block inputs and score weights.
+  Tensor nc_routed_, nc_lat_, nc_lat_out_, nc_ln_, nc_hw_;
+  std::vector<float> nc_head_read_;
   std::vector<float> dn_conv_;                      // [rows, channels]: convolved, normalized [Q | K | V]
   std::vector<float> dn_beta_, dn_decay_;           // [rows, v heads]
   // Per-sequence DeltaNet state, keyed by SeqBatch::seq_id (or, without one,

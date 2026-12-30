@@ -36,6 +36,8 @@ TESTS=(
   dynalm/benchmarks/test_batch_planner
   dynalm/tests/test_engine
   dynalm/tests/test_model_registry
+  dynalm/tests/test_audio
+  dynalm/tests/test_tts
   dynalm/tests/test_server
   dynalm/tests/test_fuzz_parsers
 )
