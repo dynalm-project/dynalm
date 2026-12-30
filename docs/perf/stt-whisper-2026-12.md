@@ -93,8 +93,28 @@ bidirectional attention as two GEMMs per head (Q·Kᵀ, then softmax and P·V) o
 encoder time per 30 s window went from 3.6 s to 1.75 s (q8_0, `jfk.wav`), with the output still
 equal to the float64 reference.
 
+## Timestamps
+
+With `--timestamps`, `verbose_json`, `srt` or `vtt`, DynaLM decodes with Whisper's timestamp tokens
+as `whisper-cli` does without `-nt` (the same timestamp logit rules, segments between timestamp
+tokens, windows that start at the last timestamp). `whisper-cli -bs 1 -bo 1 -nf -l en -oj` against
+`dynalm transcribe --language en --no-fallback --format verbose_json`, q8_0, on `jfk.wav`, the 73
+clips and the joined 481 s file (75 files):
+
+| | Result |
+|---|---|
+| `jfk.wav` | identical: one segment 0.00-10.40 s |
+| Same segment texts | 69 of 75 |
+| Same texts and same times | 66 of 75 |
+| Largest time difference where the texts match | 0.52 s (one clip's last segment end, 1.32 / 1.84 s); the other two differ by 0.01 s |
+| 481 s file | 131 segments (whisper.cpp) / 107 (DynaLM): the texts part after the first differing token, as without timestamps |
+
+The text differences are the same kind as without timestamps (punctuation and case, "Brienne" /
+"Brion"), from whisper.cpp's 8-bit activations in q8_0 matmuls. Every DynaLM segment is in order
+and inside the audio.
+
 ## Not done
 
-- Timestamps (`-nt` off), word timestamps, `srt` / `vtt` output, and `prompt`.
+- Word timestamps (whisper.cpp's experimental token-level times), and `prompt`.
 - Whisper on the GPU, and fast f16 matmuls in DynaCore.
 - Beam search (`whisper-cli` uses beam size 5 by default; the comparisons above use `-bs 1`).

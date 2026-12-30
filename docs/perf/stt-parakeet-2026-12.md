@@ -47,9 +47,20 @@ DynaLM is about 2x faster than PyTorch on the long file and 7x on short clips, w
 per-call overhead dominates. The encoder runs its linears, convolutions as linears, and attention
 products on DynaCore's SME panel GEMM with the weights packed once at load (exact fp32).
 
+## Timestamps
+
+Each emitted token keeps its encoder frame and predicted duration; one frame is 80 ms (10 ms
+feature hop x 8x subsampling). Words and segments follow transformers' `ParakeetProcessor.decode`
+with `durations` and NeMo's grouping: a token spans `[frame, frame + duration)`, punctuation takes
+the previous token's end, a word runs from its first to its last token, and a segment ends after a
+word ending in `.`, `?` or `!`. Checked against transformers 5.27.1 on `jfk.wav`, the 73 clips and
+the joined 481 s file (75 files, 2317 words): the same words with the same start and end times in
+all 75 files (largest difference 0). All times are in order and inside the audio. On `jfk.wav`:
+"And" 0.24-0.56 s, "so," 0.56-0.88 s ... "country." 10.08-10.56 s, one segment 0.24-10.56 s.
+DynaLM clips times past the end of the audio to its length (none did in these files).
+
 ## Not done
 
-- Timestamps (TDT gives a frame per token; not output yet).
 - Recordings longer than 24 minutes: the encoder attends over the whole recording at once, as
   transformers does; longer audio is refused.
 - Quantized weights (the folder is fp32; NVIDIA's `parakeet-tdt-0.6b-v3.q8_0.gguf` uses a custom

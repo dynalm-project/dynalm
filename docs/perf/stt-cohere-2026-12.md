@@ -52,5 +52,6 @@ scalar bf16 dot products and encoded chunk by chunk: 38.5 s for the long file.
 
 ## Not done
 
-- Word timestamps (the model's alignment head) and the `clean` transcript mode.
+- Word timestamps (the model's alignment head) and the `clean` transcript mode. Segments are one
+  per audio chunk (up to 35 s), with the chunk's start and end.
 - Decoding the chunks of a long recording as one batch.
