@@ -10,6 +10,10 @@
 // bin, 8x convolutional subsampling, Conformer blocks with relative-position
 // attention, and greedy decoding of a token and a frame skip per step. The
 // whole recording is encoded at once (full attention), as transformers does.
+//
+// Timestamps: each emitted token keeps its encoder frame (10 ms feature hop x
+// 8x subsampling = 80 ms) and predicted duration; words and sentence segments
+// get their times from them (tdt_timestamps).
 
 #include <memory>
 #include <mutex>
@@ -32,6 +36,7 @@ class ParakeetModel final : public SpeechModel {
   std::string_view family() const override { return "parakeet"; }
   std::string_view weight_type() const override { return "f32"; }
   int64_t weight_bytes() const override;
+  bool word_timestamps() const override { return true; }
 
   // Checks and tools: the normalized features ([frames][mels]) and the encoder
   // output before the projection ([frames][hidden]).
@@ -45,6 +50,23 @@ class ParakeetModel final : public SpeechModel {
   std::unique_ptr<Impl> impl_;
   std::mutex mu_;
 };
+
+// One emitted TDT token: its tokenizer piece ("▁" marks a word start),
+// the encoder frame it was emitted at, and its predicted duration in frames.
+struct TdtToken {
+  std::string piece;
+  int64_t frame = 0;
+  int duration = 0;
+};
+
+// Word and segment times from TDT tokens, as transformers' ParakeetProcessor
+// and NeMo compute them: a token spans [frame, frame + duration) x
+// `frame_seconds`; punctuation takes the previous token's end as its start
+// and end; a word runs from its first token's start to its last token's end
+// (words split at "▁"); a segment ends after a word ending in . ? or !.
+// Segment text is its words joined by spaces.
+void tdt_timestamps(std::span<const TdtToken> tokens, double frame_seconds, std::vector<TranscriptWord>& words,
+                    std::vector<TranscriptSegment>& segments);
 
 // A folder (or its model.safetensors) whose config.json says parakeet_tdt.
 bool is_parakeet_path(const std::string& path);

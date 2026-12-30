@@ -288,17 +288,24 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
   count; DynaLM resamples to 16 kHz mono). Other formats: convert first, for example
   `ffmpeg -i speech.mp3 -ar 16000 -ac 1 speech.wav`. Uploads up to 25 MB.
 - `language`: an ISO 639-1 code (`en`, `de`, ...); detected from the first 30 s when omitted.
-- `response_format`: `json` (`{"text": ...}`, the default), `text`, or `verbose_json`
-  (`language`, `duration` and one segment per 30 s window).
+- `response_format`: `json` (`{"text": ...}`, the default), `text`, `verbose_json`
+  (`language`, `duration` and `segments`, each with `id`, `start`, `end` in seconds and `text`),
+  `srt` or `vtt` (subtitles of the segments).
+- `timestamp_granularities[]` (with `verbose_json`): `segment` (always given) and `word`, which adds
+  `words` (`word`, `start`, `end`). Word times come from Parakeet TDT; other models return `400`
+  for `word`.
+- Segment times: Whisper decodes with its timestamp tokens for `verbose_json`, `srt` and `vtt`
+  (as `whisper-cli` without `-nt`); Parakeet times each token from its decoder (80 ms frames) and
+  splits segments at sentence ends; Cohere Transcribe gives one segment per audio chunk (up to 35 s).
 - `POST /v1/audio/translations` takes the same form and returns English.
 - Parakeet detects the language itself (`language` is ignored) and does not translate
   (`/v1/audio/translations` returns `400`).
 - Cohere Transcribe takes `language` as one of its 14 codes (others return `400`) and does not
   translate either.
 
-**Current limits:** decoding runs without timestamps or beam search, as `whisper-cli -nt -bs 1`
-(greedy, with temperature fallback);
-`prompt`, `temperature` above 0 and the `srt` / `vtt` formats return `400`. One transcription
+**Current limits:** decoding is greedy without beam search, as `whisper-cli -bs 1` (with
+temperature fallback); `json` and `text` decode Whisper without timestamps (`-nt`);
+`prompt` and `temperature` above 0 return `400`. Whisper has no word times. One transcription
 runs at a time; others wait. The model runs on the CPU.
 
 

@@ -47,6 +47,48 @@ float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 }  // namespace
 
+void tdt_timestamps(std::span<const TdtToken> tokens, double frame_seconds, std::vector<TranscriptWord>& words,
+                    std::vector<TranscriptSegment>& segments) {
+  static constexpr std::string_view kMeta = "\xE2\x96\x81";  // ▁
+  // transformers' ParakeetProcessor._refine_timestamps punctuation list.
+  static constexpr std::string_view kPunct[] = {"?", "'", "\xC2\xA1", "\xC2\xBF", "-", ":", ",", "%", "/", ".", "!"};
+  words.clear();
+  segments.clear();
+  double prev_end = 0;
+  bool have_prev = false;
+  for (const TdtToken& t : tokens) {
+    if (t.piece.empty()) continue;
+    double start = static_cast<double>(t.frame) * frame_seconds;
+    double end = static_cast<double>(t.frame + t.duration) * frame_seconds;
+    if (have_prev && std::find(std::begin(kPunct), std::end(kPunct), t.piece) != std::end(kPunct)) start = end = prev_end;
+    prev_end = end;
+    have_prev = true;
+    std::string_view piece = t.piece;
+    const bool word_start = piece.starts_with(kMeta);
+    if (word_start) piece.remove_prefix(kMeta.size());
+    if (word_start || words.empty()) {
+      words.push_back({start, end, std::string(piece)});
+    } else {
+      words.back().word += piece;
+      words.back().end = end;
+    }
+  }
+  // Drop words that were only a word marker, then group into sentences.
+  std::erase_if(words, [](const TranscriptWord& w) { return w.word.empty(); });
+  bool open = false;
+  for (const TranscriptWord& w : words) {
+    if (!open) {
+      segments.push_back({w.start, w.end, w.word});
+      open = true;
+    } else {
+      segments.back().text += " " + w.word;
+      segments.back().end = w.end;
+    }
+    const char last = w.word.back();
+    if (last == '.' || last == '?' || last == '!') open = false;
+  }
+}
+
 bool is_parakeet_path(const std::string& path) {
   std::error_code ec;
   const fs::path dir = folder_of(path);
@@ -568,6 +610,7 @@ Result<Transcript> ParakeetModel::Impl::transcribe(std::span<const float> pcm) {
   };
   predict(blank);
   std::vector<int32_t> out;
+  std::vector<TdtToken> timed;
   // transformers' max_length: max_symbols_per_step x the subsampled length of
   // all feature frames (its padded last frame included), less the start token.
   int64_t sub_len = frames + 1;
@@ -585,6 +628,7 @@ Result<Transcript> ParakeetModel::Impl::transcribe(std::span<const float> pcm) {
     if (tok == eos) break;
     if (tok != blank) {
       out.push_back(tok);
+      timed.push_back({pieces[static_cast<size_t>(tok)], frame, dur});
       predict(tok);
     }
     frame += dur;
@@ -605,7 +649,14 @@ Result<Transcript> ParakeetModel::Impl::transcribe(std::span<const float> pcm) {
   while (!tr.text.empty() && tr.text.back() == ' ') tr.text.pop_back();
   tr.tokens = static_cast<int32_t>(out.size());
   tr.language = "auto";
-  if (!tr.text.empty()) tr.segments.push_back({0.0, tr.audio_seconds, tr.text});
+  // Feature hop 160 samples (10 ms) times the subsampling (2^sub_layers): 80 ms for 8x.
+  const double frame_seconds = 160.0 / kSampleRate * static_cast<double>(1 << sub_layers);
+  tdt_timestamps(timed, frame_seconds, tr.words, tr.segments);
+  for (TranscriptSegment& s : tr.segments) s.end = std::min(s.end, tr.audio_seconds);
+  for (TranscriptWord& w : tr.words) {
+    w.end = std::min(w.end, tr.audio_seconds);
+    w.start = std::min(w.start, w.end);
+  }
   return tr;
 }
 

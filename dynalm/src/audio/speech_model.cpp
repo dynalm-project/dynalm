@@ -1,5 +1,8 @@
 #include "audio/speech_model.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 
 #include "audio/cohere.h"
@@ -34,7 +37,7 @@ Result<std::unique_ptr<SpeechModel>> load_speech_model(const std::string& path, 
                          "or Cohere Transcribe folder with config.json, model.safetensors and tokenizer.json)");
 }
 
-json::Value transcript_json(const Transcript& t, bool verbose) {
+json::Value transcript_json(const Transcript& t, bool verbose, bool words) {
   json::Object o;
   o["text"] = t.text;
   if (verbose) {
@@ -52,8 +55,65 @@ json::Value transcript_json(const Transcript& t, bool verbose) {
       segs.emplace_back(std::move(so));
     }
     o["segments"] = std::move(segs);
+    if (words) {
+      json::Array ws;
+      for (const TranscriptWord& w : t.words) {
+        json::Object wo;
+        wo["word"] = w.word;
+        wo["start"] = w.start;
+        wo["end"] = w.end;
+        ws.emplace_back(std::move(wo));
+      }
+      o["words"] = std::move(ws);
+    }
   }
   return o;
+}
+
+namespace {
+
+std::string trimmed(const std::string& s) {
+  const size_t a = s.find_first_not_of(" \t\n");
+  if (a == std::string::npos) return "";
+  const size_t b = s.find_last_not_of(" \t\n");
+  return s.substr(a, b - a + 1);
+}
+
+}  // namespace
+
+std::string format_timestamp(double seconds, char sep) {
+  const auto ms = static_cast<int64_t>(std::llround(std::max(seconds, 0.0) * 1000.0));
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld%c%03lld", static_cast<long long>(ms / 3600000),
+                static_cast<long long>(ms / 60000 % 60), static_cast<long long>(ms / 1000 % 60), sep,
+                static_cast<long long>(ms % 1000));
+  return buf;
+}
+
+std::string transcript_srt(const Transcript& t) {
+  std::string out;
+  int n = 0;
+  for (const TranscriptSegment& s : t.segments) {
+    out += std::to_string(++n) + "\n" + format_timestamp(s.start, ',') + " --> " + format_timestamp(s.end, ',') + "\n" +
+           trimmed(s.text) + "\n\n";
+  }
+  return out;
+}
+
+std::string transcript_vtt(const Transcript& t) {
+  std::string out = "WEBVTT\n\n";
+  for (const TranscriptSegment& s : t.segments) {
+    out += format_timestamp(s.start, '.') + " --> " + format_timestamp(s.end, '.') + "\n" + trimmed(s.text) + "\n\n";
+  }
+  return out;
+}
+
+std::string transcript_lines(const Transcript& t) {
+  std::string out;
+  for (const TranscriptSegment& s : t.segments) {
+    out += "[" + format_timestamp(s.start, '.') + " --> " + format_timestamp(s.end, '.') + "]  " + trimmed(s.text) + "\n";
+  }
+  return out;
 }
 
 }  // namespace dynalm::audio

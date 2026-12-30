@@ -31,7 +31,9 @@ void usage() {
                "  --language CODE      en, de, ... or auto (default: auto; Parakeet always detects it)\n"
                "  --translate          translate to English\n"
                "  --no-fallback        greedy only: no re-decoding of failed windows at higher temperatures\n"
-               "  --format FORMAT      text (default), json or verbose_json (segments with times)\n"
+               "  --format FORMAT      text (default), json, verbose_json (segments with start and end times, and\n"
+               "                       word times from Parakeet), srt or vtt (subtitles)\n"
+               "  --timestamps         print one \"[start --> end]  text\" line per segment instead of the text\n"
                "  --threads N          CPU threads (default: the performance cores)\n"
                "  --dump-mel FILE      write the model's input features (float32) and exit: Whisper [mels][frames],\n"
                "                       Parakeet and Cohere [frames][mels]\n"
@@ -51,6 +53,7 @@ int cmd_transcribe(std::span<const std::string_view> args) {
   std::vector<std::string> pos;
   audio::TranscribeOptions opts;
   std::string format = "text", dump_mel, dump_enc;
+  bool timestamps = false;
   int threads = 0;
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string_view a = args[i];
@@ -69,6 +72,8 @@ int cmd_transcribe(std::span<const std::string_view> args) {
       opts.translate = true;
     } else if (a == "--no-fallback") {
       opts.temperature_fallback = false;
+    } else if (a == "--timestamps") {
+      timestamps = true;
     } else if (a == "--format") {
       if (!next(format)) return usage(), 2;
     } else if (a == "--threads" || a == "-t") {
@@ -89,10 +94,15 @@ int cmd_transcribe(std::span<const std::string_view> args) {
     usage();
     return 2;
   }
-  if (format != "text" && format != "json" && format != "verbose_json") {
-    std::fprintf(stderr, "dynalm transcribe: --format is text, json or verbose_json\n");
+  if (format != "text" && format != "json" && format != "verbose_json" && format != "srt" && format != "vtt") {
+    std::fprintf(stderr, "dynalm transcribe: --format is text, json, verbose_json, srt or vtt\n");
     return 2;
   }
+  if (timestamps && format != "text") {
+    std::fprintf(stderr, "dynalm transcribe: --timestamps goes with --format text\n");
+    return 2;
+  }
+  opts.timestamps = timestamps || format == "verbose_json" || format == "srt" || format == "vtt";
   auto pcm = audio::read_wav(pos[1]);
   if (!pcm.ok()) {
     std::fprintf(stderr, "dynalm transcribe: %s\n", pcm.status().message().c_str());
@@ -155,10 +165,17 @@ int cmd_transcribe(std::span<const std::string_view> args) {
     std::fprintf(stderr, "dynalm transcribe: %s\n", tr.status().message().c_str());
     return 1;
   }
-  if (format == "text") {
+  if (format == "text" && timestamps) {
+    std::fputs(audio::transcript_lines(*tr).c_str(), stdout);
+  } else if (format == "text") {
     std::printf("%s\n", tr->text.c_str());
+  } else if (format == "srt") {
+    std::fputs(audio::transcript_srt(*tr).c_str(), stdout);
+  } else if (format == "vtt") {
+    std::fputs(audio::transcript_vtt(*tr).c_str(), stdout);
   } else {
-    std::printf("%s\n", json::dump(audio::transcript_json(*tr, format == "verbose_json")).c_str());
+    const bool verbose = format == "verbose_json";
+    std::printf("%s\n", json::dump(audio::transcript_json(*tr, verbose, verbose && (*model)->word_timestamps())).c_str());
   }
   const double total = tr->mel_ms + tr->encode_ms + tr->decode_ms;
   std::fprintf(stderr,

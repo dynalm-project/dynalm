@@ -22,11 +22,13 @@
 
 #include "httplib.h"
 #include "api/json.h"
+#include "audio/parakeet.h"
 #include "audio/tts_model.h"
 #include "audio/whisper.h"
 #include "runtime/engine.h"
 #include "server/server.h"
 #include "tests/tiny_gguf.h"
+#include "tests/tiny_parakeet.h"
 #include "tests/tiny_whisper.h"
 
 using namespace dynalm;
@@ -531,6 +533,29 @@ void test_transcriptions(const std::string& model, const std::string& whisper_pa
   body = json::parse(r->body);
   CHECK(body.ok() && body->find("segments") != nullptr && body->find("language") != nullptr && body->find("duration") != nullptr);
   CHECK(std::abs(body->find("duration")->as_number() - 1.0) < 1e-9);
+  CHECK(body->find("words") == nullptr);
+  for (const json::Value& sg : body->find("segments")->as_array()) {
+    CHECK(sg.find("id") != nullptr && sg.find("start") != nullptr && sg.find("end") != nullptr && sg.find("text") != nullptr);
+    CHECK(sg.find("start")->as_number() <= sg.find("end")->as_number() && sg.find("end")->as_number() <= 1.0 + 1e-9);
+  }
+  form.push_back({"timestamp_granularities[]", "segment", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 200);
+  form.push_back({"timestamp_granularities[]", "word", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 400 && r->body.find("word timestamps") != std::string::npos);  // Whisper: no word times
+  form = ok_form;
+  form.push_back({"response_format", "srt", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 200 && r->get_header_value("Content-Type").starts_with("text/plain"));
+  form = ok_form;
+  form.push_back({"response_format", "vtt", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 200 && r->body.starts_with("WEBVTT") && r->get_header_value("Content-Type").starts_with("text/vtt"));
+  form = ok_form;
+  form.push_back({"timestamp_granularities[]", "segment", "", ""});
+  r = c.Post("/v1/audio/transcriptions", form);
+  CHECK(r && r->status == 400);  // granularities need verbose_json
   form = ok_form;
   form.push_back({"response_format", "text", "", ""});
   r = c.Post("/v1/audio/translations", form);
@@ -540,7 +565,7 @@ void test_transcriptions(const std::string& model, const std::string& whisper_pa
   CHECK(r && r->status == 400);
   r = c.Post("/v1/audio/transcriptions", httplib::UploadFormDataItems{{"file", "not audio", "a.mp3", "audio/mpeg"}});
   CHECK(r && r->status == 400);
-  for (const auto& [k, v] : {std::pair<const char*, const char*>{"response_format", "srt"}, {"prompt", "hi"}, {"temperature", "0.4"},
+  for (const auto& [k, v] : {std::pair<const char*, const char*>{"response_format", "mp3"}, {"prompt", "hi"}, {"temperature", "0.4"},
                              {"language", "de"}}) {
     form = ok_form;
     form.push_back({k, v, "", ""});
@@ -551,7 +576,35 @@ void test_transcriptions(const std::string& model, const std::string& whisper_pa
   CHECK(r && r->status == 415);
   r = c.Get("/v1/models");
   CHECK(r && r->status == 200 && r->body.find("tiny-whisper") != std::string::npos);
-  std::printf("  transcriptions: multipart WAV, json / verbose_json / text, 404 without a model, clean 400s and 415\n");
+  {
+    // Word times: a tiny Parakeet TDT model.
+    test::TinyParakeet tp;
+    const auto dir = std::filesystem::temp_directory_path() / "dynalm_server_tiny_parakeet";
+    CHECK(tp.write(dir));
+    auto pm = audio::ParakeetModel::load(dir.string(), 2);
+    CHECK(pm.ok());
+    if (pm.ok()) {
+      ServerOptions ps;
+      ps.transcriber = pm->get();
+      ps.transcriber_id = "tiny-parakeet";
+      Fixture pf(model, ps);
+      httplib::UploadFormDataItems wf = ok_form;
+      wf.push_back({"response_format", "verbose_json", "", ""});
+      wf.push_back({"timestamp_granularities[]", "word", "", ""});
+      wf.push_back({"timestamp_granularities[]", "segment", "", ""});
+      auto pr = pf.client().Post("/v1/audio/transcriptions", wf);
+      CHECK(pr && pr->status == 200);
+      auto pb = json::parse(pr ? pr->body : "");
+      CHECK(pb.ok() && pb->find("words") != nullptr && pb->find("words")->is_array() && pb->find("segments") != nullptr);
+      if (pb.ok() && pb->find("words") != nullptr) {
+        for (const json::Value& w : pb->find("words")->as_array()) {
+          CHECK(w.find("word") != nullptr && w.find("start") != nullptr && w.find("end") != nullptr);
+        }
+      }
+    }
+    std::filesystem::remove_all(dir);
+  }
+  std::printf("  transcriptions: multipart WAV, json / verbose_json / text / srt / vtt, word times (Parakeet), 404 without a model, clean 400s and 415\n");
 }
 
 // A text-to-speech stand-in: 0.1 s of a 440 Hz tone per input character,

@@ -7,7 +7,10 @@
 // filters and the decoded vocabulary next to the weights, so nothing else
 // is needed. Decoding follows whisper.cpp's greedy path without timestamps
 // (whisper-cli -nt -bs 1 -bo 1 -nf): 30 s windows, the previous windows'
-// text as the prompt, the same logit filters.
+// text as the prompt, the same logit filters. With TranscribeOptions::timestamps
+// it decodes with timestamp tokens as whisper-cli does without -nt: segments
+// between timestamps, and each window starting at the previous one's last
+// timestamp.
 
 #include <cstdint>
 #include <memory>
