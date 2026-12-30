@@ -325,6 +325,15 @@ MatmulSelection select_matmul(const MatmulShape& s, const KernelPlan& p, const M
     } else if (p.int16_decode_max_rows > 0) {
       act = c.qmm_int16 && m <= p.int16_decode_max_rows ? MatmulActFormat::kInt16 : MatmulActFormat::kF32;
       why = c.qmm_int16 ? MatmulReject::kRows : MatmulReject::kNoKernel;
+      // Q6_K int16 rows (the FFN down projection of Q4_K_M files) go to the
+      // int16_rows kernel (DD-076) where it exists: with qmm int16 on them, CPU
+      // decode failed DD-053 (wikitext ctx 512, 20 chunks: mean KL 0.0027 on
+      // Qwen3-4B, 0.0026 on Qwen3-30B-A3B; with int16_rows 0.0005 on Qwen3-4B).
+      if (act == MatmulActFormat::kInt16 && wt == DType::kQ6_K && c.int8_accelerated && c.quantize_act16 &&
+          c.dot_q16_rows && s.k % kActQ8Block == 0) {
+        act = MatmulActFormat::kF32;
+        why = MatmulReject::kWeightType;
+      }
     }
     if (act == MatmulActFormat::kF32) {
       sel.reject(Id::kQmmGemm, why);
