@@ -402,6 +402,10 @@ void test_speculative_batch(DeviceKind dev, bool exact, const std::string& draft
   if (exact) CHECK(alone.text == want[1].text);
   const SchedulerStats ss = spec->stats().scheduler;
   CHECK(ss.spec_drafted > 0 && ss.spec_accepted > 0 && ss.spec_accepted <= ss.spec_drafted);
+  // A stream's final event is pushed inside the scheduler step, before the
+  // engine thread publishes that step's stats; wait for the published idle
+  // snapshot so the finished requests' blocks are not still counted.
+  CHECK(spec->wait_idle(std::chrono::seconds(30)) && plain->wait_idle(std::chrono::seconds(30)));
   CHECK(spec->stats().kv_blocks_used == plain->stats().kv_blocks_used);  // rejected drafts' blocks returned
 }
 

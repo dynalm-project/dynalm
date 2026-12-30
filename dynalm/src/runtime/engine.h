@@ -378,6 +378,13 @@ class Engine {
   const KvGeometry& kv_geometry() const { return kv_->geometry(); }
   // Snapshot taken on the scheduler thread after its latest step.
   EngineStats stats() const;
+  // Blocks until the scheduler thread has gone idle (no waiting or running
+  // requests) and published the stats of that last step, or `timeout`
+  // passes; returns whether it went idle. A stream's final event is pushed
+  // inside a step, before that step's stats are published, so stats() read
+  // right after a stream ends can still show the finished request's KV
+  // blocks; call this first when a check needs the settled numbers.
+  bool wait_idle(std::chrono::milliseconds timeout) const;
   // The expert cache's counters (--experts-from-disk); nullopt without it.
   std::optional<ExpertCache::Stats> expert_cache_stats() const {
     const ExpertCache* c = transformer_->expert_cache();
@@ -445,7 +452,9 @@ class Engine {
   bool stop_ = false;
   std::vector<std::weak_ptr<RequestStream>> live_;  // open streams (guarded by wake_mu_), ended at shutdown
   mutable std::mutex stats_mu_;
+  mutable std::condition_variable stats_cv_;  // signalled when stats_ is published
   EngineStats stats_;
+  bool stats_idle_ = true;  // stats_ was taken with the scheduler idle (guarded by stats_mu_)
   std::atomic<bool> want_profiling_{false};
   bool profiling_ = false;  // scheduler thread only
   std::atomic<int64_t> tokenize_ns_{0};

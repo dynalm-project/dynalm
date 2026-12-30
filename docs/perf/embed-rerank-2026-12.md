@@ -13,7 +13,7 @@ measured.
 | Qwen3-Embedding-0.6B (`Qwen/Qwen3-Embedding-0.6B-GGUF`, Q8_0) | embeddings | worked | works | cosine vs llama.cpp 1.000000 (8 texts) |
 | bge-m3 (`ggml-org/bge-m3-Q8_0-GGUF`) | embeddings | refused: tokenizer `t5` | works | cosine ≥ 0.999989; tokens equal to llama-tokenize on a 152 KB mixed-script text (40,165 tokens) |
 | all-MiniLM-L6-v2 (`second-state/…-Embedding-GGUF`, Q8_0) | embeddings | wrong on accented / Japanese text (cosine 0.962, 0.977) | works | cosine ≥ 0.999999 vs llama.cpp; ≥ 0.999785 vs sentence-transformers (main: 0.963) |
-| EmbeddingGemma-2 (`ggml-org/embeddinggemma-2-GGUF`) | embeddings | refused | **not supported** | new architecture `gemma-embedding2` (Gemma 4 layers: per-layer KV heads and head sizes, two-sided sliding window, per-layer inputs, the gemma4 tokenizer) |
+| EmbeddingGemma-2 (`ggml-org/embeddinggemma-2-GGUF`) | embeddings | refused | works since #109 | new architecture `gemma-embedding2` (Gemma 4 layers: per-layer KV heads and head sizes, two-sided sliding window, per-layer inputs, the gemma4 tokenizer); cosine 0.99932 to 0.99992 against llama.cpp b13759 on 5 texts (CHANGELOG) |
 | Qwen3-Reranker-0.6B (`ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`) | reranker | no rerank support | works | scores vs llama.cpp: max difference 0.0014 (probabilities), same order, same token counts |
 | Qwen3-Reranker-4B (`Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp`, Q8_0) | reranker | no rerank support | works | max difference 0.00015, same order, same token counts |
 | ms-marco-MiniLM-L6-v2 (converted with llama.cpp's `convert_hf_to_gguf.py`, F16) | reranker | no rerank support | works | matches sentence-transformers `CrossEncoder` within 0.003 (logits); llama.cpp differs, see below |
