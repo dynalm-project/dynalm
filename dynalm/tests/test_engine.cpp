@@ -1854,6 +1854,174 @@ void test_gemma4_vision(const std::filesystem::path& dir) {
   CHECK(a.error.ok() && a.text == b.text);
 }
 
+// Gemma 4 larger than E4B: image rows that attend to each other.
+// MediaInput::fit_chunk keeps such a segment in one chunk; on the tiny Gemma 4
+// an image row's logits move with a LATER image row only when the segment is
+// bidirectional, and the text after the image sees it either way; a pass that
+// splits a bidirectional segment is an error. The tiny gemma4uv embedder
+// against tools/ref_gemma4uv.py on fixed pixels; a chat request with an image
+// runs and repeats, and the scheduler's 32-row chunks give the same text as
+// one large chunk.
+void test_gemma4_bidirectional_images(const std::filesystem::path& dir) {
+  {
+    MediaInput m;
+    MediaSegment a, b;
+    a.start = 3;
+    a.grid_w = 2;
+    a.grid_h = 2;  // rows 3..6
+    a.bidirectional = true;
+    b.start = 10;
+    b.grid_w = 3;
+    b.grid_h = 1;  // rows 10..12, causal
+    m.segments = {a, b};
+    CHECK(m.fit_chunk(0, 2) == 2);   // before the image
+    CHECK(m.fit_chunk(0, 5) == 3);   // stops before it
+    CHECK(m.fit_chunk(3, 2) == 4);   // runs to its end
+    CHECK(m.fit_chunk(3, 8) == 8);   // holds it whole
+    CHECK(m.fit_chunk(7, 4) == 4);   // past it; the causal one splits freely
+    CHECK(m.fit_chunk(0, 7) == 7);
+  }
+  const std::string model = (dir / "tiny-gemma4-bi.gguf").string();
+  CHECK(test::write_file(model, test::tiny_gemma4_gguf()));
+  {
+    auto mdl = load_model(model);
+    CHECK(mdl.ok());
+    const ModelConfig& mc = (*mdl)->config;
+    ThreadPool pool(2);
+    auto dev = create_device(DeviceKind::kCpu, pool);
+    CHECK(dev.ok());
+    auto t = Transformer::create(mc, (*mdl)->weights, **dev, 64, 512);
+    CHECK(t.ok());
+    KernelPlan base = KernelPlan::defaults();
+    base.int8_decode_max_rows = 0;
+    (*t)->set_kernel_base(base);
+    auto kv = KvBlockPool::create(kv_geometry_for(mc, DType::kF16, 16, 64), **dev, kv_layer_shapes(mc));
+    CHECK(kv.ok());
+    const int64_t V = mc.vocab_size;
+    const TokenId pad = (*mdl)->tokenizer->find_token("<|image|>");
+    CHECK(pad != kNoToken);
+    // BOS, 6 image rows (positions 1..6), 3 text tokens.
+    std::vector<TokenId> toks = {2, pad, pad, pad, pad, pad, pad, 10, 11, 12};
+    const auto n = static_cast<int32_t>(toks.size());
+    auto image = [&](bool bidi, float last_row_scale) {
+      auto m = std::make_shared<MediaInput>();
+      m->width = mc.input_embedding_width();
+      MediaSegment s;
+      s.start = 1;
+      s.grid_w = 3;
+      s.grid_h = 2;
+      s.bidirectional = bidi;
+      s.embd.resize(static_cast<size_t>(6 * m->width));
+      for (size_t i = 0; i < s.embd.size(); ++i) s.embd[i] = 0.5f * std::sin(0.13f * static_cast<float>(i));
+      for (int64_t i = 5 * m->width; i < 6 * m->width; ++i) s.embd[static_cast<size_t>(i)] *= last_row_scale;
+      m->segments.push_back(std::move(s));
+      return m;
+    };
+    // Logits of every row, in one pass.
+    auto forward = [&](const MediaInput& m) {
+      KvBlockTable table(**kv);
+      CHECK(table.reserve(n).ok());
+      std::vector<float> logits(static_cast<size_t>(n * V));
+      SeqBatch sb{toks, 0, table.block_table(), true, n};
+      sb.media = &m;
+      CHECK((*t)->forward_batch({&sb, 1}, **kv, logits).ok());
+      return logits;
+    };
+    auto diff = [&](const std::vector<float>& a, const std::vector<float>& b, int32_t row) {
+      float d = 0;
+      for (int64_t v = 0; v < V; ++v) d = std::max(d, std::abs(a[static_cast<size_t>(row * V + v)] - b[static_cast<size_t>(row * V + v)]));
+      return d;
+    };
+    const auto causal = forward(*image(false, 1.0f)), causal2 = forward(*image(false, -2.0f));
+    const auto bidi = forward(*image(true, 1.0f)), bidi2 = forward(*image(true, -2.0f));
+    CHECK(diff(causal, causal2, 1) == 0.0f && diff(causal, causal2, 5) == 0.0f);  // rows before the changed one
+    CHECK(diff(bidi, bidi2, 1) > 1e-3f && diff(bidi, bidi2, 5) > 1e-3f);          // they see it
+    CHECK(diff(causal, causal2, 9) > 1e-3f && diff(bidi, bidi2, 9) > 1e-3f);      // the text after sees it
+    CHECK(diff(causal, bidi, 0) == 0.0f && diff(causal, bidi, 1) > 1e-3f);        // BOS: unchanged
+    // Logits after the image: one pass == the image whole, then the text.
+    {
+      const auto m = image(true, 1.0f);
+      KvBlockTable table(**kv);
+      CHECK(table.reserve(n).ok());
+      std::vector<float> last(static_cast<size_t>(V));
+      SeqBatch a{std::span(toks).subspan(0, 7), 0, table.block_table(), false, 1};
+      a.media = m.get();
+      CHECK((*t)->forward_batch({&a, 1}, **kv, {}).ok());
+      SeqBatch b{std::span(toks).subspan(7), 7, table.block_table(), true, 1};
+      b.media = m.get();
+      CHECK((*t)->forward_batch({&b, 1}, **kv, last).ok());
+      float d = 0;
+      for (int64_t v = 0; v < V; ++v) d = std::max(d, std::abs(last[static_cast<size_t>(v)] - bidi[static_cast<size_t>((n - 1) * V + v)]));
+      CHECK(d < 1e-3f);
+      // A pass that ends inside the bidirectional image is refused.
+      KvBlockTable t2(**kv);
+      CHECK(t2.reserve(n).ok());
+      SeqBatch split{std::span(toks).subspan(0, 4), 0, t2.block_table(), false, 1};
+      split.media = m.get();
+      const Status st = (*t)->forward_batch({&split, 1}, **kv, {});
+      CHECK(!st.ok() && st.code() == StatusCode::kInvalidArgument);
+    }
+  }
+  const std::string mmproj = (dir / "tiny-gemma4uv-mmproj.gguf").string();
+  CHECK(test::write_file(mmproj, test::tiny_gemma4uv_mmproj_gguf()));
+  {
+    auto vm = vision::VisionModel::load(mmproj, 2);
+    if (!vm.ok()) std::fprintf(stderr, "gemma4uv: %s\n", vm.status().to_string().c_str());
+    CHECK(vm.ok());
+    const vision::VisionConfig& vc = (*vm)->config();
+    CHECK(vc.projector == "gemma4uv" && vc.patch_size == 12 && vc.merge == 1 && vc.bidirectional);
+    CHECK(vc.image_begin == "<|image>" && vc.output_width() == 64);
+    std::vector<float> px(3 * 24 * 24);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = (std::sin(0.05f * static_cast<float>(i)) + 1.0f) * 0.5f;
+    auto seg = (*vm)->encode_pixels(px, 24, 24);
+    CHECK(seg.ok() && seg->grid_w == 2 && seg->grid_h == 2 && seg->embd.size() == 4 * 64 && seg->bidirectional);
+    const std::pair<size_t, float> kRef[] = {{0, 1.126479f},  {1, 0.229825f},   {2, 0.797209f},    {3, 0.585352f},
+                                             {64, 0.918696f}, {100, 1.020474f}, {200, -0.882630f}, {255, -0.223853f}};
+    const double kRefSum = 20.098165;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) {
+      if (std::abs(seg->embd[i] - want) >= 2e-4f) std::fprintf(stderr, "gemma4uv row value %zu: %f, want %f\n", i, seg->embd[i], want);
+      CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    }
+    CHECK(std::abs(sum - kRefSum) < 1e-3);
+  }
+  EngineOptions o;
+  o.model_path = model;
+  o.mmproj_path = mmproj;
+  o.backend = DeviceKind::kCpu;
+  o.threads = 2;
+  o.kv_tokens = 512;
+  o.int8_decode_rows = 0;
+  auto e = Engine::create(o);
+  if (!e.ok()) std::fprintf(stderr, "gemma4uv engine: %s\n", e.status().to_string().c_str());
+  CHECK(e.ok() && (*e)->has_vision() && !(*e)->has_audio());
+  std::vector<uint8_t> rgb(48 * 48 * 3);
+  for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 31) % 251);
+  const std::vector<uint8_t> bmp = test::bmp_bytes(48, 48, rgb);
+  const std::string img(bmp.begin(), bmp.end());
+  ChatMessage msg{"user", std::string(kMediaMarker) + "ab c", {img}, {}};
+  auto nt = (*e)->image_tokens(std::span(&img, 1));
+  CHECK(nt.ok() && *nt == 9 * 9 + 2);  // 48 x 48 raised to the 70-token minimum: 108 x 108, 9 x 9 rows
+  auto sa = (*e)->generate_chat({&msg, 1}, greedy(6));
+  auto sb = (*e)->generate_chat({&msg, 1}, greedy(6));
+  if (!sa.ok()) std::fprintf(stderr, "gemma4uv image chat: %s\n", sa.status().to_string().c_str());
+  CHECK(sa.ok() && sb.ok());
+  const Out a = drain(*sa), b = drain(*sb);
+  if (!a.error.ok()) std::fprintf(stderr, "gemma4uv image chat: %s\n", a.error.to_string().c_str());
+  CHECK(a.error.ok() && a.text == b.text);
+  // One chunk for the whole prompt: the same text.
+  EngineOptions big = o;
+  big.scheduler.max_prefill_chunk = 256;
+  big.scheduler.prefill_token_budget = 256;
+  auto e2 = Engine::create(big);
+  CHECK(e2.ok());
+  auto sc = (*e2)->generate_chat({&msg, 1}, greedy(6));
+  CHECK(sc.ok());
+  const Out c = drain(*sc);
+  CHECK(c.error.ok() && c.text == a.text);
+}
+
 // Gemma 4 audio input: the tiny gemma4a encoder against tools/ref_gemma4a.py
 // (fp64 NumPy port of llama.cpp's graph, clamps included) on fixed samples;
 // a chat request with audio on the tiny Gemma 4 runs and repeats, with
@@ -4150,10 +4318,13 @@ int main() {
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_gemma4(dir);
     test_gemma4_vision(dir);
+    test_gemma4_bidirectional_images(dir);
     test_gemma4_audio(dir);
     test_embedding_gemma2(dir);
     std::printf("  Gemma 4: tokenizer, per-layer head sizes / FFN widths, KV sharing, per-layer KV pool, chat format, "
                 "chunked == one pass, isolation; gemma4v encoder == NumPy reference, chat with an image; "
+                "bidirectional image rows (whole-image chunks, later rows seen, split pass refused), gemma4uv "
+                "encoder == NumPy reference, chat with an image; "
                 "gemma4a encoder == NumPy reference, chat with audio, input_audio parts; EmbeddingGemma-2\n");
     test_head_dim_without_key_length(dir);
     std::printf("  head size from attn_q when attention.key_length is missing (early Mistral-Nemo files)\n");

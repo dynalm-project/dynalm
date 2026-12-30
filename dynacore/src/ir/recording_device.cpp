@@ -725,7 +725,8 @@ void RecordingDevice::kv_store(const TensorView& k, const TensorView& v, std::sp
 }
 
 void RecordingDevice::attention(const AttentionParams& p) {
-  if (!p.key_keep.empty()) {  // sparse attention has no IR form: run it now, after what is recorded
+  // Sparse attention and per-row key ends have no IR form: run them now, after what is recorded.
+  if (!p.key_keep.empty() || !p.key_end.empty()) {
     (void)flush();
     inner_.attention(p);
     return;

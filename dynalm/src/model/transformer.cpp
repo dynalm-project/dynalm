@@ -1693,6 +1693,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
   batch_seq_len_.clear();
   logit_rows_.clear();
   media_rows_.clear();
+  batch_key_end_.clear();
   const int32_t bs = cache.geometry().block_size;
   for (size_t si = 0; si < seqs.size(); ++si) {
     const SeqBatch& sb = seqs[si];
@@ -1719,6 +1720,40 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     if (sb.media != nullptr && sb.media->width != c.input_embedding_width()) {
       return InvalidArgument("forward: image rows have " + std::to_string(sb.media->width) + " values, the model takes " +
                              std::to_string(c.input_embedding_width()));
+    }
+    // Bidirectional media rows: every row of the segment sees the whole
+    // segment, so the segment must be in this pass whole.
+    if (sb.media != nullptr && !do_embed) {
+      const int32_t first = sb.start_pos, end = sb.start_pos + static_cast<int32_t>(sb.tokens.size());
+      for (const MediaSegment& seg : sb.media->segments) {
+        if (!seg.bidirectional || seg.end() <= first || seg.start >= end) continue;
+        if (seg.start < first || seg.end() > end) {
+          return InvalidArgument("forward: an image whose rows attend to each other must be in one pass (rows " +
+                                 std::to_string(seg.start) + ".." + std::to_string(seg.end() - 1) + ", pass " +
+                                 std::to_string(first) + ".." + std::to_string(end - 1) + ")");
+        }
+        if (batch_key_end_.empty()) {
+          batch_key_end_.resize(batch_pos_.size());
+          for (size_t r = 0; r < batch_pos_.size(); ++r) batch_key_end_[r] = batch_pos_[r] + 1;
+        }
+      }
+      if (!batch_key_end_.empty()) {
+        batch_key_end_.resize(batch_pos_.size());
+        const size_t base = batch_pos_.size() - sb.tokens.size();
+        for (size_t i = 0; i < sb.tokens.size(); ++i) {
+          const int32_t p = batch_pos_[base + i];
+          int32_t ke = p + 1;
+          for (const MediaSegment& seg : sb.media->segments) {
+            if (p < seg.start) break;
+            if (seg.bidirectional && p < seg.end()) ke = seg.end();
+          }
+          batch_key_end_[base + i] = ke;
+        }
+      }
+    } else if (!batch_key_end_.empty()) {
+      batch_key_end_.resize(batch_pos_.size());
+      const size_t base = batch_pos_.size() - sb.tokens.size();
+      for (size_t i = 0; i < sb.tokens.size(); ++i) batch_key_end_[base + i] = batch_pos_[base + i] + 1;
     }
     batch_seq_len_.push_back(static_cast<int32_t>(sb.tokens.size()));
     if (sb.want_logits && !do_embed) {
@@ -2074,6 +2109,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
         ap.key_keep = qsa_keep_;
         ap.key_keep_stride = qsa_stride_;
       }
+      if (!do_embed && !batch_key_end_.empty()) ap.key_end = batch_key_end_;
       backend_.attention(ap);
       mark(ForwardOp::kAttention);
       if (c.attn_output_gate) {
