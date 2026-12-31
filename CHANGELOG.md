@@ -10,11 +10,13 @@
   b13759's gemma4 graph. Image input works too: the 26B-A4B mmproj's pooled-row standardization
   (`v.std_bias`, `v.std_scale`) is now supported. Checks: a tiny synthetic MoE model against
   llama.cpp (8 greedy tokens identical; logit differences no larger than the dense tiny model's).
-  google_gemma-4-26B-A4B-it Q2_K against llama.cpp: wikitext perplexity 29666 vs 29574, 60 greedy
-  tokens identical on a chat prompt (fp32 activations), but mean KL 0.82 on that prompt's 19
-  positions (DynaLM's own int8-vs-fp32: 0.15). The image rows match an fp64 port of llama.cpp's
-  graph (relative error 1e-5); llama.cpp's own rows do not (cosine min 0.85), and both describe the
-  test image correctly. Details: [docs/perf/gemma4-moe-26b-2026-12.md](docs/perf/gemma4-moe-26b-2026-12.md).
+  The registry's ggml-org Q4_0 against llama.cpp: mean KL 0.028 on a chat prompt's 19 positions,
+  same top token 19 of 19 (DynaLM's own int8-vs-fp32: 0.033), 60 greedy tokens identical, wikitext
+  perplexity within 0.6%. The image rows match an fp64 port of llama.cpp's graph (relative error
+  1e-5). llama.cpp's own rows differ (cosine min 0.85) because it rounds the patches to f16 and the
+  activations to 8 bits, and this encoder amplifies that; both describe the test image correctly.
+  `tools/ref_gemma4v.py --f16-patches` matches llama.cpp's rows from an f32 mmproj to 2e-3.
+  Details: [docs/perf/gemma4-moe-26b-2026-12.md](docs/perf/gemma4-moe-26b-2026-12.md).
 - Image input on Gemma 4 models larger than E4B (CPU). An image's rows now attend to each other,
   as llama.cpp's mtmd decodes them on every Gemma 4 model except E2B / E4B. Such an image is
   prefilled in one chunk. Also adds the 12B mmproj's `gemma4uv` encoder (patch LayerNorms, a
