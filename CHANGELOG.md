@@ -196,6 +196,9 @@
   decode arithmetic (batches of 32) and stays near 0.0031-0.0034 for full-chunk prefill.
 
 ### Fixed
+- JSON numbers such as 0.1 are written as 0.1, not 0.10000000000000001. Structured output with
+  fractions in `enum` or `const` made the model write the long form, and `verbose_json` timestamps
+  had it too. Values that need 17 digits keep them.
 - `bert` models whose position table has fewer rows than `context_length` (for example a GGUF file
   with a 512-row table and no `bert.context_length` key, which defaults to 2048) are now refused at
   load with a clear error. A long input would have read past the end of the table.

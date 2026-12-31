@@ -3401,6 +3401,22 @@ void test_mixed_step_protection(DeviceKind dev) {
   set_env("DYNALM_PREFILL_BURST_MS", "");
 }
 
+// JSON numbers: 15 digits when they read back as the same double, else 17.
+void test_json_numbers() {
+  CHECK(json::dump(json::Value(0.1)) == "0.1");
+  CHECK(json::dump(json::Value(-0.56)) == "-0.56");
+  CHECK(json::dump(json::Value(1e-7)) == "1e-07");
+  CHECK(json::dump(json::Value(3.0)) == "3");
+  // Values that need more than 15 digits, and the ends of the range, lose nothing.
+  for (double d : {0.1 + 0.2, 1.0 / 3.0, 2.0 / 3.0, 5e-324, 2.2250738585072014e-308,
+                   1.7976931348623157e308, static_cast<double>(0.1f)}) {
+    for (double v : {d, -d}) {
+      auto back = json::parse(json::dump(json::Value(v)));
+      CHECK(back.ok() && back->is_number() && back->as_number() == v);
+    }
+  }
+}
+
 // Structured output (sampling/json_constraint): the matcher on whole
 // documents, schema compilation errors, and the vocabulary mask, which must
 // agree with the per-token check on every token at every step.
@@ -3461,6 +3477,10 @@ void test_json_constraint() {
   CHECK(match(color, "\"blue\"") == 0);
   CHECK(match(color, "2") == 0);
   CHECK(match(R"({"const":"x"})", "\"x\"") == 1);
+  // Fractions in their usual form: 0.1, not 0.10000000000000001.
+  CHECK(match(R"({"enum":[0.1,0.25,2]})", "0.1") == 1);
+  CHECK(match(R"({"enum":[0.1,0.25,2]})", "0.25") == 1);
+  CHECK(match(R"({"const":-2.7})", "-2.7") == 1);
   CHECK(match(R"({"type":["string","null"]})", "null") == 1);
   CHECK(match(R"({"type":["string","null"]})", "\"n\"") == 1);
   CHECK(match(R"({"type":["string","null"]})", "1") == 0);
@@ -4212,6 +4232,7 @@ int main() {
   g_model = (dir / "tiny.gguf").string();
   CHECK(test::write_file(g_model, test::tiny_model_gguf()));
   int rc = 0;
+  test_json_numbers();
   test_json_constraint();
   test_cpu_report();
   test_expert_cache(dir);
