@@ -695,6 +695,17 @@ bool Scheduler::step() {
   size_t li = 0;
   int64_t row0 = 0;  // first batch row of sequence b (EAGLE-3 features)
   eagle_ext_.clear();
+  // Offer e's newly completed (hence immutable) blocks for reuse.
+  auto offer_blocks = [&](Entry& e) {
+    if (!prefix_cache_ || e.media) return;
+    const int32_t full = e.seq->num_computed() / kv_.geometry().block_size;
+    if (full > e.cached_blocks) {
+      const int64_t t0 = now_ns();
+      prefix_cache_->insert(e.seq->tokens(), e.seq->block_table(), e.cached_blocks, full);
+      insert_ns += now_ns() - t0;
+      e.cached_blocks = full;
+    }
+  };
   for (size_t b = 0; b < batch_.size(); ++b) {
     Entry& e = *batch_owner_[b];
     const int64_t rows_b = static_cast<int64_t>(batch_[b].tokens.size());
@@ -719,16 +730,7 @@ bool Scheduler::step() {
         model_.stage_recurrent(e.id);
       }
     }
-    if (prefix_cache_ && !e.media) {
-      // Offer newly completed (hence immutable) blocks for reuse.
-      const int32_t full = e.seq->num_computed() / kv_.geometry().block_size;
-      if (full > e.cached_blocks) {
-        const int64_t t0 = now_ns();
-        prefix_cache_->insert(e.seq->tokens(), e.seq->block_table(), e.cached_blocks, full);
-        insert_ns += now_ns() - t0;
-        e.cached_blocks = full;
-      }
-    }
+    offer_blocks(e);
     if (!batch_[b].want_logits) {
       if (eagle_ != nullptr && st.ok()) eagle_rows(e, b, first_row, rows_b);
       continue;
@@ -792,6 +794,12 @@ bool Scheduler::step() {
       emit(next);
       if (e.seq->status() != SequenceStatus::kDecode || !ok) break;
       e.seq->mark_computed(1);  // the accepted draft's K/V (row i + 1) is valid
+      // Offer a block this draft completed now, as plain decoding does before
+      // it emits the next token: the next emit can finish the stream, and
+      // finishing releases its KV blocks at once, so a block offered after
+      // this loop is already freed (and one never offered is lost to the
+      // prefix cache, which then holds fewer blocks than plain decoding's).
+      offer_blocks(e);
       ++accepted;
     }
     if (drafts > 0) {

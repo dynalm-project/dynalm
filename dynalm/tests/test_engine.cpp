@@ -406,7 +406,29 @@ void test_speculative_batch(DeviceKind dev, bool exact, const std::string& draft
   // engine thread publishes that step's stats; wait for the published idle
   // snapshot so the finished requests' blocks are not still counted.
   CHECK(spec->wait_idle(std::chrono::seconds(30)) && plain->wait_idle(std::chrono::seconds(30)));
-  CHECK(spec->stats().kv_blocks_used == plain->stats().kv_blocks_used);  // rejected drafts' blocks returned
+  const auto blocks_used = [](Engine& e) { return e.stats().kv_blocks_used; };
+  if (blocks_used(*spec) != blocks_used(*plain)) {
+    std::fprintf(stderr, "kv blocks used: spec %lld (prefix cache %lld), plain %lld (prefix cache %lld)\n",
+                 (long long)blocks_used(*spec), (long long)spec->stats().prefix.cached_blocks,
+                 (long long)blocks_used(*plain), (long long)plain->stats().prefix.cached_blocks);
+  }
+  CHECK(blocks_used(*spec) == blocks_used(*plain));  // rejected drafts' blocks returned
+  // When idle, the KV blocks in use are the prefix cache's. A stream that
+  // finishes in a step whose accepted drafts completed a KV block must still
+  // hand that block to the prefix cache, as plain decoding does; which step
+  // that is depends on how drafts were batched (timing), so check every
+  // length in a range, one fresh pair of engines each (both runs alone).
+  for (int32_t n = 20; n <= 60; ++n) {
+    auto p0 = make(0), s4 = make(4);
+    const Out x = gen(*p0, prompts[3], n), y = gen(*s4, prompts[3], n);
+    if (exact) CHECK(x.text == y.text);
+    CHECK(p0->wait_idle(std::chrono::seconds(30)) && s4->wait_idle(std::chrono::seconds(30)));
+    if (blocks_used(*s4) != blocks_used(*p0)) {
+      std::fprintf(stderr, "max_tokens %d: kv blocks used: spec %lld, plain %lld\n", n, (long long)blocks_used(*s4),
+                   (long long)blocks_used(*p0));
+    }
+    CHECK(blocks_used(*s4) == blocks_used(*p0));
+  }
 }
 
 // Device selection policy (runtime/device_select.h): pure, so every GPU
