@@ -106,6 +106,17 @@ Status validate_standard_decoder(const ModelConfig& c, const TensorRegistry& w) 
         }
       }
       if (c.post_ffn_norm) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kPostFfnNorm, l, {d}));
+      if (c.moe.dual_ffn) {
+        // Gemma 4: the dense FFN beside the experts, and their norms and scales.
+        ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnGate, l, {ff, d}));
+        ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnUp, l, {ff, d}));
+        ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnDown, l, {d, ff}));
+        for (TensorRole r : {TensorRole::kFfnPreNorm2, TensorRole::kPostFfnNorm1, TensorRole::kPostFfnNorm2,
+                             TensorRole::kFfnRouterScale}) {
+          ENGINE_RETURN_IF_ERROR(expect_shape(w, r, l, {d}));
+        }
+        if (w.has(TensorRole::kFfnDownExpScale, l)) ENGINE_RETURN_IF_ERROR(expect_shape(w, TensorRole::kFfnDownExpScale, l, {ne}));
+      }
       continue;
     }
     if (w.has(TensorRole::kFfnGateUp, l)) {

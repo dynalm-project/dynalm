@@ -12,6 +12,9 @@ Status gpu_model_support(const ModelConfig& c, DType kv_dtype, DeviceKind kind) 
     return Unsupported("mixture-of-experts models on " + std::string(device_kind_name(kind)) +
                        " are not verified yet");
   }
+  // Gemma 4 MoE routes on the host with its own router input and expert
+  // scales, which Device::moe_ffn does not have (Transformer::create).
+  if (c.moe.dual_ffn) return Unsupported("Gemma 4 mixture-of-experts runs on DynaLM's CPU kernels only");
   // DeepSeek-V2/V3 attention and V3 routing are CPU kernels only (Transformer::create).
   if (c.mla.enabled() || c.moe.sigmoid_gating) {
     return Unsupported("multi-head latent attention and DeepSeek-V3 routing run on DynaLM's CPU kernels only");

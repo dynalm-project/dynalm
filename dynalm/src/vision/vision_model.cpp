@@ -517,8 +517,16 @@ Status VisionModel::bind_gemma4v(const gguf::GgufFile& f) {
     return Corrupt("mmproj: bad v.position_embd.weight (x and y tables expected)");
   }
   ENGINE_ASSIGN_OR_RETURN(pos_embd_, get("v.position_embd.weight", pe->shape, true));
-  if (f.find_tensor("v.std_bias") != nullptr || f.find_tensor("v.std_scale") != nullptr) {
-    return Unsupported("gemma4v with std_bias / std_scale");
+  // Standardization of the pooled rows (the 26B-A4B mmproj): both or neither.
+  if ((f.find_tensor("v.std_bias") != nullptr) != (f.find_tensor("v.std_scale") != nullptr)) {
+    return Corrupt("mmproj: v.std_bias and v.std_scale go together");
+  }
+  if (f.find_tensor("v.std_bias") != nullptr) {
+    for (auto [name, dst] : {std::pair{"v.std_bias", &g4_std_bias_}, std::pair{"v.std_scale", &g4_std_scale_}}) {
+      ENGINE_ASSIGN_OR_RETURN(TensorView t, get(name, TensorShape{H}, true));
+      const float* src = static_cast<const float*>(t.data());
+      dst->assign(src, src + H);
+    }
   }
   g4_.resize(static_cast<size_t>(c.layers));
   for (int32_t l = 0; l < c.layers; ++l) {
@@ -720,6 +728,9 @@ Result<MediaSegment> VisionModel::encode_gemma4v(std::span<const float> planar, 
       }
     }
     for (int64_t i = 0; i < H; ++i) out[i] *= scale;
+    if (!g4_std_bias_.empty()) {
+      for (int64_t i = 0; i < H; ++i) out[i] = (out[i] - g4_std_bias_[static_cast<size_t>(i)]) * g4_std_scale_[static_cast<size_t>(i)];
+    }
   }
   // Pre-projection RMS norm (no weight), then the projection.
   d.rms_norm(pooled.view(), unit(H), c.eps, pooled.view());

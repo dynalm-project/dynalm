@@ -45,6 +45,11 @@ Result<std::unique_ptr<Transformer>> Transformer::create(const ModelConfig& conf
                                                          int64_t context_tokens) {
   ENGINE_RETURN_IF_ERROR(config.validate());
   if (max_batch_tokens <= 0) return InvalidArgument("max_batch_tokens must be > 0");
+  // Gemma 4 MoE routes on the host (moe_mlp); Device::moe_ffn has no router
+  // input scale or per-expert output scale.
+  if (config.moe.dual_ffn && backend.supports_moe_ffn()) {
+    return Unsupported("Gemma 4 mixture-of-experts runs on DynaLM's CPU kernels only (--cpu)");
+  }
   if ((config.mla.enabled() || config.moe.sigmoid_gating) && (!backend.host_accessible() || backend.supports_moe_ffn())) {
     return Unsupported("multi-head latent attention and DeepSeek-V3 routing run on DynaLM's CPU kernels only (--cpu)");
   }
@@ -420,6 +425,35 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
         ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnSharedRouter, l, v));
         ENGINE_ASSIGN_OR_RETURN(L.sh_router, v.reshape({1, c.hidden_size}));  // matmul weight [1, hidden]
       }
+      if (c.moe.dual_ffn) {
+        // Gemma 4: the dense FFN loaded above runs too; the router input is
+        // rms_norm(x) * scale / sqrt(hidden) (the 1/sqrt folded into the
+        // weight), and each expert's down output is scaled.
+        L.dual_ffn = true;
+        ENGINE_RETURN_IF_ERROR(vec(TensorRole::kFfnPreNorm2, l, L.pre_ffn_norm2));
+        ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm1, l, L.post_ffn_norm1));
+        ENGINE_RETURN_IF_ERROR(vec(TensorRole::kPostFfnNorm2, l, L.post_ffn_norm2));
+        const Tensor* rs = w.find(TensorRole::kFfnRouterScale, l);
+        const Tensor* es = w.find(TensorRole::kFfnDownExpScale, l);
+        if (!present(L.pre_ffn_norm2) || !present(L.post_ffn_norm1) || !present(L.post_ffn_norm2) || rs == nullptr ||
+            rs->numel() != c.hidden_size || !present(L.w_gate) || !present(L.w_up) || !present(L.w_down)) {
+          return InvalidArgument("Gemma 4 MoE layer " + std::to_string(l) + " is missing its dense FFN, norms or router scale");
+        }
+        ENGINE_ASSIGN_OR_RETURN(Tensor ri, Tensor::empty(DType::kF32, TensorShape{c.hidden_size}));
+        if (!dequantize_row(rs->dtype(), rs->data(), ri.data_as<float>(), c.hidden_size)) {
+          return InvalidArgument("Gemma 4 MoE layer " + std::to_string(l) + ": bad router scale");
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(c.hidden_size));
+        for (int64_t i = 0; i < c.hidden_size; ++i) ri.data_as<float>()[i] *= inv;
+        ENGINE_ASSIGN_OR_RETURN(L.router_in, f32_vector(ri));
+        if (es != nullptr) {
+          L.expert_scale.resize(static_cast<size_t>(c.moe.num_experts));
+          if (es->numel() != c.moe.num_experts ||
+              !dequantize_row(es->dtype(), es->data(), L.expert_scale.data(), es->numel())) {
+            return InvalidArgument("Gemma 4 MoE layer " + std::to_string(l) + ": bad expert scale");
+          }
+        }
+      }
       if (const Tensor* b = w.find(TensorRole::kFfnExpertBias, l)) {
         L.expert_bias.resize(static_cast<size_t>(c.moe.num_experts));
         if (b->numel() != c.moe.num_experts || !dequantize_row(b->dtype(), b->data(), L.expert_bias.data(), b->numel())) {
@@ -556,6 +590,11 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
     expert_rows_.resize(static_cast<size_t>(c.moe.num_experts));
     for (auto& v : expert_rows_) v.reserve(static_cast<size_t>(max_batch));
     route_scratch_.resize(static_cast<size_t>(c.moe.num_experts));
+    if (c.moe.dual_ffn) {
+      ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, moe_in_));
+      ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, moe_rx_));
+      ENGINE_RETURN_IF_ERROR(scratch(c.hidden_size, moe_out_));
+    }
   }
   return Status::Ok();
 }
@@ -563,7 +602,8 @@ Status Transformer::init(const TensorRegistry& w, int32_t max_batch) {
 // Routed mixture of experts (DD-042). Routing decisions are host-side; all
 // tensor data moves through backend ops (gather/scatter/matmul), so device
 // backends run it unchanged (DD-045).
-void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m) {
+void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m,
+                          const TensorView* rx) {
   const ModelConfig& c = config_;
   const int32_t ne = c.moe.num_experts, k = c.moe.experts_per_token;
   const auto row = [](const TensorView& t, int64_t r) {
@@ -597,7 +637,7 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
 
   // 1. Router logits -> softmax -> top-k (ties: lower expert id) -> weights.
   const TensorView logits = rows_of(router_, m);
-  backend_.matmul(xn, L.router, nullptr, logits);
+  backend_.matmul(rx != nullptr ? *rx : xn, L.router, nullptr, logits);
   // Routing decisions are made on the host: m * experts floats come back
   // (a device backend downloads them; a fused device top-k is a later op).
   router_host_.resize(static_cast<size_t>(m * ne));
@@ -645,8 +685,10 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
     const double denom = c.moe.normalize_topk ? kept : sum;
     for (int32_t j = 0; j < k; ++j) {
       const auto& [p, e] = route_scratch_[static_cast<size_t>(j)];
+      // Gemma 4's per-expert output scale is linear in the expert's output: folded into its weight.
+      const double es = L.expert_scale.empty() ? 1.0 : L.expert_scale[static_cast<size_t>(e)];
       expert_rows_[static_cast<size_t>(e)].emplace_back(static_cast<int32_t>(r),
-                                                        static_cast<float>(p / denom * c.moe.weights_scale));
+                                                        static_cast<float>(p / denom * c.moe.weights_scale * es));
     }
   }
   mark(ForwardOp::kMoeRoute);
@@ -675,7 +717,7 @@ void Transformer::moe_mlp(const Layer& L, const TensorView& xn, const TensorView
     if (expert_prefetch_ && next < layers_.size() && !layers_[next].experts.empty() &&
         layers_[next].experts.size() == static_cast<size_t>(ne)) {
       const TensorView nl = rows_of(router_, m);  // this layer's logits are on the host already
-      backend_.matmul(xn, layers_[next].router, nullptr, nl);
+      backend_.matmul(rx != nullptr ? *rx : xn, layers_[next].router, nullptr, nl);
       predict_host_.resize(static_cast<size_t>(m * ne));
       if (backend_.host_accessible()) {
         for (int64_t r = 0; r < m; ++r) std::copy_n(row(nl, r), ne, predict_host_.data() + r * ne);
@@ -2159,7 +2201,7 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
       norm(x, L.ffn_norm, L.ffn_norm_b, xn);
       mark(ForwardOp::kNorm);
     }
-    if (!L.experts.empty()) {
+    if (!L.experts.empty() && !L.dual_ffn) {
       moe_mlp(L, mlp_in, o, m);
       if (present(L.post_ffn_norm)) backend_.rms_norm(o, L.post_ffn_norm, c.norm_eps, o);
       if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
@@ -2192,6 +2234,17 @@ Status Transformer::forward_impl(std::span<const SeqBatch> seqs, KvBlockPool& ca
     if (switch_for_down) backend_.set_kernel_plan(down_kernels);
     backend_.matmul(ff_b, L.w_down, present(L.b_down) ? &L.b_down : nullptr, o);
     if (switch_for_down) backend_.set_kernel_plan(kernels_);
+    if (L.dual_ffn) {
+      // Gemma 4 MoE: o = post_norm_1(dense FFN) + post_norm_2(experts(pre_norm_2(x))),
+      // routed on rms_norm(x) * router_in; post_ffn_norm follows on the sum.
+      backend_.rms_norm(o, L.post_ffn_norm1, c.norm_eps, o);
+      const TensorView ein = rows_of(moe_in_, m), rin = rows_of(moe_rx_, m), eout = rows_of(moe_out_, m);
+      backend_.rms_norm(x, L.pre_ffn_norm2, c.norm_eps, ein);
+      backend_.rms_norm(x, L.router_in, c.norm_eps, rin);
+      moe_mlp(L, ein, eout, m, &rin);
+      backend_.rms_norm(eout, L.post_ffn_norm2, c.norm_eps, eout);
+      backend_.add(o, eout, o);
+    }
     if (present(L.post_ffn_norm)) backend_.rms_norm(o, L.post_ffn_norm, c.norm_eps, o);
     if (c.residual_scale != 1.0f) backend_.scale(o, c.residual_scale);
     residual_add(o);

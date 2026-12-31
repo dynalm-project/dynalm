@@ -163,6 +163,14 @@ enum class TensorRole : uint8_t {
   kPerLayerProj,       // [hidden, dim]
   kPerLayerPostNorm,   // [hidden]
   kLayerOutScale,      // [1]: the layer's output is multiplied by it (Gemma 4)
+  // Gemma 4 MoE (26B-A4B): every layer runs a dense FFN and routed experts
+  // side by side, each with its own norms.
+  kFfnGateUpExperts,   // [experts, 2 * expert_ff, hidden]: gate | up, split at load
+  kFfnDownExpScale,    // [experts]: per-expert scale of the down projection output
+  kFfnRouterScale,     // [hidden]: router input scale (after an unweighted RMSNorm)
+  kFfnPreNorm2,        // [hidden]: RMSNorm gamma of the expert input
+  kPostFfnNorm1,       // [hidden]: RMSNorm gamma of the dense FFN output
+  kPostFfnNorm2,       // [hidden]: RMSNorm gamma of the expert sum
 
   kCount,
 };

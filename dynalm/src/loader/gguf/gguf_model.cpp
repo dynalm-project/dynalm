@@ -432,9 +432,6 @@ Result<ModelConfig> read_model_config(const GgufFile& f) {
     ENGINE_ASSIGN_OR_RETURN(int64_t ple, arch_int_or(f, arch, "embedding_length_per_layer_input", 0));
     if (ple < 0 || ple > 65536) return Corrupt("gemma4: invalid embedding_length_per_layer_input");
     c.per_layer_input_dim = static_cast<int32_t>(ple);
-    if (auto ne = arch_int_or(f, arch, "expert_count", 0); ne.ok() && *ne > 0) {
-      return Unsupported("gemma4 mixture-of-experts models (26B-A4B) are not supported yet");
-    }
   }
 
   // Qwen3-VL: interleaved M-RoPE over (t, h, w, e) sections, and image rows
@@ -699,6 +696,12 @@ constexpr NameRole kLayer[] = {
     {"proj.weight", TensorRole::kPerLayerProj},
     {"post_norm.weight", TensorRole::kPerLayerPostNorm},
     {"layer_output_scale.weight", TensorRole::kLayerOutScale},
+    {"ffn_gate_up_exps.weight", TensorRole::kFfnGateUpExperts},
+    {"ffn_down_exps.scale", TensorRole::kFfnDownExpScale},
+    {"ffn_gate_inp.scale", TensorRole::kFfnRouterScale},
+    {"pre_ffw_norm_2.weight", TensorRole::kFfnPreNorm2},
+    {"post_ffw_norm_1.weight", TensorRole::kPostFfnNorm1},
+    {"post_ffw_norm_2.weight", TensorRole::kPostFfnNorm2},
 };
 
 }  // namespace

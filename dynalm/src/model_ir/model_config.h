@@ -50,6 +50,9 @@ struct MoeConfig {
   bool sigmoid_gating = false;
   float weights_scale = 1.0f;  // routed weights times this (routed_scaling_factor)
   int32_t dense_layers = 0;    // the first layers have a dense FFN (leading_dense_block_count)
+  // Gemma 4 (26B-A4B): every layer runs its dense FFN (intermediate_size) and
+  // the routed experts side by side and adds the two (Transformer::Layer::dual_ffn).
+  bool dual_ffn = false;
 };
 
 // Multi-head latent attention (DeepSeek-V2/V3, Kimi). K and V come from a
