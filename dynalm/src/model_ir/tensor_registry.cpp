@@ -33,6 +33,8 @@ std::string_view tensor_role_name(TensorRole r) {
       "indexer_proj", "indexer_q_norm_bias", "indexer_k_norm_bias",
       "per_layer_inp_gate", "per_layer_proj", "per_layer_post_norm",
       "layer_out_scale",
+      "ffn_gate_up_experts", "ffn_down_exp_scale", "ffn_router_scale", "ffn_pre_norm_2", "post_ffn_norm_1",
+      "post_ffn_norm_2",
   };
   static_assert(std::size(kNames) == static_cast<size_t>(TensorRole::kCount));
   return kNames[static_cast<size_t>(r)];
