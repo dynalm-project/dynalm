@@ -302,6 +302,116 @@ struct Fmt<DType::kIQ4_XS> {
   }
 };
 
+namespace detail {
+// 8 codes from a codebook entry of unsigned magnitudes (byte j: code j,
+// 1..127) and 8 sign bits (bit j set: code j is negative), all 8 at once:
+// byte j of `ones` is bit j of the signs, and -m = (m ^ 0xFF) + 1 never
+// carries into the next byte for 0 < m < 128.
+inline void signed8(uint64_t grid, uint8_t signs, int8_t* q) {
+  constexpr uint64_t kBits = 0x8040201008040201ULL, k7F = 0x7F7F7F7F7F7F7F7FULL, k80 = 0x8080808080808080ULL;
+  const uint64_t bit = (signs * 0x0101010101010101ULL) & kBits;  // byte j: 0 or 1 << j
+  const uint64_t ones = ((bit + k7F) & k80) >> 7;                // byte j: 0 or 1
+  const uint64_t v = (grid ^ (ones * 0xFF)) + ones;
+  std::memcpy(q, &v, 8);
+}
+}  // namespace detail
+
+// IQ2_XXS: codes = signed codebook magnitudes (8, 25, 43), one scale per 32
+// values: d * (0.5 + ls) * 0.25 (dequantize_iq2_xxs).
+template <>
+struct Fmt<DType::kIQ2_XXS> {
+  static constexpr int kSuper = 256;
+  static constexpr bool kHalf = false, kMin = false;
+  using Block = quant::BlockIQ2_XXS;
+  static void unpack(const Block* b, int /*nsub*/, Group& g) {
+    const uint64_t* grid = quant::iq2xxs_grid();
+    const uint8_t* ksigns = quant::ksigns_iq2xs();
+    const float d = fp16_to_fp32(b->d);
+    for (int ib = 0; ib < 8; ++ib) {
+      uint32_t aux[2];
+      std::memcpy(aux, b->qs + 4 * ib, sizeof(aux));
+      detail::set32(g, ib, d * (0.5f + static_cast<float>(aux[1] >> 28)) * 0.25f);
+      g.mn[ib] = 0;
+      for (int l = 0; l < 4; ++l) {
+        detail::signed8(grid[(aux[0] >> (8 * l)) & 0xFF], ksigns[(aux[1] >> (7 * l)) & 127], g.q + 32 * ib + 8 * l);
+      }
+    }
+  }
+};
+
+// IQ2_XS: 9-bit codebook index and 7-bit sign index per 8 values, a 4-bit
+// scale per 16 (dequantize_iq2_xs).
+template <>
+struct Fmt<DType::kIQ2_XS> {
+  static constexpr int kSuper = 256;
+  static constexpr bool kHalf = true, kMin = false;
+  using Block = quant::BlockIQ2_XS;
+  static void unpack(const Block* b, int /*nsub*/, Group& g) {
+    const uint64_t* grid = quant::iq2xs_grid();
+    const uint8_t* ksigns = quant::ksigns_iq2xs();
+    const float d = fp16_to_fp32(b->d);
+    for (int ib = 0; ib < 8; ++ib) {
+      g.s16[2 * ib] = d * (0.5f + static_cast<float>(b->scales[ib] & 0xF)) * 0.25f;
+      g.s16[2 * ib + 1] = d * (0.5f + static_cast<float>(b->scales[ib] >> 4)) * 0.25f;
+      g.s32[ib] = 0;
+      g.mn[ib] = 0;
+      for (int l = 0; l < 4; ++l) {
+        const uint16_t q = b->qs[4 * ib + l];
+        detail::signed8(grid[q & 511], ksigns[q >> 9], g.q + 32 * ib + 8 * l);
+      }
+    }
+  }
+};
+
+// IQ2_S: 10-bit codebook index (qs + 2 bits of qh) and 8 explicit sign bits
+// per 8 values, a 4-bit scale per 16 (dequantize_iq2_s).
+template <>
+struct Fmt<DType::kIQ2_S> {
+  static constexpr int kSuper = 256;
+  static constexpr bool kHalf = true, kMin = false;
+  using Block = quant::BlockIQ2_S;
+  static void unpack(const Block* b, int /*nsub*/, Group& g) {
+    const uint64_t* grid = quant::iq2s_grid();
+    const float d = fp16_to_fp32(b->d);
+    const uint8_t* signs = b->qs + quant::kQK_K / 8;
+    for (int ib = 0; ib < 8; ++ib) {
+      g.s16[2 * ib] = d * (0.5f + static_cast<float>(b->scales[ib] & 0xF)) * 0.25f;
+      g.s16[2 * ib + 1] = d * (0.5f + static_cast<float>(b->scales[ib] >> 4)) * 0.25f;
+      g.s32[ib] = 0;
+      g.mn[ib] = 0;
+      for (int l = 0; l < 4; ++l) {
+        const int idx = b->qs[4 * ib + l] | ((b->qh[ib] << (8 - 2 * l)) & 0x300);
+        detail::signed8(grid[idx], signs[4 * ib + l], g.q + 32 * ib + 8 * l);
+      }
+    }
+  }
+};
+
+// IQ1_S: codes -1 / 0 / 1 from the codebook, per 32 values the scale
+// dl = d * (2 ls + 1) and the shift dl * delta (delta = +-1/8), so
+// w = dl * q - mn with mn = -dl * delta (dequantize_iq1_s; dl / 8 is exact,
+// so the sum rounds once, as the reference's dl * (q + delta)).
+template <>
+struct Fmt<DType::kIQ1_S> {
+  static constexpr int kSuper = 256;
+  static constexpr bool kHalf = false, kMin = true;
+  using Block = quant::BlockIQ1_S;
+  static void unpack(const Block* b, int /*nsub*/, Group& g) {
+    const uint64_t* grid = quant::iq1s_grid();
+    const float d = fp16_to_fp32(b->d);
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint16_t h = b->qh[ib];
+      const float dl = d * static_cast<float>(2 * ((h >> 12) & 7) + 1);
+      detail::set32(g, ib, dl);
+      g.mn[ib] = (h & 0x8000) ? dl * 0.125f : -(dl * 0.125f);
+      for (int l = 0; l < 4; ++l) {
+        const uint64_t e = grid[b->qs[4 * ib + l] | (((h >> (3 * l)) & 7) << 8)];
+        std::memcpy(g.q + 32 * ib + 8 * l, &e, 8);
+      }
+    }
+  }
+};
+
 // --- Packed 4-row groups (qmm.h, "Packed weights") -----------------------
 
 #pragma pack(push, 1)
@@ -424,6 +534,10 @@ inline bool dispatch_format(DType t, Fn&& f) {
     case DType::kQ5_K: f(std::integral_constant<DType, DType::kQ5_K>{}); return true;
     case DType::kQ6_K: f(std::integral_constant<DType, DType::kQ6_K>{}); return true;
     case DType::kIQ4_XS: f(std::integral_constant<DType, DType::kIQ4_XS>{}); return true;
+    case DType::kIQ2_XXS: f(std::integral_constant<DType, DType::kIQ2_XXS>{}); return true;
+    case DType::kIQ2_XS: f(std::integral_constant<DType, DType::kIQ2_XS>{}); return true;
+    case DType::kIQ2_S: f(std::integral_constant<DType, DType::kIQ2_S>{}); return true;
+    case DType::kIQ1_S: f(std::integral_constant<DType, DType::kIQ1_S>{}); return true;
     default: return false;
   }
 }

@@ -50,7 +50,8 @@ std::mt19937 g_rng(4321);
 // could be Inf / NaN).
 std::vector<int> fp16_fields(DType t) {
   switch (t) {
-    case DType::kQ8_0: case DType::kQ4_0: case DType::kQ5_0: case DType::kIQ4_NL: case DType::kIQ4_XS: return {0};
+    case DType::kQ8_0: case DType::kQ4_0: case DType::kQ5_0: case DType::kIQ4_NL: case DType::kIQ4_XS:
+    case DType::kIQ2_XXS: case DType::kIQ2_XS: case DType::kIQ2_S: case DType::kIQ1_S: return {0};
     case DType::kQ4_1: case DType::kQ5_1: case DType::kQ4_K: case DType::kQ5_K: return {0, 2};
     case DType::kQ3_K: return {108};
     case DType::kQ6_K: return {208};
@@ -402,7 +403,8 @@ void check_sme_gemm(const qmm::SmeGemm& g, int64_t m, int64_t n, int64_t k) {
 
 int main() {
   const DType formats[] = {DType::kQ8_0, DType::kQ4_0, DType::kQ4_1, DType::kQ5_0, DType::kQ5_1, DType::kIQ4_NL,
-                           DType::kMXFP4, DType::kQ3_K, DType::kQ4_K, DType::kQ5_K, DType::kQ6_K, DType::kIQ4_XS};
+                           DType::kMXFP4, DType::kQ3_K, DType::kQ4_K, DType::kQ5_K, DType::kQ6_K, DType::kIQ4_XS,
+                           DType::kIQ2_XXS, DType::kIQ2_XS, DType::kIQ2_S, DType::kIQ1_S};
   for (DType t : formats) CHECK(qmm::supports(t));
   CHECK(!qmm::supports(DType::kF32) && !qmm::supports(DType::kQ2_K));
 

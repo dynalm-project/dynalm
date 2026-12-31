@@ -422,12 +422,16 @@ void Transformer::nc_delta_product(const Layer& L, const TensorView& xn, std::sp
   const int64_t hd = d.head_dim, nh = d.v_heads, vh = d.value_head_dim, R = d.householder;
   const int64_t kd = d.key_dim(), vd = d.value_dim(), C = d.conv_channels(), K = d.conv_kernel;
   const TensorView mix = rows_of(dn_mix_, m), z = rows_of(dn_z_, m), ba = rows_of(dn_ba_, m), o = rows_of(dn_o_, m);
-  backend_.matmul(xn, L.wq, nullptr, cols_of(mix, 0, kd));
-  backend_.matmul(xn, L.wk, nullptr, cols_of(mix, kd, kd * R));
-  backend_.matmul(xn, L.wv, nullptr, cols_of(mix, kd + kd * R, vd * R));
-  backend_.matmul(xn, L.ssm_z, nullptr, z);
-  backend_.matmul(xn, L.ssm_beta, nullptr, cols_of(ba, 0, nh * R));
-  backend_.matmul(xn, L.ssm_alpha, nullptr, cols_of(ba, nh * R, nh));
+  // The six input projections share xn: one grouped call (one parallel
+  // region, the activations quantized once), each with its own kernel.
+  head_jobs_.clear();
+  head_jobs_.push_back({xn, L.wq, cols_of(mix, 0, kd)});
+  head_jobs_.push_back({xn, L.wk, cols_of(mix, kd, kd * R)});
+  head_jobs_.push_back({xn, L.wv, cols_of(mix, kd + kd * R, vd * R)});
+  head_jobs_.push_back({xn, L.ssm_z, z});
+  head_jobs_.push_back({xn, L.ssm_beta, cols_of(ba, 0, nh * R)});
+  head_jobs_.push_back({xn, L.ssm_alpha, cols_of(ba, nh * R, nh)});
+  backend_.matmul_many(head_jobs_);
   mark(ForwardOp::kQkv);
 
   const float eps = config_.norm_eps, scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -539,17 +543,19 @@ void Transformer::nc_attention(const Layer& L, const TensorView& xn, std::span<c
   const int64_t id = n.idx_dim, ih = n.idx_heads, top = n.idx_top_k;
   const TensorView qkv = rows_of(qkv_, m), attn = rows_of(attn_, m);
   const TensorView q = cols_of(qkv, 0, q_dim), k = cols_of(qkv, q_dim, hd), v = cols_of(qkv, q_dim + hd, hd);
-  backend_.matmul(xn, L.wq, nullptr, q);
-  backend_.matmul(xn, L.wk, nullptr, k);
-  backend_.matmul(xn, L.wv, nullptr, v);
+  const TensorView kr = rows_of(idx_k_, m);
+  head_jobs_.clear();
+  head_jobs_.push_back({xn, L.wq, q});
+  head_jobs_.push_back({xn, L.wk, k});
+  head_jobs_.push_back({xn, L.wv, v});
+  head_jobs_.push_back({xn, L.idx_k, kr});  // the indexer key (normalized below)
+  backend_.matmul_many(head_jobs_);
   mark(ForwardOp::kQkv);
   kv_views_.clear();
   for (const SeqBatch& sb : seqs) kv_views_.push_back(cache.layer_view(L.kv_index, sb.block_table));
   backend_.kv_store(k, v, positions, row_seq, kv_views_);
   mark(ForwardOp::kKvStore);
 
-  const TensorView kr = rows_of(idx_k_, m);
-  backend_.matmul(xn, L.idx_k, nullptr, kr);
   backend_.layer_norm(kr, L.idx_k_norm, &L.idx_k_norm_b, n.layer_norm_eps, kr);
   const auto qi = static_cast<size_t>(L.qsa_index);
   bool need = false;

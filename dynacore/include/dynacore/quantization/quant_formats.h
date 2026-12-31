@@ -86,6 +86,16 @@ void dequantize_iq1_s(const BlockIQ1_S* x, float* y, int64_t nb);
 void dequantize_iq3_xxs(const BlockIQ3_XXS* x, float* y, int64_t nb);
 void dequantize_iq2_xs(const BlockIQ2_XS* x, float* y, int64_t nb);
 void dequantize_iq2_s(const BlockIQ2_S* x, float* y, int64_t nb);
+// The codebooks the dequantizers above read (ggml's iq2xxs_grid, iq2xs_grid,
+// iq2s_grid, iq1s_grid, ksigns_iq2xs), for kernels that decode the formats
+// themselves (qmm). Each grid entry packs 8 weights, one per byte (unsigned
+// magnitudes for the IQ2 grids, signed -1/0/1 for IQ1_S); ksigns maps a 7-bit
+// sign index to the 8 sign bits (bit j set: weight j is negative).
+const uint64_t* iq2xxs_grid();  // 256 entries
+const uint64_t* iq2xs_grid();   // 512
+const uint64_t* iq2s_grid();    // 1024
+const uint64_t* iq1s_grid();    // 2048
+const uint8_t* ksigns_iq2xs();  // 128
 
 // MXFP4, as ggml's dequantize_row_mxfp4: the 16 E2M1 values doubled to
 // integers (GGML kvalues_mxfp4), and the E8M0 scale halved to compensate
