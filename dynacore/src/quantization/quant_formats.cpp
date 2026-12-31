@@ -252,6 +252,12 @@ void dequantize_iq4_xs(const BlockIQ4_XS* x, float* y, int64_t nb) {
   }
 }
 
+const uint64_t* iq2xxs_grid() { return k_iq2xxs_grid; }
+const uint64_t* iq2xs_grid() { return k_iq2xs_grid; }
+const uint64_t* iq2s_grid() { return k_iq2s_grid; }
+const uint64_t* iq1s_grid() { return k_iq1s_grid; }
+const uint8_t* ksigns_iq2xs() { return k_ksigns_iq2xs; }
+
 void dequantize_iq2_xxs(const BlockIQ2_XXS* x, float* y, int64_t nb) {
   for (int64_t i = 0; i < nb; ++i) {
     const float d = fp16_to_fp32(x[i].d);

@@ -243,6 +243,30 @@ QMM_INLINE void legacy_scales(const uint8_t* first, int64_t stride, GroupV& g) {
   g.s[1] = vcvt_high_f32_f16(f);
 }
 
+// 16 IQ2 codes: two codebook entries of magnitudes, negated where the
+// matching bit of their sign bytes is set (the scalar detail::signed8).
+QMM_INLINE int8x16_t iq_signed16(uint64_t g0, uint64_t g1, uint8_t s0, uint8_t s1, uint8x16_t bits) {
+  const uint8x16_t mag = vcombine_u8(vcreate_u8(g0), vcreate_u8(g1));
+  const uint8x16_t neg = vtstq_u8(vcombine_u8(vdup_n_u8(s0), vdup_n_u8(s1)), bits);
+  return vreinterpretq_s8_u8(vsubq_u8(veorq_u8(mag, neg), neg));
+}
+QMM_INLINE uint8x16_t iq_sign_bits() {
+  static constexpr uint8_t kBits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  return vld1q_u8(kBits);
+}
+// The 16 per-16 scales d * (0.5 + nibble) * 0.25 of IQ2_XS / IQ2_S (byte ib:
+// low nibble for values 32 ib.., high nibble for 32 ib + 16..).
+QMM_INLINE void iq2_half_scales(const uint8_t* scales, float d, GroupV& g) {
+  const uint8x8_t b = vld1_u8(scales);
+  const uint8x8_t lo = vand_u8(b, vdup_n_u8(0x0F)), hi = vshr_n_u8(b, 4);
+  const uint16x8_t v0 = vmovl_u8(vzip1_u8(lo, hi)), v1 = vmovl_u8(vzip2_u8(lo, hi));
+  const float32x4_t half = vdupq_n_f32(0.5f), vd = vdupq_n_f32(d), q = vdupq_n_f32(0.25f);
+  const uint16x4_t parts[4] = {vget_low_u16(v0), vget_high_u16(v0), vget_low_u16(v1), vget_high_u16(v1)};
+  for (int i = 0; i < 4; ++i) {
+    g.s[i] = vmulq_f32(vmulq_f32(vd, vaddq_f32(half, vcvtq_f32_u32(vmovl_u16(parts[i])))), q);
+  }
+}
+
 template <DType T>
 QMM_INLINE void unpack_v(const void* row, int64_t sub0, GroupV& g) {
   if constexpr (T == DType::kQ4_K) {
@@ -299,6 +323,70 @@ QMM_INLINE void unpack_v(const void* row, int64_t sub0, GroupV& g) {
         g.q[8 * p + 6 + half] = vsubq_s8(vreinterpretq_s8_u8(c3), k32);
       }
     }
+  } else if constexpr (T == DType::kIQ2_XXS) {
+    const auto& b = static_cast<const quant::BlockIQ2_XXS*>(row)[sub0 / 8];
+    const uint64_t* grid = quant::iq2xxs_grid();
+    const uint8_t* ksigns = quant::ksigns_iq2xs();
+    const uint8x16_t bits = iq_sign_bits();
+    const float d = fp16_to_fp32(b.d);
+    float sc[8];
+    for (int ib = 0; ib < 8; ++ib) {
+      uint32_t aux[2];
+      std::memcpy(aux, b.qs + 4 * ib, sizeof(aux));
+      sc[ib] = d * (0.5f + static_cast<float>(aux[1] >> 28)) * 0.25f;
+      const uint8_t* idx = reinterpret_cast<const uint8_t*>(&aux[0]);
+      const uint32_t sg = aux[1];
+      g.q[2 * ib] = iq_signed16(grid[idx[0]], grid[idx[1]], ksigns[sg & 127], ksigns[(sg >> 7) & 127], bits);
+      g.q[2 * ib + 1] = iq_signed16(grid[idx[2]], grid[idx[3]], ksigns[(sg >> 14) & 127], ksigns[(sg >> 21) & 127], bits);
+    }
+    g.s[0] = vld1q_f32(sc);
+    g.s[1] = vld1q_f32(sc + 4);
+    g.mn[0] = g.mn[1] = vdupq_n_f32(0);
+  } else if constexpr (T == DType::kIQ2_XS) {
+    const auto& b = static_cast<const quant::BlockIQ2_XS*>(row)[sub0 / 8];
+    const uint64_t* grid = quant::iq2xs_grid();
+    const uint8_t* ksigns = quant::ksigns_iq2xs();
+    const uint8x16_t bits = iq_sign_bits();
+    iq2_half_scales(b.scales, fp16_to_fp32(b.d), g);
+    for (int h = 0; h < 16; ++h) {
+      const uint16_t q0 = b.qs[2 * h], q1 = b.qs[2 * h + 1];
+      g.q[h] = iq_signed16(grid[q0 & 511], grid[q1 & 511], ksigns[q0 >> 9], ksigns[q1 >> 9], bits);
+    }
+    g.mn[0] = g.mn[1] = vdupq_n_f32(0);
+  } else if constexpr (T == DType::kIQ2_S) {
+    const auto& b = static_cast<const quant::BlockIQ2_S*>(row)[sub0 / 8];
+    const uint64_t* grid = quant::iq2s_grid();
+    const uint8_t* signs = b.qs + quant::kQK_K / 8;
+    const uint8x16_t bits = iq_sign_bits();
+    iq2_half_scales(b.scales, fp16_to_fp32(b.d), g);
+    for (int ib = 0; ib < 8; ++ib) {
+      const int qh = b.qh[ib];
+      const uint8_t* qs = b.qs + 4 * ib;
+      const uint8_t* sg = signs + 4 * ib;
+      g.q[2 * ib] = iq_signed16(grid[qs[0] | ((qh << 8) & 0x300)], grid[qs[1] | ((qh << 6) & 0x300)], sg[0], sg[1], bits);
+      g.q[2 * ib + 1] = iq_signed16(grid[qs[2] | ((qh << 4) & 0x300)], grid[qs[3] | ((qh << 2) & 0x300)], sg[2], sg[3], bits);
+    }
+    g.mn[0] = g.mn[1] = vdupq_n_f32(0);
+  } else if constexpr (T == DType::kIQ1_S) {
+    const auto& b = static_cast<const quant::BlockIQ1_S*>(row)[sub0 / 8];
+    const uint64_t* grid = quant::iq1s_grid();
+    const float d = fp16_to_fp32(b.d);
+    float sc[8], mn[8];
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint16_t h = b.qh[ib];
+      const float dl = d * static_cast<float>(2 * ((h >> 12) & 7) + 1);
+      sc[ib] = dl;
+      mn[ib] = (h & 0x8000) ? dl * 0.125f : -(dl * 0.125f);
+      const uint8_t* qs = b.qs + 4 * ib;
+      g.q[2 * ib] = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(grid[qs[0] | ((h << 8) & 0x700)]),
+                                                      vcreate_u64(grid[qs[1] | ((h << 5) & 0x700)])));
+      g.q[2 * ib + 1] = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(grid[qs[2] | ((h << 2) & 0x700)]),
+                                                          vcreate_u64(grid[qs[3] | ((h >> 1) & 0x700)])));
+    }
+    g.s[0] = vld1q_f32(sc);
+    g.s[1] = vld1q_f32(sc + 4);
+    g.mn[0] = vld1q_f32(mn);
+    g.mn[1] = vld1q_f32(mn + 4);
   } else if constexpr (T == DType::kQ8_0) {
     const BlockQ8_0* b = static_cast<const BlockQ8_0*>(row) + sub0;
     legacy_scales(reinterpret_cast<const uint8_t*>(&b[0].d), sizeof(BlockQ8_0), g);

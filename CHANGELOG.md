@@ -185,6 +185,16 @@
   fused QKV, NEOX RoPE, and SwiGLU FFN. Verified against `llama.cpp` b13633 on
   `nomic-embed-text-v1.5.Q8_0.gguf` (cosine similarity 0.9996–0.9998 across five prompts).
 
+### Changed
+- IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S weights now run DynaCore's native quantized matmul kernels
+  (qmm: int8 activations, int16 for the FFN down projection, the SME fp32 gemm for prefill)
+  instead of the generic fp32 dequantize-and-dot path. NemoChonk's routed experts use these
+  formats: with its six delta product projections and the attention Q/K/V/indexer projections
+  also grouped into one matmul call each, NemoChonk UD-IQ2_XXS decodes at 14.0-14.5 tok/s
+  (was 6.0-6.2) with `--experts-from-disk` on an M4 Pro 24 GB, 8 threads. Mean KL against
+  llama.cpp b13759 on wikitext-2 (ctx 512, 8 chunks) went from 0.00337 to 0.00329 with the
+  decode arithmetic (batches of 32) and stays near 0.0031-0.0034 for full-chunk prefill.
+
 ### Fixed
 - `bert` models whose position table has fewer rows than `context_length` (for example a GGUF file
   with a 512-row table and no `bert.context_length` key, which defaults to 2048) are now refused at
