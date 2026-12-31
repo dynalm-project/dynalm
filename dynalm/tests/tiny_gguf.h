@@ -541,7 +541,9 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
 // width 32 in 2 heads of 16, FFN 64, 2 layers, depthwise kernel 5, projection
 // to 64; clamps on attn_q of layer 0, conv_pw1 of layer 1 and the input
 // projection), from its own random stream (the vision tensors are unchanged).
-inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool with_audio = false) {
+// with_std: the pooled-row standardization v.std_bias / v.std_scale of the
+// 26B-A4B mmproj, from its own random stream (the other tensors unchanged).
+inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool with_audio = false, bool with_std = false) {
   GgufWriter w;
   constexpr uint64_t E = 32, F = 64, PS = 4, SIDE = 32, P = 64, HD = 16;
   w.kv_str("general.architecture", "clip");
@@ -571,6 +573,14 @@ inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool wi
   };
   w.tensor("v.patch_embd.weight", 0, {PS, PS, 3, E}, f32_bytes(rnd(PS * PS * 3 * E, 0.2f)));
   w.tensor("v.position_embd.weight", 0, {E, SIDE, 2}, f32_bytes(rnd(E * SIDE * 2, 0.1f)));
+  if (with_std) {
+    Rng srng{seed + 500};
+    std::vector<float> bias(E), scale(E);
+    for (float& x : bias) x = 0.5f * srng.next();
+    for (float& x : scale) x = 1.0f + 0.5f * srng.next();
+    w.tensor("v.std_bias", 0, {E}, f32_bytes(bias));
+    w.tensor("v.std_scale", 0, {E}, f32_bytes(scale));
+  }
   for (int l = 0; l < 2; ++l) {
     const std::string p = "v.blk." + std::to_string(l) + ".";
     for (const char* n : {"ln1", "ln2", "attn_post_norm", "ffn_post_norm"}) w.tensor(p + n + ".weight", 0, {E}, f32_bytes(ones(E)));

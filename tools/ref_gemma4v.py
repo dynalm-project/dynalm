@@ -7,7 +7,8 @@ build_vit (mtmd-graph.cpp), in fp64: pixels scaled to [-1, 1], the patch conv
 V RMS norm without a weight, 2-D NeoX RoPE (x on the first half of each head,
 y on the second, base 100), attention scale 1, clamped linears
 (Gemma4ClippableLinear), gated GELU (tanh) FFN, post norms, k x k average
-pooling times sqrt(width), RMS norm and the input projection.
+pooling times sqrt(width), the optional standardization (x - v.std_bias) *
+v.std_scale (the 26B-A4B mmproj), RMS norm and the input projection.
 
     python tools/ref_gemma4v.py mmproj.gguf --pixels px.bin --out rows.bin [--merge 3]
 
@@ -93,6 +94,8 @@ def encode(path, px, merge):
     ox, oy = npx // merge, npy // merge
     g = x.reshape(npy, npx, E)[:oy * merge, :ox * merge].reshape(oy, merge, ox, merge, E).mean((1, 3)).reshape(-1, E)
     g = g * np.sqrt(E)
+    if "v.std_bias" in w:
+        g = (g - get("v.std_bias")) * get("v.std_scale")
     return lin(rms(g), "mm.input_projection")
 
 

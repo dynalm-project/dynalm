@@ -3,6 +3,18 @@
 ## [Unreleased]
 
 ### Added
+- Gemma 4 26B-A4B, the mixture-of-experts model (CPU; registry `gemma4:26b`), which used to be
+  refused. Every layer runs the dense FFN and 128 routed experts (8 used) side by side and adds
+  them, with their own norms (`pre_ffw_norm_2`, `post_ffw_norm_1` / `_2`), a router input scale
+  and per-expert output scales; the merged expert gate|up is split at load. Written from llama.cpp
+  b13759's gemma4 graph. Image input works too: the 26B-A4B mmproj's pooled-row standardization
+  (`v.std_bias`, `v.std_scale`) is now supported. Checks: a tiny synthetic MoE model against
+  llama.cpp (8 greedy tokens identical; logit differences no larger than the dense tiny model's).
+  google_gemma-4-26B-A4B-it Q2_K against llama.cpp: wikitext perplexity 29666 vs 29574, 60 greedy
+  tokens identical on a chat prompt (fp32 activations), but mean KL 0.82 on that prompt's 19
+  positions (DynaLM's own int8-vs-fp32: 0.15). The image rows match an fp64 port of llama.cpp's
+  graph (relative error 1e-5); llama.cpp's own rows do not (cosine min 0.85), and both describe the
+  test image correctly. Details: [docs/perf/gemma4-moe-26b-2026-12.md](docs/perf/gemma4-moe-26b-2026-12.md).
 - Image input on Gemma 4 models larger than E4B (CPU). An image's rows now attend to each other,
   as llama.cpp's mtmd decodes them on every Gemma 4 model except E2B / E4B. Such an image is
   prefilled in one chunk. Also adds the 12B mmproj's `gemma4uv` encoder (patch LayerNorms, a

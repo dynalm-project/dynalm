@@ -96,6 +96,7 @@ class VisionModel {
     Linear q, k, v, o, gate, up, down;
   };
   std::vector<G4Layer> g4_;
+  std::vector<float> g4_std_bias_, g4_std_scale_;  // gemma4v (26B-A4B): pooled rows (x - bias) * scale
   std::vector<float> clamp_buf_;
   Linear g4_proj_;
   void merger(const Merger& mg, const TensorView& in, int64_t rows, const TensorView& out, std::vector<float>& tmp);

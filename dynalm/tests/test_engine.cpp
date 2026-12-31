@@ -1860,10 +1860,6 @@ void test_gemma4_moe(const std::filesystem::path& dir) {
   std::vector<TokenId> greedy_one, greedy_chunked;
   run(prompt.size(), one, greedy_one);
   run(3, chunked, greedy_chunked);
-  if (std::getenv("DYNALM_DUMP_G4MOE") != nullptr) {
-    for (size_t i = 0; i < one.size(); ++i) std::fprintf(stderr, "DUMP %zu %.6f\n", i, one[i]);
-    for (TokenId g : greedy_one) std::fprintf(stderr, "GREEDY %d\n", g);
-  }
   double sum = 0, sumsq = 0, worst = 0, worst_chunk = 0;
   for (size_t i = 0; i < one.size(); ++i) {
     sum += one[i];
@@ -1927,6 +1923,26 @@ void test_gemma4_vision(const std::filesystem::path& dir) {
     const std::pair<size_t, float> kRef[] = {{0, -0.300000f}, {1, 0.092635f},  {2, -0.300000f}, {3, 0.300000f},
                                              {64, -0.300000f}, {100, 0.300000f}, {200, 0.227450f}, {255, 0.300000f}};
     const double kRefSum = 13.755842;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 1e-3);
+  }
+  {
+    // The 26B-A4B mmproj's pooled-row standardization (v.std_bias / v.std_scale).
+    // Golden values from: python tools/ref_gemma4v.py <tiny_gemma4v_mmproj_gguf(37, false, true)> --tiny
+    const std::string std_path = (dir / "tiny-gemma4v-std-mmproj.gguf").string();
+    CHECK(test::write_file(std_path, test::tiny_gemma4v_mmproj_gguf(37, false, /*with_std=*/true)));
+    auto vm = vision::VisionModel::load(std_path, 2);
+    if (!vm.ok()) std::fprintf(stderr, "gemma4v std: %s\n", vm.status().to_string().c_str());
+    CHECK(vm.ok());
+    std::vector<float> px(3 * 24 * 24);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = (std::sin(0.05f * static_cast<float>(i)) + 1.0f) * 0.5f;
+    auto seg = (*vm)->encode_pixels(px, 24, 24);
+    CHECK(seg.ok() && seg->embd.size() == 4 * 64);
+    const std::pair<size_t, float> kRef[] = {{0, -0.300000f}, {1, 0.254325f}, {2, -0.300000f}, {3, 0.300000f},
+                                             {64, -0.300000f}, {100, 0.272629f}, {200, 0.300000f}, {255, 0.300000f}};
+    const double kRefSum = 14.897297;
     double sum = 0;
     for (float v : seg->embd) sum += v;
     for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
