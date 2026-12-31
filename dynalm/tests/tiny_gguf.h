@@ -403,8 +403,15 @@ inline std::vector<std::string> tiny_gemma4_tokens(bool with_audio = false) {
 // mean pooling, KV heads 2 on the sliding layers and 1 on the global ones, no
 // KV sharing, per-layer inputs without a token table, `output` [48, hidden].
 // with_audio: the audio markers in the vocabulary (see tiny_gemma4_tokens).
-inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2 = false, bool with_audio = false) {
+// moe: the 26B-A4B layout: in every layer 8 routed experts (2 used) of 32
+// beside the dense FFN, a merged expert gate|up, per-expert output scales,
+// the router input scale and the extra FFN norms (pre_ffw_norm_2,
+// post_ffw_norm_1 / _2); f32 expert tensors, from their own random stream
+// (the other tensors are unchanged).
+inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2 = false, bool with_audio = false,
+                                             bool moe = false) {
   GgufWriter w;
+  constexpr uint64_t NE = 8, NU = 2, EF = 32;
   const std::string a = embedding2 ? "gemma-embedding2" : "gemma4";
   constexpr uint64_t L = 4, H = 64, NH = 2, NKV = 1, HDG = 32, HDL = 16, PD = 8;
   const std::vector<uint64_t> ffn = {64, 96, 64, 96};
@@ -436,6 +443,11 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
   w.kv_u32(a + ".attention.shared_kv_layers", embedding2 ? 0 : 2);
   w.kv_u32(a + ".embedding_length_per_layer_input", PD);
   w.kv_bools(a + ".attention.sliding_window_pattern", {true, false, true, false});
+  if (moe) {
+    w.kv_u32(a + ".expert_count", NE);
+    w.kv_u32(a + ".expert_used_count", NU);
+    w.kv_u32(a + ".expert_feed_forward_length", EF);
+  }
   const std::vector<std::string> toks = tiny_gemma4_tokens(with_audio);
   std::vector<int32_t> types(toks.size(), 1);
   for (size_t i = 0; i < 9; ++i) types[i] = 3;
@@ -473,6 +485,17 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
   if (embedding2) w.tensor("output.weight", 0, {H, 48}, f32_bytes(rnd(H * 48, 0.2f)));
   w.tensor("per_layer_model_proj.weight", 0, {H, PD * L}, f32_bytes(rnd(H * PD * L, 0.1f)));
   w.tensor("per_layer_proj_norm.weight", 0, {PD}, f32_bytes(ones(PD)));
+  Rng erng{seed + 1000};
+  auto ernd = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v) x = erng.next() * scale;
+    return v;
+  };
+  auto eones = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = 1.0f + 0.1f * erng.next();
+    return v;
+  };
   for (uint64_t l = 0; l < L; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     const bool swa = l % 2 == 0, own = embedding2 || l < 2;
@@ -497,6 +520,16 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
     w.tensor(p + "proj.weight", 0, {PD, H}, f32_bytes(rnd(PD * H, 0.2f)));
     w.tensor(p + "post_norm.weight", 0, {H}, f32_bytes(ones(H)));
     w.tensor(p + "layer_output_scale.weight", 0, {1}, f32_bytes({0.5f + 0.1f * static_cast<float>(l)}));
+    if (moe) {
+      w.tensor(p + "ffn_gate_inp.weight", 0, {H, NE}, f32_bytes(ernd(H * NE, 0.5f)));
+      w.tensor(p + "ffn_gate_inp.scale", 0, {H}, f32_bytes(eones(H)));
+      w.tensor(p + "ffn_gate_up_exps.weight", 0, {H, 2 * EF, NE}, f32_bytes(ernd(H * 2 * EF * NE, 0.15f)));
+      w.tensor(p + "ffn_down_exps.weight", 0, {EF, H, NE}, f32_bytes(ernd(EF * H * NE, 0.1f)));
+      w.tensor(p + "ffn_down_exps.scale", 0, {NE}, f32_bytes(eones(NE)));
+      w.tensor(p + "pre_ffw_norm_2.weight", 0, {H}, f32_bytes(eones(H)));
+      w.tensor(p + "post_ffw_norm_1.weight", 0, {H}, f32_bytes(eones(H)));
+      w.tensor(p + "post_ffw_norm_2.weight", 0, {H}, f32_bytes(eones(H)));
+    }
   }
   return w.bytes();
 }
@@ -508,7 +541,9 @@ inline std::vector<uint8_t> tiny_gemma4_gguf(uint32_t seed = 31, bool embedding2
 // width 32 in 2 heads of 16, FFN 64, 2 layers, depthwise kernel 5, projection
 // to 64; clamps on attn_q of layer 0, conv_pw1 of layer 1 and the input
 // projection), from its own random stream (the vision tensors are unchanged).
-inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool with_audio = false) {
+// with_std: the pooled-row standardization v.std_bias / v.std_scale of the
+// 26B-A4B mmproj, from its own random stream (the other tensors unchanged).
+inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool with_audio = false, bool with_std = false) {
   GgufWriter w;
   constexpr uint64_t E = 32, F = 64, PS = 4, SIDE = 32, P = 64, HD = 16;
   w.kv_str("general.architecture", "clip");
@@ -538,6 +573,14 @@ inline std::vector<uint8_t> tiny_gemma4v_mmproj_gguf(uint32_t seed = 37, bool wi
   };
   w.tensor("v.patch_embd.weight", 0, {PS, PS, 3, E}, f32_bytes(rnd(PS * PS * 3 * E, 0.2f)));
   w.tensor("v.position_embd.weight", 0, {E, SIDE, 2}, f32_bytes(rnd(E * SIDE * 2, 0.1f)));
+  if (with_std) {
+    Rng srng{seed + 500};
+    std::vector<float> bias(E), scale(E);
+    for (float& x : bias) x = 0.5f * srng.next();
+    for (float& x : scale) x = 1.0f + 0.5f * srng.next();
+    w.tensor("v.std_bias", 0, {E}, f32_bytes(bias));
+    w.tensor("v.std_scale", 0, {E}, f32_bytes(scale));
+  }
   for (int l = 0; l < 2; ++l) {
     const std::string p = "v.blk." + std::to_string(l) + ".";
     for (const char* n : {"ln1", "ln2", "attn_post_norm", "ffn_post_norm"}) w.tensor(p + n + ".weight", 0, {E}, f32_bytes(ones(E)));

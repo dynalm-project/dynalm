@@ -275,8 +275,11 @@ void dump_to(const Value& v, std::string& out) {
     } else if (d == std::floor(d) && std::abs(d) < 9e15) {
       out += std::to_string(static_cast<int64_t>(d));
     } else {
+      // 15 digits give a number back as it was written (0.1, not 0.10000000000000001). A
+      // computed value may need 17 to read back as the same double.
       char buf[32];
-      std::snprintf(buf, sizeof(buf), "%.17g", d);
+      std::snprintf(buf, sizeof(buf), "%.15g", d);
+      if (std::strtod(buf, nullptr) != d) std::snprintf(buf, sizeof(buf), "%.17g", d);
       out += buf;
     }
   } else if (v.is_string()) {

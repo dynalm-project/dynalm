@@ -187,7 +187,7 @@ dynalm models --available                                                       
 ```
 
 **Supported:**
-- **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–4 (Gemma 4 dense, CPU), Phi-3 / 3.5 / 4-mini,
+- **Families:** Llama 1–3.2, Qwen 2 / 2.5 / 3 (dense and MoE), Gemma 1–4 (Gemma 4 dense and 26B-A4B MoE: CPU), Phi-3 / 3.5 / 4-mini,
   Mistral, Mixtral, IBM Granite, DeepSeek-V2 / V3 and the R1 distills, Qwen3-Next (CPU),
   Qwen4-35B-A3B (`qwen4exp`, CPU, experimental), NemoChonk 95B-A7B (`nemochonk`, CPU, experimental),
   Liquid AI LFM3 (`lfm3:1.7b`, CPU).
@@ -197,7 +197,7 @@ dynalm models --available                                                       
 - **Rerankers** (`/v1/rerank`, llama.cpp-compatible, CPU): Qwen3-Reranker (`qwen3-reranker:0.6b`,
   `qwen3-reranker:4b`) and BERT cross-encoders such as ms-marco-MiniLM
   ([docs/perf/embed-rerank-2026-12.md](docs/perf/embed-rerank-2026-12.md)).
-- **Image input** (CPU): Qwen3-VL, Qwen4-35B-A3B and Gemma 4 (E2B, E4B, 12B; 31B not checked) with their mmproj
+- **Image input** (CPU): Qwen3-VL, Qwen4-35B-A3B and Gemma 4 (E2B, E4B, 12B, 26B-A4B; 31B not checked) with their mmproj
   files (`--mmproj`, `--image`, `image_url` data URLs).
 - **Speech to text** (`dynalm transcribe`, `/v1/audio/transcriptions`, CPU): Whisper, including
   large-v3-turbo, from whisper.cpp's `ggml-*.bin` files; NVIDIA Parakeet TDT (`parakeet-tdt-0.6b-v3`)

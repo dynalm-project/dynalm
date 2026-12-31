@@ -109,6 +109,17 @@ class GemmaArchitecture final : public ModelArchitecture {
       c.v_norm = true;
       c.rope_freqs_global_only = true;
       c.attn_logit_softcap = 0.0f;
+      // 26B-A4B: routed experts beside the dense FFN in every layer (softmax
+      // over all experts, the top k renormalized, GELU-tanh experts).
+      if (c.moe.num_experts > 0) {
+        if (g_emb2) return Unsupported("gemma-embedding2 with experts");
+        if (c.moe.sigmoid_gating || c.moe.dense_layers != 0 || c.moe.num_shared_experts != 0 ||
+            c.moe.weights_scale != 1.0f) {
+          return Unsupported("gemma4: expert routing other than softmax top-k");
+        }
+        c.moe.dual_ffn = true;
+        c.moe.normalize_topk = true;
+      }
       if (c.per_layer_input_dim > 0) {
         for (TensorRole r : {TensorRole::kPerLayerTokenEmbd, TensorRole::kPerLayerModelProj, TensorRole::kPerLayerProjNorm}) {
           if (g_emb2 && r == TensorRole::kPerLayerTokenEmbd) continue;
@@ -137,8 +148,24 @@ class GemmaArchitecture final : public ModelArchitecture {
     return Status::Ok();
   }
 
-  // EmbeddingGemma-2's `output` is its dense projection head.
+  // EmbeddingGemma-2's `output` is its dense projection head. Gemma 4 MoE:
+  // the merged expert gate|up [experts, 2 * ff, hidden] becomes the two
+  // expert tensors (zero-copy views, gate first, as llama.cpp splits it).
   Status prepare_weights(const ModelConfig& c, TensorRegistry& w) const override {
+    for (int l = 0; l < c.num_layers; ++l) {
+      const Tensor* gu = w.find(TensorRole::kFfnGateUpExperts, l);
+      if (gu == nullptr) continue;
+      if (gu->shape().rank() != 3 || gu->shape()[1] % 2 != 0 || w.has(TensorRole::kFfnGateExperts, l) ||
+          w.has(TensorRole::kFfnUpExperts, l)) {
+        return InvalidArgument("layer " + std::to_string(l) + ": malformed ffn_gate_up_exps " + gu->shape().to_string());
+      }
+      const int64_t f = gu->shape()[1] / 2;
+      ENGINE_ASSIGN_OR_RETURN(Tensor gate, gu->slice(1, 0, f));
+      ENGINE_ASSIGN_OR_RETURN(Tensor up, gu->slice(1, f, f));
+      w.take(TensorRole::kFfnGateUpExperts, l);
+      ENGINE_RETURN_IF_ERROR(w.add(TensorRole::kFfnGateExperts, l, std::move(gate)));
+      ENGINE_RETURN_IF_ERROR(w.add(TensorRole::kFfnUpExperts, l, std::move(up)));
+    }
     if (c.architecture != "gemma-embedding2") return Status::Ok();
     auto out = w.take(TensorRole::kOutput);
     if (!out.has_value()) return InvalidArgument("gemma-embedding2: missing output.weight");

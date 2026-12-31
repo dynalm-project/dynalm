@@ -20,8 +20,9 @@ constexpr int64_t kMB = 1000 * 1000;
 // messages only. Supported architectures only (docs/dynalm.md). Plain names
 // (family:size) are the files measured in the December 2026 CPU sweep
 // (docs/perf/cpu-model-sweep-2026-12.md) or, from 10B up, the 6–16 GB sweep
-// (docs/perf/cpu-model-sweep-2026-12-6-16gb.md), except gemma3:270m and
-// gemma3:1b; a -q8_0 suffix is the 8-bit file the name gave before. The embedding
+// (docs/perf/cpu-model-sweep-2026-12-6-16gb.md), except gemma3:270m,
+// gemma3:1b and gemma4:26b (checked against llama.cpp, not speed-swept:
+// docs/perf/gemma4-moe-26b-2026-12.md); a -q8_0 suffix is the 8-bit file the name gave before. The embedding
 // and reranker names (all-minilm, bge-m3, qwen3-embedding, qwen3-reranker) are not
 // speed-benchmarked: their vectors and scores were checked against llama.cpp
 // (docs/perf/embed-rerank-2026-12.md). Sorted by name.
@@ -162,6 +163,9 @@ constexpr RegistryEntry kEntries[] = {
      "https://huggingface.co/mradermacher/gemma-3-4b-pt-GGUF/resolve/main/"
      "gemma-3-4b-pt.Q4_K_M.gguf",
      2490 * kMB, "Gemma 3 4B base"},
+    {"gemma4:26b", "gemma4", "Q4_0",
+     "https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-Q4_0.gguf",
+     14618 * kMB, "Gemma 4 26B-A4B instruct (mixture of experts; Gemma license; CPU)"},
     {"gemma:2b", "gemma", "Q4_K_M",
      "https://huggingface.co/lmstudio-community/gemma-1.1-2b-it-GGUF/resolve/main/"
      "gemma-1.1-2b-it-Q4_K_M.gguf",

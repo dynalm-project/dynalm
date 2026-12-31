@@ -181,6 +181,13 @@ class Transformer {
     TensorView gate_exps, up_exps, down_exps;  // the 3-D expert tensors (Device::moe_ffn)
     TensorView sh_router, sh_gate, sh_up, sh_down;
     std::vector<float> expert_bias;  // DeepSeek-V3: added to the scores to pick experts (host)
+    // Gemma 4 MoE: the dense FFN and the routed experts run side by side on
+    // the same input (each with its own norms), and their sum is the FFN
+    // output. The router reads rms_norm(x) * router_in (the scale vector
+    // over sqrt(hidden)); each expert's output is scaled by expert_scale.
+    bool dual_ffn = false;
+    TensorView pre_ffn_norm2, post_ffn_norm1, post_ffn_norm2, router_in;
+    std::vector<float> expert_scale;
     // Multi-head latent attention (MlaConfig): Q (one projection, or a
     // low-rank pair with a norm), the latent|RoPE-key projection and its norm,
     // and per-head 2-D views of the K and V up-projections.
@@ -256,7 +263,9 @@ class Transformer {
   // each sequence's conv history.
   void ple_block(const Layer& L, std::span<const SeqBatch> seqs, int64_t m);
   // Routed MoE MLP for rows of `xn`, accumulated into `out` (zeroed first).
-  void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m);
+  // rx: the router input when it differs from xn (Gemma 4); nullptr: xn.
+  void moe_mlp(const Layer& L, const TensorView& xn, const TensorView& out, int64_t m,
+               const TensorView* rx = nullptr);
 
   // NemoChonk (transformer_nemochonk.cpp): weights and scratch; the layer stack
   // from the embedded rows in x_ to the output read in `out` ([m, hidden]).
@@ -322,6 +331,7 @@ class Transformer {
   Tensor q_sep_, k_sep_;  // per-head Q/K norm models: contiguous Q and K (else empty)
   // MoE scratch: router logits, gathered rows, expert intermediates/outputs.
   Tensor router_, moe_x_, moe_a_, moe_b_, moe_y_, sh_gate_;
+  Tensor moe_in_, moe_rx_, moe_out_;  // Gemma 4 MoE: expert input, router input, expert sum
   Tensor mla_q_, mla_qa_, mla_kva_, mla_qc_, mla_k_, mla_v_, mla_o_;  // MLA scratch
   Tensor qg_;                                       // gated attention: [Q | gate] per head
   Tensor hg_;                                       // per-head attention gates [rows, heads]

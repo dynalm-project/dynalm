@@ -3,6 +3,20 @@
 ## [Unreleased]
 
 ### Added
+- Gemma 4 26B-A4B, the mixture-of-experts model (CPU; registry `gemma4:26b`), which used to be
+  refused. Every layer runs the dense FFN and 128 routed experts (8 used) side by side and adds
+  them, with their own norms (`pre_ffw_norm_2`, `post_ffw_norm_1` / `_2`), a router input scale
+  and per-expert output scales; the merged expert gate|up is split at load. Written from llama.cpp
+  b13759's gemma4 graph. Image input works too: the 26B-A4B mmproj's pooled-row standardization
+  (`v.std_bias`, `v.std_scale`) is now supported. Checks: a tiny synthetic MoE model against
+  llama.cpp (8 greedy tokens identical; logit differences no larger than the dense tiny model's).
+  The registry's ggml-org Q4_0 against llama.cpp: mean KL 0.028 on a chat prompt's 19 positions,
+  same top token 19 of 19 (DynaLM's own int8-vs-fp32: 0.033), 60 greedy tokens identical, wikitext
+  perplexity within 0.6%. The image rows match an fp64 port of llama.cpp's graph (relative error
+  1e-5). llama.cpp's own rows differ (cosine min 0.85) because it rounds the patches to f16 and the
+  activations to 8 bits, and this encoder amplifies that; both describe the test image correctly.
+  `tools/ref_gemma4v.py --f16-patches` matches llama.cpp's rows from an f32 mmproj to 2e-3.
+  Details: [docs/perf/gemma4-moe-26b-2026-12.md](docs/perf/gemma4-moe-26b-2026-12.md).
 - Image input on Gemma 4 models larger than E4B (CPU). An image's rows now attend to each other,
   as llama.cpp's mtmd decodes them on every Gemma 4 model except E2B / E4B. Such an image is
   prefilled in one chunk. Also adds the 12B mmproj's `gemma4uv` encoder (patch LayerNorms, a
@@ -196,6 +210,9 @@
   decode arithmetic (batches of 32) and stays near 0.0031-0.0034 for full-chunk prefill.
 
 ### Fixed
+- JSON numbers such as 0.1 are written as 0.1, not 0.10000000000000001. Structured output with
+  fractions in `enum` or `const` made the model write the long form, and `verbose_json` timestamps
+  had it too. Values that need 17 digits keep them.
 - Speculative decoding: when a stream finished in a step whose accepted drafts completed a KV
   block, that block never reached the prefix cache (plain decoding caches it), so a later request
   with the same text recomputed it. Also the cause of a flaky `test_engine` KV block check.

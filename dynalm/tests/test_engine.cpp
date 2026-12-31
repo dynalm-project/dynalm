@@ -1819,6 +1819,115 @@ void test_gemma4(const std::filesystem::path& dir) {
   test_basic_and_isolation(**a, "gemma4");
 }
 
+// Gemma 4 MoE (26B-A4B layout, tiny model with f32 experts): the dense FFN
+// and the routed experts side by side, the merged expert gate|up split at
+// load, the router input scale and the per-expert output scales. The logits
+// after a 13-token prompt (longer than the sliding window of 8) and 8 greedy
+// tokens match llama.cpp b13759 on the same file; chunked prefill == one
+// pass; through the engine the text is deterministic and chunked == one pass.
+void test_gemma4_moe(const std::filesystem::path& dir) {
+  const std::string path = (dir / "tiny-gemma4-moe.gguf").string();
+  CHECK(test::write_file(path, test::tiny_gemma4_gguf(31, false, false, /*moe=*/true)));
+  auto mdl = load_model(path);
+  if (!mdl.ok()) std::fprintf(stderr, "gemma4 moe: %s\n", mdl.status().to_string().c_str());
+  CHECK(mdl.ok());
+  const ModelConfig& c = (*mdl)->config;
+  CHECK(c.moe.num_experts == 8 && c.moe.experts_per_token == 2 && c.moe.expert_intermediate_size == 32);
+  CHECK(c.moe.dual_ffn && c.moe.normalize_topk && !c.moe.sigmoid_gating && c.layer_intermediate(1) == 96);
+  CHECK((*mdl)->unmapped_tensors.empty());
+
+  // Golden values from llama.cpp b13759 (CPU, f16 KV, one batch per step,
+  // full recompute) on this file with the prompt below: the logits after the
+  // prompt (top 16, sum, sum of squares) and 8 greedy tokens. The tolerance
+  // is that of the dense tiny Gemma 4 against llama.cpp (the same prompt:
+  // max |diff| 0.022, mean 0.0079 over the vocabulary; here 0.021 / 0.0076).
+  const std::vector<TokenId> prompt = {2, 266, 267, 270, 268, 273, 274, 275, 269, 272, 270, 266, 267};
+  const std::vector<TokenId> want_greedy = {47, 47, 66, 66, 66, 97, 205, 137};
+  const std::vector<std::pair<TokenId, float>> want_top = {{47, 7.570081f}, {186, 6.168101f}, {199, 5.789718f}, {267, 5.696825f}, {66, 5.335709f}, {248, 5.330418f}, {27, 5.091257f}, {170, 5.032879f}, {161, 4.723597f}, {184, 4.715928f}, {177, 4.710750f}, {51, 4.554739f}, {28, 4.461844f}, {275, 4.338312f}, {254, 3.857384f}, {2, 3.805429f}};
+  const double want_sum = -9.188780, want_sumsq = 1566.701741;
+
+  ThreadPool pool(2);
+  auto dev = create_device(DeviceKind::kCpu, pool);
+  CHECK(dev.ok());
+  auto run = [&](size_t chunk, std::vector<float>& first, std::vector<TokenId>& out) {
+    auto t = Transformer::create(c, (*mdl)->weights, **dev, 64, 512);
+    if (!t.ok()) std::fprintf(stderr, "gemma4 moe: %s\n", t.status().to_string().c_str());
+    CHECK(t.ok());
+    auto kv = KvBlockPool::create(kv_geometry_for(c, DType::kF16, 16, 64), **dev, kv_layer_shapes(c));
+    CHECK(kv.ok());
+    std::vector<int32_t> blocks;  // 21 positions: 2 blocks of 16
+    for (int i = 0; i < 2; ++i) {
+      auto blk = (*kv)->allocate();
+      CHECK(blk.ok());
+      blocks.push_back(*blk);
+    }
+    std::vector<float> logits(static_cast<size_t>(c.vocab_size));
+    std::vector<int32_t> pos(prompt.size());
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = static_cast<int32_t>(i);
+    for (size_t b = 0; b < prompt.size(); b += chunk) {
+      const size_t n = std::min(chunk, prompt.size() - b);
+      CHECK((*t)->forward(std::span(prompt).subspan(b, n), std::span(pos).subspan(b, n), **kv, blocks, logits).ok());
+    }
+    first = logits;
+    out.clear();
+    for (int32_t p = static_cast<int32_t>(prompt.size()); p < static_cast<int32_t>(prompt.size()) + 8; ++p) {
+      const auto next = static_cast<TokenId>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      out.push_back(next);
+      const TokenId tk[1] = {next};
+      const int32_t ps[1] = {p};
+      CHECK((*t)->forward(tk, ps, **kv, blocks, logits).ok());
+    }
+  };
+  std::vector<float> one, chunked;
+  std::vector<TokenId> greedy_one, greedy_chunked;
+  run(prompt.size(), one, greedy_one);
+  run(3, chunked, greedy_chunked);
+  double sum = 0, sumsq = 0, worst = 0, worst_chunk = 0;
+  for (size_t i = 0; i < one.size(); ++i) {
+    sum += one[i];
+    sumsq += static_cast<double>(one[i]) * one[i];
+    worst_chunk = std::max(worst_chunk, static_cast<double>(std::fabs(one[i] - chunked[i])));
+  }
+  for (const auto& [id, val] : want_top) {
+    worst = std::max(worst, static_cast<double>(std::fabs(one[static_cast<size_t>(id)] - val)));
+  }
+  // The sum over 276 logits adds up their rounding: macOS x86_64 (Rosetta) gave
+  // -8.925 here, the top values within 0.027.
+  if (worst >= 0.05 || std::fabs(sum - want_sum) >= 1.0 || std::fabs(sumsq - want_sumsq) >= 5e-3 * want_sumsq ||
+      greedy_one != want_greedy) {
+    std::fprintf(stderr, "gemma4 moe logits: worst top diff %g, sum %f (want %f), sumsq %f (want %f), greedy", worst,
+                 sum, want_sum, sumsq, want_sumsq);
+    for (TokenId g : greedy_one) std::fprintf(stderr, " %d", g);
+    std::fprintf(stderr, "\n");
+  }
+  CHECK(worst < 0.05);
+  CHECK(std::fabs(sum - want_sum) < 1.0);
+  CHECK(std::fabs(sumsq - want_sumsq) < 5e-3 * want_sumsq);
+  CHECK(greedy_one == want_greedy);
+  CHECK(greedy_chunked == greedy_one && worst_chunk < 1e-4);
+
+  // Through the engine: deterministic, chunked prefill == one pass.
+  auto open = [&](int32_t batch) {
+    EngineOptions o;
+    o.model_path = path;
+    o.backend = DeviceKind::kCpu;
+    o.threads = 2;
+    o.kv_tokens = 512;
+    o.int8_decode_rows = 0;
+    o.max_batch_tokens = batch;
+    return Engine::create(o);
+  };
+  auto a = open(0), small = open(4);
+  if (!a.ok()) std::fprintf(stderr, "gemma4 moe engine: %s\n", a.status().to_string().c_str());
+  CHECK(a.ok() && small.ok());
+  for (const char* p : {"ab ab c", "abc abc abc abc ab ab ab xyz zyx ab c ab"}) {
+    const Out x = gen(**a, p, 12), y = gen(**small, p, 12), again = gen(**a, p, 12);
+    CHECK(x.finish == StreamFinish::kLength || x.finish == StreamFinish::kStop);
+    CHECK(x.text == y.text && x.text == again.text);
+  }
+  test_basic_and_isolation(**a, "gemma4-moe");
+}
+
 // Gemma 4 image input: the tiny gemma4v encoder against tools/ref_gemma4v.py
 // (fp64 NumPy port of llama.cpp's graph, clamps included) on fixed pixels;
 // the Gemma 4 sizing rule (std::round, 48-pixel alignment for patch 16 and
@@ -1841,6 +1950,26 @@ void test_gemma4_vision(const std::filesystem::path& dir) {
     const std::pair<size_t, float> kRef[] = {{0, -0.300000f}, {1, 0.092635f},  {2, -0.300000f}, {3, 0.300000f},
                                              {64, -0.300000f}, {100, 0.300000f}, {200, 0.227450f}, {255, 0.300000f}};
     const double kRefSum = 13.755842;
+    double sum = 0;
+    for (float v : seg->embd) sum += v;
+    for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
+    CHECK(std::abs(sum - kRefSum) < 1e-3);
+  }
+  {
+    // The 26B-A4B mmproj's pooled-row standardization (v.std_bias / v.std_scale).
+    // Golden values from: python tools/ref_gemma4v.py <tiny_gemma4v_mmproj_gguf(37, false, true)> --tiny
+    const std::string std_path = (dir / "tiny-gemma4v-std-mmproj.gguf").string();
+    CHECK(test::write_file(std_path, test::tiny_gemma4v_mmproj_gguf(37, false, /*with_std=*/true)));
+    auto vm = vision::VisionModel::load(std_path, 2);
+    if (!vm.ok()) std::fprintf(stderr, "gemma4v std: %s\n", vm.status().to_string().c_str());
+    CHECK(vm.ok());
+    std::vector<float> px(3 * 24 * 24);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = (std::sin(0.05f * static_cast<float>(i)) + 1.0f) * 0.5f;
+    auto seg = (*vm)->encode_pixels(px, 24, 24);
+    CHECK(seg.ok() && seg->embd.size() == 4 * 64);
+    const std::pair<size_t, float> kRef[] = {{0, -0.300000f}, {1, 0.254325f}, {2, -0.300000f}, {3, 0.300000f},
+                                             {64, -0.300000f}, {100, 0.272629f}, {200, 0.300000f}, {255, 0.300000f}};
+    const double kRefSum = 14.897297;
     double sum = 0;
     for (float v : seg->embd) sum += v;
     for (const auto& [i, want] : kRef) CHECK(std::abs(seg->embd[i] - want) < 2e-4f);
@@ -3423,6 +3552,22 @@ void test_mixed_step_protection(DeviceKind dev) {
   set_env("DYNALM_PREFILL_BURST_MS", "");
 }
 
+// JSON numbers: 15 digits when they read back as the same double, else 17.
+void test_json_numbers() {
+  CHECK(json::dump(json::Value(0.1)) == "0.1");
+  CHECK(json::dump(json::Value(-0.56)) == "-0.56");
+  CHECK(json::dump(json::Value(1e-7)) == "1e-07");
+  CHECK(json::dump(json::Value(3.0)) == "3");
+  // Values that need more than 15 digits, and the ends of the range, lose nothing.
+  for (double d : {0.1 + 0.2, 1.0 / 3.0, 2.0 / 3.0, 5e-324, 2.2250738585072014e-308,
+                   1.7976931348623157e308, static_cast<double>(0.1f)}) {
+    for (double v : {d, -d}) {
+      auto back = json::parse(json::dump(json::Value(v)));
+      CHECK(back.ok() && back->is_number() && back->as_number() == v);
+    }
+  }
+}
+
 // Structured output (sampling/json_constraint): the matcher on whole
 // documents, schema compilation errors, and the vocabulary mask, which must
 // agree with the per-token check on every token at every step.
@@ -3483,6 +3628,10 @@ void test_json_constraint() {
   CHECK(match(color, "\"blue\"") == 0);
   CHECK(match(color, "2") == 0);
   CHECK(match(R"({"const":"x"})", "\"x\"") == 1);
+  // Fractions in their usual form: 0.1, not 0.10000000000000001.
+  CHECK(match(R"({"enum":[0.1,0.25,2]})", "0.1") == 1);
+  CHECK(match(R"({"enum":[0.1,0.25,2]})", "0.25") == 1);
+  CHECK(match(R"({"const":-2.7})", "-2.7") == 1);
   CHECK(match(R"({"type":["string","null"]})", "null") == 1);
   CHECK(match(R"({"type":["string","null"]})", "\"n\"") == 1);
   CHECK(match(R"({"type":["string","null"]})", "1") == 0);
@@ -4234,6 +4383,7 @@ int main() {
   g_model = (dir / "tiny.gguf").string();
   CHECK(test::write_file(g_model, test::tiny_model_gguf()));
   int rc = 0;
+  test_json_numbers();
   test_json_constraint();
   test_cpu_report();
   test_expert_cache(dir);
@@ -4339,6 +4489,7 @@ int main() {
     std::printf("  image input (Qwen3-VL): M-RoPE kernel == formula, image positions, sizing and resize, image rows "
                 "== token rows, chunked == one pass, encoder == NumPy reference, chat with an image, API data URLs; qwen4exp image rows\n");
     test_gemma4(dir);
+    test_gemma4_moe(dir);
     test_gemma4_vision(dir);
     test_gemma4_bidirectional_images(dir);
     test_gemma4_audio(dir);
